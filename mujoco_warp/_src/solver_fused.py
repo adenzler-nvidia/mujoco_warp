@@ -1,0 +1,650 @@
+# Copyright 2026 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""Prototype: the whole Newton solve of a world in one warp, in one launch.
+
+Each world runs its own iteration loop and exits when it converges, so converged worlds cost nothing
+and there is one launch per solve.
+
+Placement: the factor's columns, the search direction and J' f live in shared memory (cross-lane
+store-load chains); the factor rows < 32 are register windows during the factorization, and the
+factor diagonal and the triangular-solve vectors live in registers (lane l owns dofs l and l + 32);
+M, J and the per-row arrays stay in global memory (read-mostly). After the first factorization,
+rows entering / leaving the quadratic set are rank-1 updates / downdates of the factor.
+
+Limits: Newton with pyramidal cones (equality, friction loss, limit and contact rows), nv <= 64, at
+most 64 nonzeros per Jacobian row. The line search is exact (safeguarded 1-D Newton on the piecewise
+quadratic), not MuJoCo's.
+"""
+
+import warp as wp
+
+from mujoco_warp._src import smooth
+from mujoco_warp._src import types
+from mujoco_warp._src.warp_util import cache_kernel
+
+_QUADRATIC = int(types.ConstraintState.QUADRATIC.value)
+_SATISFIED = int(types.ConstraintState.SATISFIED.value)
+_LINEARNEG = int(types.ConstraintState.LINEARNEG.value)
+_LINEARPOS = int(types.ConstraintState.LINEARPOS.value)
+_LS_MAX = 50
+NV_MAX = 64
+
+
+@wp.func_native(
+  """
+float v = x;
+v += __shfl_xor_sync(0xffffffffu, v, 16);
+v += __shfl_xor_sync(0xffffffffu, v, 8);
+v += __shfl_xor_sync(0xffffffffu, v, 4);
+v += __shfl_xor_sync(0xffffffffu, v, 2);
+v += __shfl_xor_sync(0xffffffffu, v, 1);
+return v;
+"""
+)
+def _warp_sum(x: float) -> float: ...
+
+
+@wp.func_native("return __any_sync(0xffffffffu, p);")
+def _warp_any(p: int) -> int: ...
+
+
+@wp.func_native("return __shfl_sync(0xffffffffu, x, src);")
+def _shfl_f(x: float, src: int) -> float: ...
+
+
+@wp.func_native("return __shfl_sync(0xffffffffu, x, src);")
+def _shfl_i(x: int, src: int) -> int: ...
+
+
+@wp.func_native("return __ballot_sync(0xffffffffu, p);")
+def _ballot(p: int) -> wp.uint32: ...
+
+
+@wp.func_native("return __popc(x & ((1u << lane) - 1u));")
+def _rank_below(x: wp.uint32, lane: int) -> int: ...
+
+
+@wp.func_native("return __popc(x);")
+def _popc(x: wp.uint32) -> int: ...
+
+
+@wp.func_native("__syncwarp();")
+def _syncwarp(): ...
+
+
+@wp.func_native("return clock64();")
+def _clock() -> wp.int64: ...
+
+
+PHASES = ["init", "constraint+grad", "assembly", "factor", "trisolve", "ls setup", "ls loop", "update"]
+_P_FACTORS = 8  # prof slot: full factorizations
+_P_TOTAL = 9  # prof slot: max cycles of a world
+
+
+@cache_kernel
+def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_smooth: bool, prof: bool):
+  NV = nv
+  SPARSE = sparse
+  PROF = prof
+  RT = (njmax + 31) // 32  # row slots per lane: row lane + 32 t
+  NTRI = NV * (NV + 1) // 2
+  # row stride of the shared factor: odd, so a column read across lanes is free of bank conflicts
+  LD = NV if NV % 2 else NV + 1
+  NH = min(NV, 32)  # rows in register windows
+  NT = NV - NH  # tail rows (nv > 32), column-distributed in registers
+  vecw = wp.types.vector(length=NH, dtype=float)
+  vect = wp.types.vector(length=max(NT, 1), dtype=float)
+  vectb = wp.types.vector(length=max(NT * (NT + 1) // 2, 1), dtype=float)
+  rowf = wp.types.vector(length=RT, dtype=float)
+  rowi = wp.types.vector(length=RT, dtype=int)
+  NE_LANE = (NTRI + 31) // 32  # lower-triangle entries per lane in the assembly
+  vece = wp.types.vector(length=NE_LANE, dtype=float)
+  # dof vectors in one shared buffer
+  V_QACC, V_MA, V_QSM, V_GRAD, V_P, V_MP, V_JTF = (k * NV for k in range(7))
+
+  # Shared buffers (one world per block). op 0 reads, 1 writes, 2 adds atomically.
+  @wp.func_native(
+    f"__shared__ float buf[{NV * LD}]; if (op == 1) buf[i] = v; else if (op == 2) atomicAdd(&buf[i], v); return buf[i];"
+  )
+  def sL(op: int, i: int, v: float) -> float: ...
+
+  @wp.func_native("__shared__ float buf[64]; if (op == 1) buf[i] = v; return buf[i];")
+  def sb(op: int, i: int, v: float) -> float: ...
+
+  @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sM(op: int, i: int, v: float) -> float: ...
+
+  @wp.func_native(
+    f"__shared__ float buf[{7 * NV}]; if (op == 1) buf[i] = v; else if (op == 2) atomicAdd(&buf[i], v); return buf[i];"
+  )
+  def sV(op: int, i: int, v: float) -> float: ...
+
+  @wp.func
+  def tri(i: int, j: int) -> int:
+    a = wp.max(i, j)
+    return a * (a + 1) // 2 + wp.min(i, j)
+
+  @wp.func
+  def row_col(rowadr: int, colind: wp.array3d[int], w: int, k: int) -> int:
+    if wp.static(SPARSE):
+      return colind[w, 0, rowadr + k]
+    return k
+
+  @wp.func
+  def row_val(rowadr: int, J: wp.array3d[float], w: int, r: int, k: int) -> float:
+    if wp.static(SPARSE):
+      return J[w, 0, rowadr + k]
+    return J[w, r, k]
+
+  @wp.func
+  def row_dot(rowadr: int, nnz: int, colind: wp.array3d[int], J: wp.array3d[float], w: int, r: int, off: int) -> float:
+    """J_r . v for the shared dof vector at offset off."""
+    s = float(0.0)
+    for k in range(nnz):
+      s += row_val(rowadr, J, w, r, k) * sV(0, off + row_col(rowadr, colind, w, k), 0.0)
+    return s
+
+  @wp.func
+  def row_piece(x: float, D: float, f: float, kind: int) -> wp.vec4:
+    """(state, cost, cost', cost'') of a row at x = J qacc - aref; kind 0 eq, 1 friction, 2 ineq."""
+    if kind == 0:
+      return wp.vec4(float(_QUADRATIC), 0.5 * D * x * x, D * x, D)
+    if kind == 1:
+      rf = f / wp.max(D, types.MJ_MINVAL)
+      if x <= -rf:
+        return wp.vec4(float(_LINEARNEG), f * (-0.5 * rf - x), -f, 0.0)
+      if x >= rf:
+        return wp.vec4(float(_LINEARPOS), f * (-0.5 * rf + x), f, 0.0)
+      return wp.vec4(float(_QUADRATIC), 0.5 * D * x * x, D * x, D)
+    if x < 0.0:
+      return wp.vec4(float(_QUADRATIC), 0.5 * D * x * x, D * x, D)
+    return wp.vec4(float(_SATISFIED), 0.0, 0.0, 0.0)
+
+  @wp.func
+  def mark(prof_out: wp.array[wp.int64], lane: int, phase: int, t0: wp.int64) -> wp.int64:
+    if wp.static(PROF):
+      _syncwarp()
+      t = _clock()
+      if lane == 0:
+        wp.atomic_add(prof_out, phase, t - t0)
+      return t
+    return t0
+
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True, "max_unroll": 64})
+  def kernel(
+    # Model:
+    opt_tolerance: wp.array[float],
+    opt_ls_tolerance: wp.array[float],
+    opt_iterations: int,
+    M_elemid: wp.array2d[int],
+    tri_ij: wp.array[int],
+    # Data in:
+    M_in: wp.array2d[float],
+    ne_in: wp.array[int],
+    nf_in: wp.array[int],
+    nefc_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_aref_in: wp.array2d[float],
+    efc_frictionloss_in: wp.array2d[float],
+    qfrc_smooth_in: wp.array2d[float],
+    qacc_warmstart_in: wp.array2d[float],
+    qacc_smooth_in: wp.array2d[float],
+    # Data out:
+    qacc_out: wp.array2d[float],
+    efc_Ma_out: wp.array2d[float],
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    qfrc_constraint_out: wp.array2d[float],
+    solver_niter_out: wp.array[int],
+    prof_out: wp.array[wp.int64],
+  ):
+    w, lane = wp.tid()
+    t_start = _clock()
+    t0 = t_start
+    nefc = wp.min(nefc_in[w], njmax)
+    ne = ne_in[w]
+    nf = nf_in[w]
+    tol = opt_tolerance[w % opt_tolerance.shape[0]]
+    ls_tol = opt_ls_tolerance[w % opt_ls_tolerance.shape[0]]
+    i0 = lane
+    i1 = lane + 32
+
+    # packed M in shared memory, and the inverse trace that scales the termination tests
+    tr = float(0.0)
+    for e in range(lane, NTRI, 32):
+      i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
+      j = e - i * (i + 1) // 2
+      adr = M_elemid[i, j]
+      v = float(0.0)
+      if adr >= 0:
+        v = M_in[w, adr]
+      sM(1, e, v)
+      if i == j:
+        tr += v
+    scale = 1.0 / wp.max(types.MJ_MINVAL, _warp_sum(tr))
+
+    for i in range(lane, NV, 32):
+      q = qacc_warmstart_in[w, i]
+      if wp.static(run_qacc_smooth):
+        use_smooth = nefc == 0
+        if wp.static(not warmstart):
+          use_smooth = True
+        if use_smooth:
+          q = qacc_smooth_in[w, i]
+      sV(1, V_QACC + i, q)
+      sV(1, V_QSM + i, qfrc_smooth_in[w, i])
+    _syncwarp()
+    for i in range(lane, NV, 32):
+      s = float(0.0)
+      for j in range(NV):
+        s += sM(0, tri(i, j), 0.0) * sV(0, V_QACC + j, 0.0)
+      sV(1, V_MA + i, s)
+
+    # the lane's rows stay in registers for the whole solve
+    rx = rowf()  # J qacc - aref
+    rj = rowf()  # J search
+    rD = rowf()
+    rF = rowf()  # frictionloss (friction rows)
+    rk = rowi()  # kind: 0 eq, 1 friction, 2 ineq; -1 past nefc
+    rs = rowi()  # state
+    rn = rowi()  # nonzeros
+    ra = rowi()  # address of the row's nonzeros
+    for t in range(wp.static(RT)):
+      r = lane + 32 * t
+      rk[t] = -1
+      if r < nefc:
+        kind = int(2)
+        if r < ne:
+          kind = 0
+        elif r < ne + nf:
+          kind = 1
+        rk[t] = kind
+        rD[t] = efc_D_in[w, r]
+        if kind == 1:
+          rF[t] = efc_frictionloss_in[w, r]
+        if wp.static(SPARSE):
+          rn[t] = efc_J_rownnz_in[w, r]
+          ra[t] = efc_J_rowadr_in[w, r]
+        else:
+          rn[t] = NV
+        rx[t] = row_dot(ra[t], rn[t], efc_J_colind_in, efc_J_in, w, r, V_QACC) - efc_aref_in[w, r]
+        rs[t] = -1
+    _syncwarp()
+
+    t0 = mark(prof_out, lane, 0, t0)
+    niter = int(0)
+    first = int(1)
+    # factor diagonal reciprocals on the owner lanes (dof k on lane k % 32)
+    id0 = float(1.0)
+    id1 = float(1.0)
+    improvement = float(0.0)
+    alpha = float(1.0)
+    for it in range(opt_iterations + 1):
+      # forces and states at the current point, J' f, and whether the quadratic set changed
+      for i in range(lane, NV, 32):
+        sV(1, V_JTF + i, 0.0)
+      _syncwarp()
+      chg = int(0)
+      for t in range(wp.static(RT)):
+        if rk[t] >= 0:
+          r = lane + 32 * t
+          pc = row_piece(rx[t], rD[t], rF[t], rk[t])
+          state = int(pc[0])
+          if (state == _QUADRATIC) != (rs[t] == _QUADRATIC):
+            chg = 1
+          rs[t] = state
+          force = -pc[2]
+          if force != 0.0:
+            for k in range(rn[t]):
+              sV(2, V_JTF + row_col(ra[t], efc_J_colind_in, w, k), row_val(ra[t], efc_J_in, w, r, k) * force)
+      changed = _warp_any(chg)
+      _syncwarp()
+
+      # gradient = Ma - qfrc_smooth - J' f
+      gd = float(0.0)
+      for i in range(lane, NV, 32):
+        g = sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0) - sV(0, V_JTF + i, 0.0)
+        sV(1, V_GRAD + i, g)
+        gd += g * g
+      grad_dot = _warp_sum(gd)
+
+      if first == 0:
+        niter += 1
+        if alpha == 0.0:
+          break
+        if improvement > 0.0 and scale * improvement < tol:
+          break
+        if scale * wp.sqrt(grad_dot) < tol:
+          break
+        if niter >= opt_iterations:
+          break
+
+      t0 = mark(prof_out, lane, 1, t0)
+      if changed != 0 or first != 0:
+        if wp.static(PROF):
+          if lane == 0:
+            wp.atomic_add(prof_out, _P_FACTORS, wp.int64(1))
+        # H = M + sum over quadratic rows of D J_r' J_r. Lane l accumulates the lower-triangle
+        # entries l + 32 k in registers; per row slot, the quadratic rows are packed into the (free)
+        # factor buffer as dense rows scaled by sqrt(D), then read by all lanes.
+        acc = vece()
+        for t in range(wp.static(RT)):
+          if 32 * t < nefc:
+            quad = int(0)
+            if rk[t] >= 0 and rs[t] == _QUADRATIC:
+              quad = 1
+            mask = _ballot(quad)
+            nq = _popc(mask)
+            if nq > 0:
+              for e in range(lane, nq * NV, 32):
+                sL(1, e, 0.0)
+              _syncwarp()
+              if quad != 0:
+                base = _rank_below(mask, lane) * NV
+                sD = wp.sqrt(rD[t])
+                for k in range(rn[t]):
+                  sL(1, base + row_col(ra[t], efc_J_colind_in, w, k), sD * row_val(ra[t], efc_J_in, w, lane + 32 * t, k))
+              _syncwarp()
+              for kk in range(wp.static(NE_LANE)):
+                e = lane + 32 * kk
+                if e < NTRI:
+                  ij = tri_ij[e]
+                  i = ij >> 8
+                  j = ij & 255
+                  h = float(0.0)
+                  for qr in range(nq):
+                    h += sL(0, qr * NV + i, 0.0) * sL(0, qr * NV + j, 0.0)
+                  acc[kk] = acc[kk] + h
+              _syncwarp()
+        for kk in range(wp.static(NE_LANE)):
+          e = lane + 32 * kk
+          if e < NTRI:
+            ij = tri_ij[e]
+            sL(1, (ij >> 8) * LD + (ij & 255), sM(0, e, 0.0) + acc[kk])
+        _syncwarp()
+
+        t0 = mark(prof_out, lane, 2, t0)
+        # Cholesky: lane r keeps row r < NH in a register window (win[m] = A[r][k + m] at step k,
+        # shifted each step so indices stay static); columns are broadcast through shared memory.
+        # Column k of L goes to row k of the shared upper triangle.
+        win = vecw()
+        for m in range(wp.static(NH)):
+          if m <= lane and lane < NH:
+            win[m] = sL(0, lane * LD + m, 0.0)
+        # tail rows: lane j keeps T[tt] = A[NH + tt][j]; the tail block is replicated on all lanes
+        T = vect()
+        TB = vectb()
+        for tt in range(wp.static(NT)):
+          if lane < NH:
+            T[tt] = sL(0, (NH + tt) * LD + lane, 0.0)
+          for tu in range(wp.static(NT)):
+            if wp.static(tu <= tt):
+              TB[wp.static(tt * (tt + 1) // 2 + tu)] = sL(0, (NH + tt) * LD + NH + tu, 0.0)
+        for k in range(wp.min(NV, NH)):
+          dkk = wp.max(_shfl_f(win[0], k), types.MJ_MINVAL)
+          isq = 1.0 / wp.sqrt(dkk)
+          l = float(0.0)
+          if lane == k:
+            id0 = isq
+          if lane > k and lane < NH:
+            l = win[0] * isq
+            sL(1, k * LD + lane, l)
+            sb(1, lane - k - 1, l)
+          _syncwarp()
+          for m in range(wp.static(NH - 1)):
+            win[m] = win[m + 1] - l * sb(0, m, 0.0)
+          win[NH - 1] = 0.0
+          LT = vect()
+          for tt in range(wp.static(NT)):
+            LT[tt] = _shfl_f(T[tt], k) * isq
+          for tt in range(wp.static(NT)):
+            if lane == tt:
+              sL(1, k * LD + NH + tt, LT[tt])
+          for tt in range(wp.static(NT)):
+            T[tt] = T[tt] - LT[tt] * l
+            for tu in range(wp.static(NT)):
+              if wp.static(tu <= tt):
+                TB[wp.static(tt * (tt + 1) // 2 + tu)] = TB[wp.static(tt * (tt + 1) // 2 + tu)] - LT[tt] * LT[tu]
+          _syncwarp()
+        # the tail block, replicated on every lane; lane 0 stores it
+        for tt in range(wp.static(NT)):
+          dtt = wp.max(TB[wp.static(tt * (tt + 1) // 2 + tt)], types.MJ_MINVAL)
+          isq = 1.0 / wp.sqrt(dtt)
+          if lane == tt:
+            id1 = isq
+          for tv in range(wp.static(NT)):
+            if wp.static(tv > tt):
+              lv = TB[wp.static(tv * (tv + 1) // 2 + tt)] * isq
+              TB[wp.static(tv * (tv + 1) // 2 + tt)] = lv
+              if lane == 0:
+                sL(1, (NH + tt) * LD + NH + tv, lv)
+          for tv in range(wp.static(NT)):
+            for tu in range(wp.static(NT)):
+              if wp.static(tv > tt and tu > tt and tu <= tv):
+                TB[wp.static(tv * (tv + 1) // 2 + tu)] = (
+                  TB[wp.static(tv * (tv + 1) // 2 + tu)]
+                  - TB[wp.static(tv * (tv + 1) // 2 + tt)] * TB[wp.static(tu * (tu + 1) // 2 + tt)]
+                )
+        _syncwarp()
+        t0 = mark(prof_out, lane, 3, t0)
+
+      # search = -H^-1 grad: forward and backward substitution on registers (lane owns dofs i0, i1)
+      x0 = float(0.0)
+      x1 = float(0.0)
+      if i0 < NV:
+        x0 = sV(0, V_GRAD + i0, 0.0)
+      if i1 < NV:
+        x1 = sV(0, V_GRAD + i1, 0.0)
+      for k in range(wp.static(NV)):
+        xk = float(0.0)
+        if k < 32:
+          xk = _shfl_f(x0, k) * _shfl_f(id0, k)
+        else:
+          xk = _shfl_f(x1, k - 32) * _shfl_f(id1, k - 32)
+        if i0 > k and i0 < NV:
+          x0 -= sL(0, k * LD + i0, 0.0) * xk
+        if i1 > k and i1 < NV:
+          x1 -= sL(0, k * LD + i1, 0.0) * xk
+        if i0 == k:
+          x0 = xk
+        if i1 == k:
+          x1 = xk
+      for kk in range(wp.static(NV)):
+        kb = NV - 1 - kk
+        xk = float(0.0)
+        if kb < 32:
+          xk = _shfl_f(x0, kb) * _shfl_f(id0, kb)
+        else:
+          xk = _shfl_f(x1, kb - 32) * _shfl_f(id1, kb - 32)
+        if i0 < kb:
+          x0 -= sL(0, i0 * LD + kb, 0.0) * xk
+        if i1 < kb:
+          x1 -= sL(0, i1 * LD + kb, 0.0) * xk
+        if i0 == kb:
+          x0 = xk
+        if i1 == kb:
+          x1 = xk
+      dec = float(0.0)
+      sn = float(0.0)
+      if i0 < NV:
+        sV(1, V_P + i0, -x0)
+        dec += sV(0, V_GRAD + i0, 0.0) * x0
+        sn += x0 * x0
+      if i1 < NV:
+        sV(1, V_P + i1, -x1)
+        dec += sV(0, V_GRAD + i1, 0.0) * x1
+        sn += x1 * x1
+      decrement = _warp_sum(dec)
+      snorm = wp.sqrt(_warp_sum(sn))
+      if first == 0:
+        if scale * 0.5 * decrement < tol:
+          break
+      first = 0
+      _syncwarp()
+
+      t0 = mark(prof_out, lane, 4, t0)
+      # exact line search along p: Mp, Jp, then the 1-D piecewise quadratic
+      g1 = float(0.0)
+      g2 = float(0.0)
+      for i in range(lane, NV, 32):
+        mp = float(0.0)
+        for j in range(NV):
+          mp += sM(0, tri(i, j), 0.0) * sV(0, V_P + j, 0.0)
+        sV(1, V_MP + i, mp)
+        p = sV(0, V_P + i, 0.0)
+        g1 += p * (sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0))
+        g2 += p * mp
+      g1 = _warp_sum(g1)
+      g2 = _warp_sum(g2)
+      for t in range(wp.static(RT)):
+        if rk[t] >= 0:
+          rj[t] = row_dot(ra[t], rn[t], efc_J_colind_in, efc_J_in, w, lane + 32 * t, V_P)
+      gtol = wp.max(tol * ls_tol * snorm / scale, 1.0e-6)
+
+      t0 = mark(prof_out, lane, 5, t0)
+      a = float(0.0)
+      f0 = float(0.0)
+      fa = float(0.0)
+      lo = float(0.0)
+      hi = float(1.0e30)
+      for ls in range(_LS_MAX + 1):
+        cost = a * g1 + 0.5 * a * a * g2
+        d1 = g1 + a * g2
+        d2 = g2
+        cs = float(0.0)
+        ds = float(0.0)
+        hs = float(0.0)
+        for t in range(wp.static(RT)):
+          if rk[t] >= 0:
+            jvr = rj[t]
+            pc = row_piece(rx[t] + a * jvr, rD[t], rF[t], rk[t])
+            cs += pc[1]
+            ds += pc[2] * jvr
+            hs += pc[3] * jvr * jvr
+        cost += _warp_sum(cs)
+        d1 += _warp_sum(ds)
+        d2 += _warp_sum(hs)
+        if ls == 0:
+          f0 = cost
+        fa = cost
+        if wp.abs(d1) < gtol or ls == _LS_MAX:
+          break
+        if d1 < 0.0:
+          lo = a
+        else:
+          hi = a
+        anew = a - d1 / wp.max(d2, types.MJ_MINVAL)
+        if anew <= lo or anew >= hi:
+          if hi < 1.0e30:
+            anew = 0.5 * (lo + hi)
+          else:
+            anew = 2.0 * wp.max(a, 1.0)
+        if anew == a:
+          break
+        a = anew
+
+      t0 = mark(prof_out, lane, 6, t0)
+      improvement = f0 - fa
+      alpha = a
+      if improvement <= 0.0:
+        alpha = 0.0
+        improvement = 0.0
+      for i in range(lane, NV, 32):
+        sV(1, V_QACC + i, sV(0, V_QACC + i, 0.0) + alpha * sV(0, V_P + i, 0.0))
+        sV(1, V_MA + i, sV(0, V_MA + i, 0.0) + alpha * sV(0, V_MP + i, 0.0))
+      for t in range(wp.static(RT)):
+        rx[t] = rx[t] + alpha * rj[t]
+      _syncwarp()
+      t0 = mark(prof_out, lane, 7, t0)
+
+    # outputs
+    for i in range(lane, NV, 32):
+      qacc_out[w, i] = sV(0, V_QACC + i, 0.0)
+      efc_Ma_out[w, i] = sV(0, V_MA + i, 0.0)
+      qfrc_constraint_out[w, i] = sV(0, V_JTF + i, 0.0)
+    for t in range(wp.static(RT)):
+      if rk[t] >= 0:
+        r = lane + 32 * t
+        pc = row_piece(rx[t], rD[t], rF[t], rk[t])
+        efc_state_out[w, r] = int(pc[0])
+        efc_force_out[w, r] = -pc[2]
+    if lane == 0:
+      solver_niter_out[w] = niter
+      if wp.static(PROF):
+        wp.atomic_max(prof_out, _P_TOTAL, _clock() - t_start)
+
+  return kernel
+
+
+_TRI_IJ = {}
+
+
+def _tri_ij(nv: int) -> wp.array:
+  """(i << 8 | j) of the packed lower-triangle entry e = i (i + 1) / 2 + j."""
+  if nv not in _TRI_IJ:
+    _TRI_IJ[nv] = wp.array([i << 8 | j for i in range(nv) for j in range(i + 1)], dtype=int)
+  return _TRI_IJ[nv]
+
+
+def supported(m: types.Model, d: types.Data) -> bool:
+  return (
+    m.opt.solver == types.SolverType.NEWTON
+    and m.opt.cone == types.ConeType.PYRAMIDAL
+    and m.opt.integrator != types.IntegratorType.DISCRETE
+    and m.nv <= NV_MAX
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+  )
+
+
+def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
+  """Newton solve, one warp per world for the whole solve (see module docstring)."""
+  if m.opt.solver != types.SolverType.NEWTON or m.opt.cone != types.ConeType.PYRAMIDAL:
+    raise NotImplementedError("solve_fused: Newton with pyramidal cones only")
+  if m.nv > NV_MAX:
+    raise NotImplementedError(f"solve_fused: nv <= {NV_MAX}")
+  nv, nworld, njmax = m.nv, d.nworld, d.njmax
+  warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
+  kernel = _solve_fused(nv, njmax, bool(m.is_sparse), warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None)
+  wp.launch_tiled(
+    kernel,
+    dim=nworld,
+    inputs=[
+      m.opt.tolerance,
+      m.opt.ls_tolerance,
+      m.opt.iterations,
+      m.M_elemid,
+      _tri_ij(nv),
+      d.M,
+      d.ne,
+      d.nf,
+      d.nefc,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.frictionloss,
+      d.qfrc_smooth,
+      d.qacc_warmstart,
+      d.qacc_smooth,
+    ],
+    outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, prof],
+    block_dim=32,
+  )

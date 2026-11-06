@@ -14,6 +14,7 @@
 # ==============================================================================
 
 import dataclasses
+import os
 from math import ceil
 from typing import Any
 
@@ -23,6 +24,7 @@ from mujoco_warp._src import derivative
 from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
+from mujoco_warp._src import solver_fused
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
@@ -4606,6 +4608,10 @@ def init_context(m: types.Model, d: types.Data, ctx: SolverContext | InverseCont
     _update_gradient(m, d, ctx, compact=compact)
 
 
+# experiment: fused per-world Newton solve (solver_fused.py)
+_FUSED = os.environ.get("MJW_FUSED") == "1"
+
+
 @event_scope
 def solve(m: types.Model, d: types.Data):
   if m.opt.enableflags & types.EnableBit.SLEEP:
@@ -4622,8 +4628,11 @@ def solve(m: types.Model, d: types.Data):
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.fill_(0)
   else:
-    ctx = _create_solver_context(m, d, inplace_cholesky=True)
-    _solve(m, d, ctx)
+    if _FUSED and solver_fused.supported(m, d):
+      solver_fused.solve_fused(m, d)
+    else:
+      ctx = _create_solver_context(m, d, inplace_cholesky=True)
+      _solve(m, d, ctx)
     if m.opt.noslip_iterations > 0:
       noslip(m, d)
 
