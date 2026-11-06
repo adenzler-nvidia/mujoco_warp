@@ -721,6 +721,8 @@ def supported(m: types.Model, d: types.Data) -> bool:
     and m.opt.integrator != types.IntegratorType.DISCRETE
     and m.nv <= NV_MAX
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    # J' f is scattered with shared-memory atomics
+    and not (m.opt.deterministic & types.DeterminismType.ATOMICS)
   )
 
 
