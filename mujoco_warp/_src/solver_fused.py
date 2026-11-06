@@ -39,7 +39,7 @@ _SATISFIED = int(types.ConstraintState.SATISFIED.value)
 _LINEARNEG = int(types.ConstraintState.LINEARNEG.value)
 _LINEARPOS = int(types.ConstraintState.LINEARPOS.value)
 _LS_MAX = 50
-NV_MAX = 64
+NV_MAX = 40  # the factor's tail rows past 32 are replicated on all lanes: O((nv - 32)^2) registers
 
 
 @wp.func_native(
@@ -96,14 +96,6 @@ _P_NITER = 11
 NPROF = 12
 
 
-# Cholesky broadcast buffer: op 1 writes v[0] at i, 4 writes v at i (16-byte aligned), 0 reads 4
-_SBX = """__shared__ __align__(16) float buf[80];
-if (op == 1) { buf[i] = v[0]; return v; }
-if (op == 4) { *reinterpret_cast<float4*>(&buf[i]) = make_float4(v[0], v[1], v[2], v[3]); return v; }
-float4 c = *reinterpret_cast<const float4*>(&buf[i]);
-return wp::vec4(c.x, c.y, c.z, c.w);"""
-
-
 @cache_kernel
 def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_smooth: bool, prof: bool):
   NV = nv
@@ -115,9 +107,12 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   LD = NV if NV % 2 else NV + 1
   NH = min(NV, 32)  # rows in register windows
   NT = NV - NH  # tail rows (nv > 32), column-distributed in registers
+  HV = (NT + 1 + 3) // 4  # float4 loads of the broadcast header (tail entries and y_k)
+  HS = 4 * HV
   vecw = wp.types.vector(length=NH, dtype=float)
   vect = wp.types.vector(length=max(NT, 1), dtype=float)
   vectb = wp.types.vector(length=max(NT * (NT + 1) // 2, 1), dtype=float)
+  vect1 = wp.types.vector(length=NT + 1, dtype=float)
   rowf = wp.types.vector(length=RT, dtype=float)
   rowi = wp.types.vector(length=RT, dtype=int)
   # assembly: 4 x 4 tiles of the lower triangle, at most two per lane (tile lane + 32 b)
@@ -140,7 +135,16 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   @wp.func_native("__shared__ float buf[64]; if (op == 1) buf[i] = v; return buf[i];")
   def sb(op: int, i: int, v: float) -> float: ...
 
-  @wp.func_native(_SBX)
+  # Cholesky broadcast buffer, two halves of HS + 32: [0, NT) the tail rows' L[NH + t][k], NT y_k,
+  # HS + (j - k - 1) L[j][k]. op 1 writes v[0] at i, 0 reads 4 at i (16-byte aligned).
+  sbx_src = (
+    f"__shared__ __align__(16) float buf[{2 * (HS + 32)}];\n"
+    "if (op == 1) { buf[i] = v[0]; return v; }\n"
+    "float4 c = *reinterpret_cast<const float4*>(&buf[i]);\n"
+    "return wp::vec4(c.x, c.y, c.z, c.w);"
+  )
+
+  @wp.func_native(sbx_src)
   def sbx(op: int, i: int, v: wp.vec4) -> wp.vec4: ...
 
   @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
@@ -460,38 +464,42 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         _syncwarp()
         dn = win[0]  # lane k's pivot at step k
         for k in range(wp.min(NV, NH)):
-          bo = (k & 1) * 40
+          bo = (k & 1) * (HS + 32)
           dkk = wp.max(_shfl_f(dn, k), types.MJ_MINVAL)
           inv = 1.0 / wp.sqrt(dkk)
           l = float(0.0)
           if lane > k and lane < NH:
             l = win[0] * inv
             sL(1, k * LD + lane, l)
-            sbx(1, bo + 4 + lane - k - 1, wp.vec4(l, 0.0, 0.0, 0.0))
+            sbx(1, bo + HS + lane - k - 1, wp.vec4(l, 0.0, 0.0, 0.0))
           if lane == k:
             id0 = inv
             y = y * inv
-            tw = wp.vec4(0.0, 0.0, 0.0, y)
+            sbx(1, bo + NT, wp.vec4(y, 0.0, 0.0, 0.0))
             for tt in range(wp.static(NT)):
               lt = T[tt] * inv
               T[tt] = lt
               sL(1, k * LD + NH + tt, lt)
-              tw[tt] = lt
-            sbx(4, bo, tw)
+              sbx(1, bo + tt, wp.vec4(lt, 0.0, 0.0, 0.0))
           if wp.static(NH > 1):
             dn = win[1] - l * l
           _syncwarp()
-          tv = sbx(0, bo, wp.vec4())
-          yk = tv[3]
+          hdr = vect1()
+          for hv in range(wp.static(HV)):
+            c4 = sbx(0, bo + 4 * hv, wp.vec4())
+            for jj in range(wp.static(4)):
+              if wp.static(4 * hv + jj <= NT):
+                hdr[wp.static(4 * hv + jj)] = c4[jj]
+          yk = hdr[NT]
           y = y - l * yk
           for tt in range(wp.static(NT)):
-            T[tt] = T[tt] - tv[tt] * l
-            bt[tt] = bt[tt] - tv[tt] * yk
+            T[tt] = T[tt] - hdr[tt] * l
+            bt[tt] = bt[tt] - hdr[tt] * yk
             for tu in range(wp.static(NT)):
               if wp.static(tu <= tt):
-                TB[wp.static(tt * (tt + 1) // 2 + tu)] = TB[wp.static(tt * (tt + 1) // 2 + tu)] - tv[tt] * tv[tu]
+                TB[wp.static(tt * (tt + 1) // 2 + tu)] = TB[wp.static(tt * (tt + 1) // 2 + tu)] - hdr[tt] * hdr[tu]
           for grp in range(wp.static((NH + 2) // 4)):
-            c = sbx(0, bo + 4 + 4 * grp, wp.vec4())
+            c = sbx(0, bo + HS + 4 * grp, wp.vec4())
             for jj in range(wp.static(4)):
               if wp.static(4 * grp + jj < NH - 1):
                 win[wp.static(4 * grp + jj)] = win[wp.static(4 * grp + jj + 1)] - l * c[jj]
