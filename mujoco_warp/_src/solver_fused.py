@@ -89,8 +89,11 @@ def _clock() -> wp.int64: ...
 
 
 PHASES = ["init", "constraint+grad", "assembly", "factor", "trisolve", "ls setup", "ls loop", "update"]
-_P_FACTORS = 8  # prof slot: full factorizations
-_P_TOTAL = 9  # prof slot: max cycles of a world
+_P_FACTORS = 8  # prof column: factorizations
+_P_TOTAL = 9  # prof column: cycles of the world
+_P_NEFC = 10
+_P_NITER = 11
+NPROF = 12
 
 
 @cache_kernel
@@ -173,12 +176,12 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     return wp.vec4(float(_SATISFIED), 0.0, 0.0, 0.0)
 
   @wp.func
-  def mark(prof_out: wp.array[wp.int64], lane: int, phase: int, t0: wp.int64) -> wp.int64:
+  def mark(prof_out: wp.array2d[wp.int64], w: int, lane: int, phase: int, t0: wp.int64) -> wp.int64:
     if wp.static(PROF):
       _syncwarp()
       t = _clock()
       if lane == 0:
-        wp.atomic_add(prof_out, phase, t - t0)
+        prof_out[w, phase] = prof_out[w, phase] + (t - t0)
       return t
     return t0
 
@@ -212,9 +215,12 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     efc_state_out: wp.array2d[int],
     qfrc_constraint_out: wp.array2d[float],
     solver_niter_out: wp.array[int],
-    prof_out: wp.array[wp.int64],
+    prof_out: wp.array2d[wp.int64],
+    order_in: wp.array[int],
   ):
     w, lane = wp.tid()
+    if order_in:
+      w = order_in[w]
     t_start = _clock()
     t0 = t_start
     nefc = wp.min(nefc_in[w], njmax)
@@ -263,6 +269,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     rF = rowf()  # frictionloss (friction rows)
     rk = rowi()  # kind: 0 eq, 1 friction, 2 ineq; -1 past nefc
     rs = rowi()  # state
+    rdel = rowi()  # +1 entered / -1 left the quadratic set at the last state update
     rn = rowi()  # nonzeros
     ra = rowi()  # address of the row's nonzeros
     for t in range(wp.static(RT)):
@@ -287,7 +294,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         rs[t] = -1
     _syncwarp()
 
-    t0 = mark(prof_out, lane, 0, t0)
+    t0 = mark(prof_out, w, lane, 0, t0)
     niter = int(0)
     first = int(1)
     # factor diagonal reciprocals on the owner lanes (dof k on lane k % 32)
@@ -295,6 +302,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     id1 = float(1.0)
     improvement = float(0.0)
     alpha = float(1.0)
+    acc = vece()
     for it in range(opt_iterations + 1):
       # forces and states at the current point, J' f, and whether the quadratic set changed
       for i in range(lane, NV, 32):
@@ -302,17 +310,28 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       _syncwarp()
       chg = int(0)
       for t in range(wp.static(RT)):
+        rdel[t] = 0
         if rk[t] >= 0:
           r = lane + 32 * t
           pc = row_piece(rx[t], rD[t], rF[t], rk[t])
           state = int(pc[0])
-          if (state == _QUADRATIC) != (rs[t] == _QUADRATIC):
+          if state == _QUADRATIC and rs[t] != _QUADRATIC:
+            rdel[t] = 1
+            chg = 1
+          elif state != _QUADRATIC and rs[t] == _QUADRATIC:
+            rdel[t] = -1
             chg = 1
           rs[t] = state
           force = -pc[2]
           if force != 0.0:
-            for k in range(rn[t]):
+            # staggered start: rows share leading columns (e.g. a floating base)
+            nnz = rn[t]
+            k = lane % wp.max(nnz, 1)
+            for kq in range(nnz):
               sV(2, V_JTF + row_col(ra[t], efc_J_colind_in, w, k), row_val(ra[t], efc_J_in, w, r, k) * force)
+              k += 1
+              if k == nnz:
+                k = 0
       changed = _warp_any(chg)
       _syncwarp()
 
@@ -335,28 +354,27 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         if niter >= opt_iterations:
           break
 
-      t0 = mark(prof_out, lane, 1, t0)
+      t0 = mark(prof_out, w, lane, 1, t0)
       if changed != 0 or first != 0:
         if wp.static(PROF):
           if lane == 0:
-            wp.atomic_add(prof_out, _P_FACTORS, wp.int64(1))
-        # H = M + sum over quadratic rows of D J_r' J_r. Lane l accumulates the lower-triangle
-        # entries l + 32 k in registers; per row slot, the quadratic rows are packed into the (free)
-        # factor buffer as dense rows scaled by sqrt(D), then read by all lanes.
-        acc = vece()
+            prof_out[w, _P_FACTORS] = prof_out[w, _P_FACTORS] + wp.int64(1)
+        # H = M + C, C = sum over quadratic rows of D J_r' J_r kept in registers across iterations
+        # (lane l owns the lower-triangle entries l + 32 k) and updated with the rows that entered
+        # or left the quadratic set: per row slot, those rows are packed into the (free) factor
+        # buffer as dense rows scaled by sqrt(D), their signs in sb, then read by all lanes.
         for t in range(wp.static(RT)):
           if 32 * t < nefc:
-            quad = int(0)
-            if rk[t] >= 0 and rs[t] == _QUADRATIC:
-              quad = 1
-            mask = _ballot(quad)
+            mask = _ballot(rdel[t])
             nq = _popc(mask)
             if nq > 0:
               for e in range(lane, nq * NV, 32):
                 sL(1, e, 0.0)
               _syncwarp()
-              if quad != 0:
-                base = _rank_below(mask, lane) * NV
+              if rdel[t] != 0:
+                slot = _rank_below(mask, lane)
+                sb(1, slot, float(rdel[t]))
+                base = slot * NV
                 sD = wp.sqrt(rD[t])
                 for k in range(rn[t]):
                   sL(1, base + row_col(ra[t], efc_J_colind_in, w, k), sD * row_val(ra[t], efc_J_in, w, lane + 32 * t, k))
@@ -369,7 +387,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
                   j = ij & 255
                   h = float(0.0)
                   for qr in range(nq):
-                    h += sL(0, qr * NV + i, 0.0) * sL(0, qr * NV + j, 0.0)
+                    h += sb(0, qr, 0.0) * sL(0, qr * NV + i, 0.0) * sL(0, qr * NV + j, 0.0)
                   acc[kk] = acc[kk] + h
               _syncwarp()
         for kk in range(wp.static(NE_LANE)):
@@ -379,7 +397,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             sL(1, (ij >> 8) * LD + (ij & 255), sM(0, e, 0.0) + acc[kk])
         _syncwarp()
 
-        t0 = mark(prof_out, lane, 2, t0)
+        t0 = mark(prof_out, w, lane, 2, t0)
         # Cholesky: lane r keeps row r < NH in a register window (win[m] = A[r][k + m] at step k,
         # shifted each step so indices stay static); columns are broadcast through shared memory.
         # Column k of L goes to row k of the shared upper triangle.
@@ -442,7 +460,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
                   - TB[wp.static(tv * (tv + 1) // 2 + tt)] * TB[wp.static(tu * (tu + 1) // 2 + tt)]
                 )
         _syncwarp()
-        t0 = mark(prof_out, lane, 3, t0)
+        t0 = mark(prof_out, w, lane, 3, t0)
 
       # search = -H^-1 grad: forward and backward substitution on registers (lane owns dofs i0, i1)
       x0 = float(0.0)
@@ -454,9 +472,9 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       for k in range(wp.static(NV)):
         xk = float(0.0)
         if k < 32:
-          xk = _shfl_f(x0, k) * _shfl_f(id0, k)
+          xk = _shfl_f(x0 * id0, k)
         else:
-          xk = _shfl_f(x1, k - 32) * _shfl_f(id1, k - 32)
+          xk = _shfl_f(x1 * id1, k - 32)
         if i0 > k and i0 < NV:
           x0 -= sL(0, k * LD + i0, 0.0) * xk
         if i1 > k and i1 < NV:
@@ -469,9 +487,9 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         kb = NV - 1 - kk
         xk = float(0.0)
         if kb < 32:
-          xk = _shfl_f(x0, kb) * _shfl_f(id0, kb)
+          xk = _shfl_f(x0 * id0, kb)
         else:
-          xk = _shfl_f(x1, kb - 32) * _shfl_f(id1, kb - 32)
+          xk = _shfl_f(x1 * id1, kb - 32)
         if i0 < kb:
           x0 -= sL(0, i0 * LD + kb, 0.0) * xk
         if i1 < kb:
@@ -498,7 +516,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       first = 0
       _syncwarp()
 
-      t0 = mark(prof_out, lane, 4, t0)
+      t0 = mark(prof_out, w, lane, 4, t0)
       # exact line search along p: Mp, Jp, then the 1-D piecewise quadratic
       g1 = float(0.0)
       g2 = float(0.0)
@@ -517,7 +535,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           rj[t] = row_dot(ra[t], rn[t], efc_J_colind_in, efc_J_in, w, lane + 32 * t, V_P)
       gtol = wp.max(tol * ls_tol * snorm / scale, 1.0e-6)
 
-      t0 = mark(prof_out, lane, 5, t0)
+      t0 = mark(prof_out, w, lane, 5, t0)
       a = float(0.0)
       f0 = float(0.0)
       fa = float(0.0)
@@ -559,7 +577,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           break
         a = anew
 
-      t0 = mark(prof_out, lane, 6, t0)
+      t0 = mark(prof_out, w, lane, 6, t0)
       improvement = f0 - fa
       alpha = a
       if improvement <= 0.0:
@@ -571,7 +589,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       for t in range(wp.static(RT)):
         rx[t] = rx[t] + alpha * rj[t]
       _syncwarp()
-      t0 = mark(prof_out, lane, 7, t0)
+      t0 = mark(prof_out, w, lane, 7, t0)
 
     # outputs
     for i in range(lane, NV, 32):
@@ -587,11 +605,14 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     if lane == 0:
       solver_niter_out[w] = niter
       if wp.static(PROF):
-        wp.atomic_max(prof_out, _P_TOTAL, _clock() - t_start)
+        prof_out[w, _P_TOTAL] = _clock() - t_start
+        prof_out[w, _P_NEFC] = wp.int64(nefc)
+        prof_out[w, _P_NITER] = wp.int64(niter)
 
   return kernel
 
 
+_ORDER = __import__("os").environ.get("MJW_FUSED_ORDER", "1") == "1"
 _TRI_IJ = {}
 
 
@@ -612,6 +633,23 @@ def supported(m: types.Model, d: types.Data) -> bool:
   )
 
 
+def _order(d: types.Data) -> wp.array:
+  """Worlds by decreasing nefc: the longest solves start first."""
+  n = d.nworld
+  keys = wp.empty(2 * n, dtype=int)
+  vals = wp.empty(2 * n, dtype=int)
+  wp.launch(_order_keys, dim=n, inputs=[d.nefc], outputs=[keys, vals])
+  wp.utils.radix_sort_pairs(keys, vals, n)
+  return vals
+
+
+@wp.kernel
+def _order_keys(nefc_in: wp.array[int], keys_out: wp.array[int], vals_out: wp.array[int]):
+  w = wp.tid()
+  keys_out[w] = -nefc_in[w]
+  vals_out[w] = w
+
+
 def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
   """Newton solve, one warp per world for the whole solve (see module docstring)."""
   if m.opt.solver != types.SolverType.NEWTON or m.opt.cone != types.ConeType.PYRAMIDAL:
@@ -620,6 +658,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
     raise NotImplementedError(f"solve_fused: nv <= {NV_MAX}")
   nv, nworld, njmax = m.nv, d.nworld, d.njmax
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
+  order = _order(d) if _ORDER else None
   kernel = _solve_fused(nv, njmax, bool(m.is_sparse), warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None)
   wp.launch_tiled(
     kernel,
@@ -645,6 +684,6 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       d.qacc_warmstart,
       d.qacc_smooth,
     ],
-    outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, prof],
+    outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, prof, order],
     block_dim=32,
   )
