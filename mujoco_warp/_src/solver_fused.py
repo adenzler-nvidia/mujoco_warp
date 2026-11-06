@@ -130,8 +130,10 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   V_QACC, V_MA, V_QSM, V_GRAD, V_P, V_MP, V_JTF = (k * NV for k in range(7))
 
   # Shared buffers (one world per block). op 0 reads, 1 writes, 2 adds atomically.
+  # the factor; during the assembly also the staging of up to 32 rows of stride NVP
   @wp.func_native(
-    f"__shared__ float buf[{NV * LD}]; if (op == 1) buf[i] = v; else if (op == 2) atomicAdd(&buf[i], v); return buf[i];"
+    f"__shared__ float buf[{max(NV * LD, 32 * NVP)}]; if (op == 1) buf[i] = v; "
+    "else if (op == 2) atomicAdd(&buf[i], v); return buf[i];"
   )
   def sL(op: int, i: int, v: float) -> float: ...
 
@@ -358,6 +360,8 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         gd += g * g
       grad_dot = _warp_sum(gd)
 
+      if opt_iterations == 0:
+        break
       if first == 0:
         niter += 1
         if alpha == 0.0:
