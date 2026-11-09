@@ -2647,8 +2647,11 @@ def fwd_kinematics(m: Model, d: Data):
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.
   """
-  smooth.kinematics(m, d)
-  smooth.com_pos(m, d)
+  if smooth.position_fused_supported(m, d):
+    smooth.kinematics_com_crb(m, d)
+  else:
+    smooth.kinematics(m, d)
+    smooth.com_pos(m, d)
   smooth.camlight(m, d)
   smooth.flex(m, d)
   smooth.tendon(m, d)
@@ -2672,7 +2675,8 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
 
-  smooth.crb(m, d)
+  if not smooth.position_fused_supported(m, d):  # fused into fwd_kinematics
+    smooth.crb(m, d)
   smooth.tendon_armature(m, d)
   if factorize:
     smooth.factor_m(m, d)
