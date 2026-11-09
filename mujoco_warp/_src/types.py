@@ -1297,7 +1297,6 @@ class Model:
     nsensor: number of sensors
     nkey: number of keyframes
     nmocap: number of mocap bodies
-    ngravcomp: number of bodies with nonzero gravcomp
     nplugin: number of plugin instances
     nplastic: number of plastic reference elements
     nJmom: number of non-zeros in actuator_moment
@@ -1874,7 +1873,6 @@ class Model:
   nsensor: int
   nkey: int
   nmocap: int
-  ngravcomp: int
   nplugin: int
   nplastic: int
   nJmom: int
