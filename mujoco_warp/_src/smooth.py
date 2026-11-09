@@ -1012,6 +1012,198 @@ def kinematics_com_crb(m: Model, d: Data):
   _launch_kinematics_fused(m, d, with_com=True)
 
 
+@cache_kernel
+def _velocity_fused(nbody: int, nv: int, gravity: bool):
+  """com_vel and rne (bias forces, no accelerations) in one kernel, one 32-lane block per world."""
+  NBODY = nbody
+  NV = nv
+  NBK = (nbody + 31) // 32
+  vbi = wp.types.vector(length=NBK, dtype=int)
+  O_CVEL = 0
+  O_CACC = O_CVEL + 6 * nbody
+  O_CFRC = O_CACC + 6 * nbody
+  O_CINT = O_CFRC + 6 * nbody
+  NSH = O_CINT + 6 * nbody
+
+  @wp.func_native(f"__shared__ float buf[{NSH}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sh(op: int, i: int, v: float) -> float: ...
+
+  @wp.func
+  def sh6(i: int) -> wp.spatial_vector:
+    return wp.spatial_vector(
+      sh(0, i, 0.0), sh(0, i + 1, 0.0), sh(0, i + 2, 0.0), sh(0, i + 3, 0.0), sh(0, i + 4, 0.0), sh(0, i + 5, 0.0)
+    )
+
+  @wp.func
+  def sh6w(i: int, v: wp.spatial_vector):
+    for k in range(6):
+      sh(1, i + k, v[k])
+
+  @wp.func_native("__syncwarp();")
+  def syncwarp(): ...
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_gravity: wp.array[wp.vec3],
+    body_parentid: wp.array[int],
+    body_jntnum: wp.array[int],
+    body_jntadr: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_subtreenum: wp.array[int],
+    jnt_type: wp.array[int],
+    dof_bodyid: wp.array[int],
+    body_depth: wp.array[int],
+    nlevel: int,
+    # Data in:
+    qvel_in: wp.array2d[float],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cinert_in: wp.array2d[vec10],
+    # Data out:
+    cvel_out: wp.array2d[wp.spatial_vector],
+    cdof_dot_out: wp.array2d[wp.spatial_vector],
+    cacc_out: wp.array2d[wp.spatial_vector],
+    cfrc_int_out: wp.array2d[wp.spatial_vector],
+    qfrc_bias_out: wp.array2d[float],
+  ):
+    worldid, lane = wp.tid()
+    qvel = qvel_in[worldid]
+    cdof = cdof_in[worldid]
+
+    o_lev = vbi()
+    o_pid = vbi()
+    o_jntadr = vbi()
+    o_jntnum = vbi()
+    o_dofadr = vbi()
+    for kk in range(wp.static(NBK)):
+      bodyid = lane + 32 * kk
+      o_lev[kk] = -1
+      if bodyid > 0 and bodyid < NBODY:
+        o_lev[kk] = body_depth[bodyid]
+        o_pid[kk] = body_parentid[bodyid]
+        o_jntadr[kk] = body_jntadr[bodyid]
+        o_jntnum[kk] = body_jntnum[bodyid]
+        o_dofadr[kk] = body_dofadr[bodyid]
+
+    if lane == 0:
+      zero = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+      sh6w(O_CVEL, zero)
+      cvel_out[worldid, 0] = zero
+      cacc0 = zero
+      if wp.static(gravity):
+        cacc0 = wp.spatial_vector(wp.vec3(0.0), -opt_gravity[worldid % opt_gravity.shape[0]])
+      sh6w(O_CACC, cacc0)
+      cacc_out[worldid, 0] = cacc0
+    syncwarp()
+
+    # velocities and accelerations down the tree (as _comvel_branch and _cacc_branch)
+    for lev in range(1, nlevel):
+      for kk in range(wp.static(NBK)):
+        if o_lev[kk] == lev:
+          bodyid = lane + 32 * kk
+          pid = o_pid[kk]
+          cvel = sh6(O_CVEL + 6 * pid)
+          cacc = sh6(O_CACC + 6 * pid)
+          dofid = o_dofadr[kk]
+          for j in range(o_jntadr[kk], o_jntadr[kk] + o_jntnum[kk]):
+            jt = jnt_type[j]
+            if jt == JointType.FREE:
+              for k in range(3):
+                cdof_dot_out[worldid, dofid + k] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                cvel += cdof[dofid + k] * qvel[dofid + k]
+              for k in range(3, 6):
+                cd = math.motion_cross(cvel, cdof[dofid + k])
+                cdof_dot_out[worldid, dofid + k] = cd
+                cacc += cd * qvel[dofid + k]
+              for k in range(3, 6):
+                cvel += cdof[dofid + k] * qvel[dofid + k]
+              dofid += 6
+            elif jt == JointType.BALL:
+              for k in range(3):
+                cd = math.motion_cross(cvel, cdof[dofid + k])
+                cdof_dot_out[worldid, dofid + k] = cd
+                cacc += cd * qvel[dofid + k]
+              for k in range(3):
+                cvel += cdof[dofid + k] * qvel[dofid + k]
+              dofid += 3
+            else:
+              cd = math.motion_cross(cvel, cdof[dofid])
+              cdof_dot_out[worldid, dofid] = cd
+              cacc += cd * qvel[dofid]
+              cvel += cdof[dofid] * qvel[dofid]
+              dofid += 1
+          sh6w(O_CVEL + 6 * bodyid, cvel)
+          sh6w(O_CACC + 6 * bodyid, cacc)
+          cvel_out[worldid, bodyid] = cvel
+          cacc_out[worldid, bodyid] = cacc
+      syncwarp()
+
+    # body forces (as _cfrc), their subtree sums (as _cfrc_subtree, _cfrc_world), qfrc_bias
+    for bodyid in range(lane, NBODY, 32):
+      frc = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+      if bodyid > 0:
+        cinert = cinert_in[worldid, bodyid]
+        cvel = sh6(O_CVEL + 6 * bodyid)
+        frc = math.inert_vec(cinert, sh6(O_CACC + 6 * bodyid))
+        frc += math.motion_cross_force(cvel, math.inert_vec(cinert, cvel))
+      sh6w(O_CFRC + 6 * bodyid, frc)
+    syncwarp()
+    for bodyid in range(lane + 1, NBODY, 32):
+      frc = sh6(O_CFRC + 6 * bodyid)
+      for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+        frc += sh6(O_CFRC + 6 * j)
+      sh6w(O_CINT + 6 * bodyid, frc)
+      cfrc_int_out[worldid, bodyid] = frc
+    syncwarp()
+    if lane == 0:
+      frc = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+      rootid = int(1)
+      while rootid < NBODY:
+        frc += sh6(O_CINT + 6 * rootid)
+        rootid += body_subtreenum[rootid]
+      sh6w(O_CINT, frc)
+      cfrc_int_out[worldid, 0] = frc
+    syncwarp()
+    for dofid in range(lane, NV, 32):
+      qfrc_bias_out[worldid, dofid] = wp.dot(cdof[dofid], sh6(O_CINT + 6 * dof_bodyid[dofid]))
+
+  return kernel
+
+
+def velocity_fused_supported(m: Model, d: Data) -> bool:
+  """Whether fwd_velocity computes com_vel and rne in one fused kernel."""
+  if not _KIN_FUSED or m.nbody > _KIN_FUSED_MAX_BODY or not d.qpos.device.is_cuda:
+    return False
+  return 24 * m.nbody <= _POS_FUSED_MAX_SHARED
+
+
+def com_vel_rne(m: Model, d: Data):
+  """com_vel and rne (flg_acc=False) in one kernel: velocities and forces stay in shared memory."""
+  _, _, nlevel, body_depth = _kin_levels(m)
+  gravity = not (m.opt.disableflags & DisableBit.GRAVITY)
+  wp.launch_tiled(
+    _velocity_fused(m.nbody, m.nv, gravity),
+    dim=d.nworld,
+    inputs=[
+      m.opt.gravity,
+      m.body_parentid,
+      m.body_jntnum,
+      m.body_jntadr,
+      m.body_dofadr,
+      m.body_subtreenum,
+      m.jnt_type,
+      m.dof_bodyid,
+      body_depth,
+      nlevel,
+      d.qvel,
+      d.cdof,
+      d.cinert,
+    ],
+    outputs=[d.cvel, d.cdof_dot, d.cacc, d.cfrc_int, d.qfrc_bias],
+    block_dim=32,
+  )
+
+
 @event_scope
 def kinematics(m: Model, d: Data):
   """Computes forward kinematics for all bodies, sites, geoms, and flexible elements.

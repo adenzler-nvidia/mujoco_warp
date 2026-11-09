@@ -2779,9 +2779,14 @@ def fwd_velocity(m: Model, d: Data):
     outputs=[d.ten_velocity],
   )
 
-  smooth.com_vel(m, d)
+  fused = smooth.velocity_fused_supported(m, d)
+  if fused:  # com_vel and rne: passive reads neither rne's inputs nor its outputs
+    smooth.com_vel_rne(m, d)
+  else:
+    smooth.com_vel(m, d)
   passive.passive(m, d)
-  smooth.rne(m, d)
+  if not fused:
+    smooth.rne(m, d)
   smooth.tendon_bias(m, d, d.qfrc_bias)
   if m.opt.integrator == IntegratorType.DISCRETE:
     derivative.eff_shift(m, d)
