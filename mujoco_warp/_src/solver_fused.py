@@ -160,6 +160,12 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     "return wp::vec4(c.x, c.y, c.z, c.w);"
   )
 
+  # MuJoCo line search rows (jaref, jv, D, frictionloss at k * NJ + r), read in rolled loops
+  NJ = njmax
+
+  @wp.func_native(f"__shared__ float buf[{4 * NJ if ls_mujoco else 4}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sR(op: int, i: int, v: float) -> float: ...
+
   @wp.func_native(sbx_src)
   def sbx(op: int, i: int, v: wp.vec4) -> wp.vec4: ...
 
@@ -330,6 +336,9 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           rn[t] = NV
         rx[t] = row_dot(ra[t], rn[t], efc_J_colind_in, efc_J_in, w, r, V_QACC) - efc_aref_in[w, r]
         rs[t] = -1
+        if wp.static(LS_MUJOCO):
+          sR(1, 2 * NJ + r, rD[t])
+          sR(1, 3 * NJ + r, rF[t])
     _syncwarp()
 
     t0 = mark(prof_out, w, lane, 0, t0)
@@ -663,7 +672,11 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             lg1 += jvD * rx[t]
             lg2 += 0.5 * rj[t] * jvD
           elif rk[t] > 0:
-            lp0 += ev_zero(lane + 32 * t, ne, nf, rD[t], fl_w, rx[t], rj[t])
+            sR(1, lane + 32 * t, rx[t])
+            sR(1, NJ + lane + 32 * t, rj[t])
+        _syncwarp()
+        for r in range(ne + lane, nefc, 32):
+          lp0 += ev_zero(r, ne, nf, sR(0, 2 * NJ + r, 0.0), fl_w, sR(0, r, 0.0), sR(0, NJ + r, 0.0))
         qg = wp.vec3(0.0, _warp_sum(lg1), _warp_sum(lg2))
         p0s = _warp_sum3(lp0)
         p0 = wp.vec3(qg[0], qg[1], 2.0 * qg[2]) + p0s
@@ -675,9 +688,8 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         lo_in = wp.vec3(0.0)
         if not ls_converged:
           l1 = wp.vec3(0.0)
-          for t in range(wp.static(RT)):
-            if rk[t] > 0:
-              l1 += ev_one(lane + 32 * t, lo_alpha_in, ne, nf, rD[t], fl_w, rx[t], rj[t])
+          for r in range(ne + lane, nefc, 32):
+            l1 += ev_one(r, lo_alpha_in, ne, nf, sR(0, 2 * NJ + r, 0.0), fl_w, sR(0, r, 0.0), sR(0, NJ + r, 0.0))
           lo_in = ev_quad(qg, lo_alpha_in) + _warp_sum3(l1)
           if wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0:
             ls_converged = True
@@ -696,14 +708,22 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             a_lo = wp.vec3(0.0)
             a_hi = wp.vec3(0.0)
             a_mid = wp.vec3(0.0)
-            for t in range(wp.static(RT)):
-              if rk[t] > 0:
-                r_lo, r_hi, r_mid = ev_three(
-                  lane + 32 * t, lo_next_alpha, hi_next_alpha, mid_alpha, ne, nf, rD[t], fl_w, rx[t], rj[t]
-                )
-                a_lo += r_lo
-                a_hi += r_hi
-                a_mid += r_mid
+            for r in range(ne + lane, nefc, 32):
+              r_lo, r_hi, r_mid = ev_three(
+                r,
+                lo_next_alpha,
+                hi_next_alpha,
+                mid_alpha,
+                ne,
+                nf,
+                sR(0, 2 * NJ + r, 0.0),
+                fl_w,
+                sR(0, r, 0.0),
+                sR(0, NJ + r, 0.0),
+              )
+              a_lo += r_lo
+              a_hi += r_hi
+              a_mid += r_mid
             g_lo, g_hi, g_mid = ev_quad3(qg, lo_next_alpha, hi_next_alpha, mid_alpha)
             lo_next = g_lo + _warp_sum3(a_lo)
             hi_next = g_hi + _warp_sum3(a_hi)
