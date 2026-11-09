@@ -839,6 +839,18 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     body_depth[i] = body_depth[mjm.body_parentid[i]] + 1
     bodies.setdefault(body_depth[i], []).append(i)
   m.body_tree = tuple(wp.array(bodies[i], dtype=int) for i in sorted(bodies))
+  # experiment: flattened levels for the fused kinematics (here: no device reads under capture)
+  level_bodies, level_start = [], [0]
+  for i in sorted(bodies):
+    level_bodies.extend(int(b) for b in bodies[i])
+    level_start.append(len(level_bodies))
+  from mujoco_warp._src import smooth as _smooth  # noqa: PLC0415
+
+  _smooth._KIN_LEVELS[id(m.body_tree)] = (
+    wp.array(level_bodies, dtype=int),
+    wp.array(level_start, dtype=int),
+    len(m.body_tree),
+  )
 
   # Subtree sizes include the body itself; parents precede their descendants.
   m.body_subtreenum = np.ones(mjm.nbody, dtype=int)

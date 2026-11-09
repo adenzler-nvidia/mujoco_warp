@@ -886,21 +886,36 @@ def supported(m: types.Model, d: types.Data) -> bool:
   )
 
 
-def _order(d: types.Data) -> wp.array:
-  """Worlds by decreasing nefc: the longest solves start first."""
-  n = d.nworld
-  keys = wp.empty(2 * n, dtype=int)
-  vals = wp.empty(2 * n, dtype=int)
-  wp.launch(_order_keys, dim=n, inputs=[d.nefc], outputs=[keys, vals])
-  wp.utils.radix_sort_pairs(keys, vals, n)
-  return vals
+_NBUCKET = 16
 
 
 @wp.kernel
-def _order_keys(nefc_in: wp.array[int], keys_out: wp.array[int], vals_out: wp.array[int]):
+def _order_count(njmax: int, nefc_in: wp.array[int], count_out: wp.array[int]):
   w = wp.tid()
-  keys_out[w] = -nefc_in[w]
-  vals_out[w] = w
+  b = _NBUCKET - 1 - wp.min(nefc_in[w] * _NBUCKET // (njmax + 1), _NBUCKET - 1)
+  wp.atomic_add(count_out, b, 1)
+
+
+@wp.kernel
+def _order_scatter(
+  njmax: int, nefc_in: wp.array[int], count_in: wp.array[int], cursor_out: wp.array[int], order_out: wp.array[int]
+):
+  w = wp.tid()
+  b = _NBUCKET - 1 - wp.min(nefc_in[w] * _NBUCKET // (njmax + 1), _NBUCKET - 1)
+  offset = int(0)
+  for i in range(b):
+    offset += count_in[i]
+  order_out[offset + wp.atomic_add(cursor_out, b, 1)] = w
+
+
+def _order(d: types.Data) -> wp.array:
+  """Worlds in buckets of decreasing nefc: the longest solves start first."""
+  n = d.nworld
+  counts = wp.zeros(2 * _NBUCKET, dtype=int)
+  order = wp.empty(n, dtype=int)
+  wp.launch(_order_count, dim=n, inputs=[d.njmax, d.nefc], outputs=[counts[:_NBUCKET]])
+  wp.launch(_order_scatter, dim=n, inputs=[d.njmax, d.nefc, counts[:_NBUCKET]], outputs=[counts[_NBUCKET:], order])
+  return order
 
 
 def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):

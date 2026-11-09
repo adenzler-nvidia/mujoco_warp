@@ -455,6 +455,178 @@ def _flex_edges(
   flexedge_velocity_out[worldid, edgeid] = vel
 
 
+# experiment: kinematics, inertial / geom / site frames in one kernel, one 32-lane block per world,
+# tree levels in order with the parent poses in shared memory (MJW_KIN_FUSED=1)
+_KIN_FUSED = __import__("os").environ.get("MJW_KIN_FUSED") == "1"
+_KIN_FUSED_MAX_BODY = 256
+_KIN_LEVELS = {}
+
+
+def _kin_levels(m: Model):
+  """Bodies by tree level (flattened) and level offsets, for the fused kinematics."""
+  key = id(m.body_tree)
+  if key not in _KIN_LEVELS:
+    bodies, start = [], [0]
+    for level in m.body_tree:
+      bodies.extend(level.numpy().tolist())
+      start.append(len(bodies))
+    _KIN_LEVELS[key] = (wp.array(bodies, dtype=int), wp.array(start, dtype=int), len(m.body_tree))
+  return _KIN_LEVELS[key]
+
+
+@cache_kernel
+def _kinematics_fused(nbody: int):
+  NBODY = nbody
+
+  @wp.func_native(
+    f"__shared__ float buf[{3 * nbody}]; if (op == 1) {{ buf[3 * i] = v[0]; buf[3 * i + 1] = v[1]; "
+    "buf[3 * i + 2] = v[2]; return v; } return wp::vec3(buf[3 * i], buf[3 * i + 1], buf[3 * i + 2]);"
+  )
+  def spos(op: int, i: int, v: wp.vec3) -> wp.vec3: ...
+
+  @wp.func_native(
+    f"__shared__ float buf[{4 * nbody}]; if (op == 1) {{ buf[4 * i] = v[0]; buf[4 * i + 1] = v[1]; "
+    "buf[4 * i + 2] = v[2]; buf[4 * i + 3] = v[3]; return v; } "
+    "return wp::quat(buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]);"
+  )
+  def squat(op: int, i: int, v: wp.quat) -> wp.quat: ...
+
+  @wp.func_native("__syncwarp();")
+  def syncwarp(): ...
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    ngeom: int,
+    nsite: int,
+    qpos0: wp.array2d[float],
+    body_parentid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_mocapid: wp.array[int],
+    body_jntnum: wp.array[int],
+    body_jntadr: wp.array[int],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    body_ipos: wp.array2d[wp.vec3],
+    body_iquat: wp.array2d[wp.quat],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_pos: wp.array2d[wp.vec3],
+    jnt_axis: wp.array2d[wp.vec3],
+    geom_bodyid: wp.array[int],
+    geom_pos: wp.array2d[wp.vec3],
+    geom_quat: wp.array2d[wp.quat],
+    site_bodyid: wp.array[int],
+    site_pos: wp.array2d[wp.vec3],
+    site_quat: wp.array2d[wp.quat],
+    level_bodies: wp.array[int],
+    level_start: wp.array[int],
+    nlevel: int,
+    # Data in:
+    qpos_in: wp.array2d[float],
+    mocap_pos_in: wp.array2d[wp.vec3],
+    mocap_quat_in: wp.array2d[wp.quat],
+    # Data out:
+    xpos_out: wp.array2d[wp.vec3],
+    xquat_out: wp.array2d[wp.quat],
+    xanchor_out: wp.array2d[wp.vec3],
+    xaxis_out: wp.array2d[wp.vec3],
+    xipos_out: wp.array2d[wp.vec3],
+    xiquat_out: wp.array2d[wp.quat],
+    geom_xpos_out: wp.array2d[wp.vec3],
+    geom_xquat_out: wp.array2d[wp.quat],
+    site_xpos_out: wp.array2d[wp.vec3],
+    site_xquat_out: wp.array2d[wp.quat],
+  ):
+    worldid, lane = wp.tid()
+    qpos = qpos_in[worldid]
+    jnt_pos_id = worldid % jnt_pos.shape[0]
+
+    if lane == 0:
+      spos(1, 0, xpos_out[worldid, 0])
+      squat(1, 0, xquat_out[worldid, 0])
+    syncwarp()
+
+    for lev in range(1, nlevel):
+      for k in range(level_start[lev] + lane, level_start[lev + 1], 32):
+        bodyid = level_bodies[k]
+        pid = body_parentid[bodyid]
+        jntadr = body_jntadr[bodyid]
+        jntnum = body_jntnum[bodyid]
+        free = False
+        if jntnum == 1:
+          if jnt_type[jntadr] == JointType.FREE:
+            free = True
+        if free:
+          qadr = jnt_qposadr[jntadr]
+          xpos = wp.vec3(qpos[qadr], qpos[qadr + 1], qpos[qadr + 2])
+          xquat = wp.normalize(wp.quat(qpos[qadr + 3], qpos[qadr + 4], qpos[qadr + 5], qpos[qadr + 6]))
+          xanchor_out[worldid, jntadr] = xpos
+          xaxis_out[worldid, jntadr] = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
+        else:
+          mocapid = body_mocapid[bodyid]
+          if mocapid >= 0:
+            xpos = mocap_pos_in[worldid, mocapid]
+            xquat = mocap_quat_in[worldid, mocapid]
+          else:
+            xpos = body_pos[worldid % body_pos.shape[0], bodyid]
+            xquat = body_quat[worldid % body_quat.shape[0], bodyid]
+          if pid >= 0:
+            pquat = squat(0, pid, wp.quat())
+            xpos = math.rot_vec_quat(xpos, pquat) + spos(0, pid, wp.vec3())
+            xquat = math.mul_quat(pquat, xquat)
+          for _ in range(jntnum):
+            qadr = jnt_qposadr[jntadr]
+            jnt_type_ = jnt_type[jntadr]
+            jnt_axis_ = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
+            xanchor = math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat) + xpos
+            xaxis = math.rot_vec_quat(jnt_axis_, xquat)
+            if jnt_type_ == JointType.BALL:
+              qloc = wp.normalize(wp.quat(qpos[qadr + 0], qpos[qadr + 1], qpos[qadr + 2], qpos[qadr + 3]))
+              xquat = math.mul_quat(xquat, qloc)
+              xpos = xanchor - math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat)
+            elif jnt_type_ == JointType.SLIDE:
+              xpos += xaxis * (qpos[qadr] - qpos0[worldid % qpos0.shape[0], qadr])
+            elif jnt_type_ == JointType.HINGE:
+              qpos0_ = qpos0[worldid % qpos0.shape[0], qadr]
+              qloc_ = math.axis_angle_to_quat(jnt_axis_, qpos[qadr] - qpos0_)
+              xquat = math.mul_quat(xquat, qloc_)
+              xpos = xanchor - math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat)
+            xanchor_out[worldid, jntadr] = xanchor
+            xaxis_out[worldid, jntadr] = xaxis
+            jntadr += 1
+          xquat = wp.normalize(xquat)
+        spos(1, bodyid, xpos)
+        squat(1, bodyid, xquat)
+        xpos_out[worldid, bodyid] = xpos
+        xquat_out[worldid, bodyid] = xquat
+      syncwarp()
+
+    for bodyid in range(lane, NBODY, 32):
+      xpos = spos(0, bodyid, wp.vec3())
+      xquat = squat(0, bodyid, wp.quat())
+      xipos_out[worldid, bodyid] = xpos + math.rot_vec_quat(body_ipos[worldid % body_ipos.shape[0], bodyid], xquat)
+      xiquat_out[worldid, bodyid] = math.mul_quat(xquat, body_iquat[worldid % body_iquat.shape[0], bodyid])
+
+    for geomid in range(lane, ngeom, 32):
+      bodyid = geom_bodyid[geomid]
+      if body_weldid[bodyid] != 0 or body_mocapid[body_rootid[bodyid]] != -1:
+        xpos = spos(0, bodyid, wp.vec3())
+        xquat = squat(0, bodyid, wp.quat())
+        geom_xpos_out[worldid, geomid] = xpos + math.rot_vec_quat(geom_pos[worldid % geom_pos.shape[0], geomid], xquat)
+        geom_xquat_out[worldid, geomid] = math.mul_quat(xquat, geom_quat[worldid % geom_quat.shape[0], geomid])
+
+    for siteid in range(lane, nsite, 32):
+      bodyid = site_bodyid[siteid]
+      xpos = spos(0, bodyid, wp.vec3())
+      xquat = squat(0, bodyid, wp.quat())
+      site_xpos_out[worldid, siteid] = xpos + math.rot_vec_quat(site_pos[worldid % site_pos.shape[0], siteid], xquat)
+      site_xquat_out[worldid, siteid] = math.mul_quat(xquat, site_quat[worldid % site_quat.shape[0], siteid])
+
+  return kernel
+
+
 @event_scope
 def kinematics(m: Model, d: Data):
   """Computes forward kinematics for all bodies, sites, geoms, and flexible elements.
@@ -463,6 +635,58 @@ def kinematics(m: Model, d: Data):
   derived positions and orientations of geoms, sites, and flexible elements, based on the
   current joint positions and any attached mocap bodies.
   """
+  if _KIN_FUSED and m.nbody <= _KIN_FUSED_MAX_BODY:
+    level_bodies, level_start, nlevel = _kin_levels(m)
+    wp.launch_tiled(
+      _kinematics_fused(m.nbody),
+      dim=d.nworld,
+      inputs=[
+        m.ngeom,
+        m.nsite,
+        m.qpos0,
+        m.body_parentid,
+        m.body_rootid,
+        m.body_weldid,
+        m.body_mocapid,
+        m.body_jntnum,
+        m.body_jntadr,
+        m.body_pos,
+        m.body_quat,
+        m.body_ipos,
+        m.body_iquat,
+        m.jnt_type,
+        m.jnt_qposadr,
+        m.jnt_pos,
+        m.jnt_axis,
+        m.geom_bodyid,
+        m.geom_pos,
+        m.geom_quat,
+        m.site_bodyid,
+        m.site_pos,
+        m.site_quat,
+        level_bodies,
+        level_start,
+        nlevel,
+        d.qpos,
+        d.mocap_pos,
+        d.mocap_quat,
+      ],
+      outputs=[
+        d.xpos,
+        d.xquat,
+        d.xanchor,
+        d.xaxis,
+        d.xipos,
+        d.xiquat,
+        d.geom_xpos,
+        d.geom_xquat,
+        d.site_xpos,
+        d.site_xquat,
+      ],
+      block_dim=32,
+    )
+    return
+
   wp.launch(
     _kinematics_branch,
     dim=(d.nworld, m.nbranch),
