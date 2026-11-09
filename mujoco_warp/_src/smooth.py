@@ -470,13 +470,21 @@ def _kin_levels(m: Model):
     for level in m.body_tree:
       bodies.extend(level.numpy().tolist())
       start.append(len(bodies))
-    _KIN_LEVELS[key] = (wp.array(bodies, dtype=int), wp.array(start, dtype=int), len(m.body_tree))
+    depth = [0] * m.nbody
+    for lev, level in enumerate(m.body_tree):
+      for b in level.numpy().tolist():
+        depth[b] = lev
+    _KIN_LEVELS[key] = (wp.array(bodies, dtype=int), wp.array(start, dtype=int), len(m.body_tree), wp.array(depth, dtype=int))
   return _KIN_LEVELS[key]
 
 
 @cache_kernel
 def _kinematics_fused(nbody: int):
   NBODY = nbody
+  NBK = (nbody + 31) // 32  # bodies per lane
+  vbi = wp.types.vector(length=NBK, dtype=int)
+  vb3 = wp.types.vector(length=3 * NBK, dtype=float)
+  vb4 = wp.types.vector(length=4 * NBK, dtype=float)
 
   @wp.func_native(
     f"__shared__ float buf[{3 * nbody}]; if (op == 1) {{ buf[3 * i] = v[0]; buf[3 * i + 1] = v[1]; "
@@ -520,8 +528,7 @@ def _kinematics_fused(nbody: int):
     site_bodyid: wp.array[int],
     site_pos: wp.array2d[wp.vec3],
     site_quat: wp.array2d[wp.quat],
-    level_bodies: wp.array[int],
-    level_start: wp.array[int],
+    body_depth: wp.array[int],
     nlevel: int,
     # Data in:
     qpos_in: wp.array2d[float],
@@ -548,59 +555,142 @@ def _kinematics_fused(nbody: int):
       squat(1, 0, xquat_out[worldid, 0])
     syncwarp()
 
-    for lev in range(1, nlevel):
-      for k in range(level_start[lev] + lane, level_start[lev + 1], 32):
-        bodyid = level_bodies[k]
-        pid = body_parentid[bodyid]
+    # lane l owns bodies l + 32 k: their model data and joint state are loaded up front, so the
+    # level loop only waits on the parent poses in shared memory
+    o_pid = vbi()
+    o_lev = vbi()
+    o_kind = vbi()  # 0 world child / fixed chain, 1 free, 2 regular (first joint preloaded)
+    o_jntadr = vbi()
+    o_jntnum = vbi()
+    o_jtype = vbi()
+    o_pos = vb3()
+    o_quat = vb4()
+    o_jpos = vb3()
+    o_jaxis = vb3()
+    o_q = vb4()  # free: qpos[3:7]; ball: qpos[0:4]; hinge / slide: q - qpos0 in [0]
+    o_qp = vb3()  # free: qpos[0:3]
+    for kk in range(wp.static(NBK)):
+      bodyid = lane + 32 * kk
+      o_lev[kk] = -1
+      if bodyid > 0 and bodyid < NBODY:
+        o_lev[kk] = body_depth[bodyid]
+        o_pid[kk] = body_parentid[bodyid]
         jntadr = body_jntadr[bodyid]
         jntnum = body_jntnum[bodyid]
-        free = False
-        if jntnum == 1:
-          if jnt_type[jntadr] == JointType.FREE:
-            free = True
-        if free:
+        o_jntadr[kk] = jntadr
+        o_jntnum[kk] = jntnum
+        o_kind[kk] = 0
+        jt = int(-1)
+        if jntnum >= 1:
+          jt = jnt_type[jntadr]
           qadr = jnt_qposadr[jntadr]
-          xpos = wp.vec3(qpos[qadr], qpos[qadr + 1], qpos[qadr + 2])
-          xquat = wp.normalize(wp.quat(qpos[qadr + 3], qpos[qadr + 4], qpos[qadr + 5], qpos[qadr + 6]))
-          xanchor_out[worldid, jntadr] = xpos
-          xaxis_out[worldid, jntadr] = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
+          o_jtype[kk] = jt
+          _v = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
+          o_jaxis[3 * kk] = _v[0]
+          o_jaxis[3 * kk + 1] = _v[1]
+          o_jaxis[3 * kk + 2] = _v[2]
+          _v = jnt_pos[jnt_pos_id, jntadr]
+          o_jpos[3 * kk] = _v[0]
+          o_jpos[3 * kk + 1] = _v[1]
+          o_jpos[3 * kk + 2] = _v[2]
+          if jt == JointType.FREE:
+            _v = wp.vec3(qpos[qadr], qpos[qadr + 1], qpos[qadr + 2])
+            o_qp[3 * kk] = _v[0]
+            o_qp[3 * kk + 1] = _v[1]
+            o_qp[3 * kk + 2] = _v[2]
+            _q4 = wp.quat(qpos[qadr + 3], qpos[qadr + 4], qpos[qadr + 5], qpos[qadr + 6])
+            o_q[4 * kk] = _q4[0]
+            o_q[4 * kk + 1] = _q4[1]
+            o_q[4 * kk + 2] = _q4[2]
+            o_q[4 * kk + 3] = _q4[3]
+          elif jt == JointType.BALL:
+            _q4 = wp.quat(qpos[qadr + 0], qpos[qadr + 1], qpos[qadr + 2], qpos[qadr + 3])
+            o_q[4 * kk] = _q4[0]
+            o_q[4 * kk + 1] = _q4[1]
+            o_q[4 * kk + 2] = _q4[2]
+            o_q[4 * kk + 3] = _q4[3]
+          else:
+            _q4 = wp.quat(qpos[qadr] - qpos0[worldid % qpos0.shape[0], qadr], 0.0, 0.0, 0.0)
+            o_q[4 * kk] = _q4[0]
+            o_q[4 * kk + 1] = _q4[1]
+            o_q[4 * kk + 2] = _q4[2]
+            o_q[4 * kk + 3] = _q4[3]
+        if jntnum == 1 and jt == JointType.FREE:
+          o_kind[kk] = 1
         else:
+          if jntnum >= 1:
+            o_kind[kk] = 2
           mocapid = body_mocapid[bodyid]
           if mocapid >= 0:
-            xpos = mocap_pos_in[worldid, mocapid]
-            xquat = mocap_quat_in[worldid, mocapid]
+            _v = mocap_pos_in[worldid, mocapid]
+            o_pos[3 * kk] = _v[0]
+            o_pos[3 * kk + 1] = _v[1]
+            o_pos[3 * kk + 2] = _v[2]
+            _q4 = mocap_quat_in[worldid, mocapid]
+            o_quat[4 * kk] = _q4[0]
+            o_quat[4 * kk + 1] = _q4[1]
+            o_quat[4 * kk + 2] = _q4[2]
+            o_quat[4 * kk + 3] = _q4[3]
           else:
-            xpos = body_pos[worldid % body_pos.shape[0], bodyid]
-            xquat = body_quat[worldid % body_quat.shape[0], bodyid]
-          if pid >= 0:
+            _v = body_pos[worldid % body_pos.shape[0], bodyid]
+            o_pos[3 * kk] = _v[0]
+            o_pos[3 * kk + 1] = _v[1]
+            o_pos[3 * kk + 2] = _v[2]
+            _q4 = body_quat[worldid % body_quat.shape[0], bodyid]
+            o_quat[4 * kk] = _q4[0]
+            o_quat[4 * kk + 1] = _q4[1]
+            o_quat[4 * kk + 2] = _q4[2]
+            o_quat[4 * kk + 3] = _q4[3]
+
+    for lev in range(1, nlevel):
+      for kk in range(wp.static(NBK)):
+        if o_lev[kk] == lev:
+          bodyid = lane + 32 * kk
+          jntadr = o_jntadr[kk]
+          if o_kind[kk] == 1:
+            xpos = wp.vec3(o_qp[3 * kk], o_qp[3 * kk + 1], o_qp[3 * kk + 2])
+            xquat = wp.normalize(wp.quat(o_q[4 * kk], o_q[4 * kk + 1], o_q[4 * kk + 2], o_q[4 * kk + 3]))
+            xanchor_out[worldid, jntadr] = xpos
+            xaxis_out[worldid, jntadr] = wp.vec3(o_jaxis[3 * kk], o_jaxis[3 * kk + 1], o_jaxis[3 * kk + 2])
+          else:
+            pid = o_pid[kk]
             pquat = squat(0, pid, wp.quat())
-            xpos = math.rot_vec_quat(xpos, pquat) + spos(0, pid, wp.vec3())
-            xquat = math.mul_quat(pquat, xquat)
-          for _ in range(jntnum):
-            qadr = jnt_qposadr[jntadr]
-            jnt_type_ = jnt_type[jntadr]
-            jnt_axis_ = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
-            xanchor = math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat) + xpos
-            xaxis = math.rot_vec_quat(jnt_axis_, xquat)
-            if jnt_type_ == JointType.BALL:
-              qloc = wp.normalize(wp.quat(qpos[qadr + 0], qpos[qadr + 1], qpos[qadr + 2], qpos[qadr + 3]))
-              xquat = math.mul_quat(xquat, qloc)
-              xpos = xanchor - math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat)
-            elif jnt_type_ == JointType.SLIDE:
-              xpos += xaxis * (qpos[qadr] - qpos0[worldid % qpos0.shape[0], qadr])
-            elif jnt_type_ == JointType.HINGE:
-              qpos0_ = qpos0[worldid % qpos0.shape[0], qadr]
-              qloc_ = math.axis_angle_to_quat(jnt_axis_, qpos[qadr] - qpos0_)
-              xquat = math.mul_quat(xquat, qloc_)
-              xpos = xanchor - math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat)
-            xanchor_out[worldid, jntadr] = xanchor
-            xaxis_out[worldid, jntadr] = xaxis
-            jntadr += 1
-          xquat = wp.normalize(xquat)
-        spos(1, bodyid, xpos)
-        squat(1, bodyid, xquat)
-        xpos_out[worldid, bodyid] = xpos
-        xquat_out[worldid, bodyid] = xquat
+            xpos = math.rot_vec_quat(wp.vec3(o_pos[3 * kk], o_pos[3 * kk + 1], o_pos[3 * kk + 2]), pquat) + spos(
+              0, pid, wp.vec3()
+            )
+            xquat = math.mul_quat(pquat, wp.quat(o_quat[4 * kk], o_quat[4 * kk + 1], o_quat[4 * kk + 2], o_quat[4 * kk + 3]))
+            for j in range(o_jntnum[kk]):
+              jt = o_jtype[kk]
+              jaxis = wp.vec3(o_jaxis[3 * kk], o_jaxis[3 * kk + 1], o_jaxis[3 * kk + 2])
+              jpos = wp.vec3(o_jpos[3 * kk], o_jpos[3 * kk + 1], o_jpos[3 * kk + 2])
+              q = wp.quat(o_q[4 * kk], o_q[4 * kk + 1], o_q[4 * kk + 2], o_q[4 * kk + 3])
+              if j > 0:  # further joints of the body: not preloaded
+                ja = jntadr + j
+                qadr = jnt_qposadr[ja]
+                jt = jnt_type[ja]
+                jaxis = jnt_axis[worldid % jnt_axis.shape[0], ja]
+                jpos = jnt_pos[jnt_pos_id, ja]
+                if jt == JointType.BALL:
+                  q = wp.quat(qpos[qadr + 0], qpos[qadr + 1], qpos[qadr + 2], qpos[qadr + 3])
+                else:
+                  q = wp.quat(qpos[qadr] - qpos0[worldid % qpos0.shape[0], qadr], 0.0, 0.0, 0.0)
+              xanchor = math.rot_vec_quat(jpos, xquat) + xpos
+              xaxis = math.rot_vec_quat(jaxis, xquat)
+              if jt == JointType.BALL:
+                xquat = math.mul_quat(xquat, wp.normalize(q))
+                xpos = xanchor - math.rot_vec_quat(jpos, xquat)
+              elif jt == JointType.SLIDE:
+                xpos += xaxis * q[0]
+              elif jt == JointType.HINGE:
+                xquat = math.mul_quat(xquat, math.axis_angle_to_quat(jaxis, q[0]))
+                xpos = xanchor - math.rot_vec_quat(jpos, xquat)
+              xanchor_out[worldid, jntadr + j] = xanchor
+              xaxis_out[worldid, jntadr + j] = xaxis
+            xquat = wp.normalize(xquat)
+          spos(1, bodyid, xpos)
+          squat(1, bodyid, xquat)
+          xpos_out[worldid, bodyid] = xpos
+          xquat_out[worldid, bodyid] = xquat
       syncwarp()
 
     for bodyid in range(lane, NBODY, 32):
@@ -636,7 +726,7 @@ def kinematics(m: Model, d: Data):
   current joint positions and any attached mocap bodies.
   """
   if _KIN_FUSED and m.nbody <= _KIN_FUSED_MAX_BODY:
-    level_bodies, level_start, nlevel = _kin_levels(m)
+    _, _, nlevel, body_depth = _kin_levels(m)
     wp.launch_tiled(
       _kinematics_fused(m.nbody),
       dim=d.nworld,
@@ -664,8 +754,7 @@ def kinematics(m: Model, d: Data):
         m.site_bodyid,
         m.site_pos,
         m.site_quat,
-        level_bodies,
-        level_start,
+        body_depth,
         nlevel,
         d.qpos,
         d.mocap_pos,

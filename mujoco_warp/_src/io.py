@@ -850,6 +850,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     wp.array(level_bodies, dtype=int),
     wp.array(level_start, dtype=int),
     len(m.body_tree),
+    wp.array(body_depth, dtype=int),
   )
 
   # Subtree sizes include the body itself; parents precede their descendants.
