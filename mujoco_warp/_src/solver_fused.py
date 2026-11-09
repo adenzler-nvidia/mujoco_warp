@@ -863,7 +863,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
 
 
 _ORDER = __import__("os").environ.get("MJW_FUSED_ORDER", "1") == "1"
-_LS = __import__("os").environ.get("MJW_FUSED_LS", "exact")  # exact | mujoco
+_LS = __import__("os").environ.get("MJW_FUSED_LS", "mujoco")  # mujoco | exact
 _TRI_IJ = {}
 
 
