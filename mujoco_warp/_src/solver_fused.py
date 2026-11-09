@@ -228,7 +228,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       return t
     return t0
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True, "max_unroll": 64})
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True, "max_unroll": 64, "lineinfo": _LINEINFO})
   def kernel(
     # Model:
     opt_tolerance: wp.array[float],
@@ -863,6 +863,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
 
 
 _ORDER = __import__("os").environ.get("MJW_FUSED_ORDER", "1") == "1"
+_LINEINFO = __import__("os").environ.get("MJW_FUSED_LINEINFO") == "1"
 _LS = __import__("os").environ.get("MJW_FUSED_LS", "mujoco")  # mujoco | exact
 _TRI_IJ = {}
 
