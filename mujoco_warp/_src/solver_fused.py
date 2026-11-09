@@ -30,6 +30,7 @@ quadratic), not MuJoCo's.
 
 import warp as wp
 
+from mujoco_warp._src import math as smath
 from mujoco_warp._src import smooth
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
@@ -68,6 +69,11 @@ def _shfl_f(x: float, src: int) -> float: ...
 def _shfl_i(x: int, src: int) -> int: ...
 
 
+@wp.func
+def _warp_sum3(v: wp.vec3) -> wp.vec3:
+  return wp.vec3(_warp_sum(v[0]), _warp_sum(v[1]), _warp_sum(v[2]))
+
+
 @wp.func_native("return __ballot_sync(0xffffffffu, p);")
 def _ballot(p: int) -> wp.uint32: ...
 
@@ -97,8 +103,18 @@ NPROF = 12
 
 
 @cache_kernel
-def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_smooth: bool, prof: bool):
+def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_smooth: bool, prof: bool, ls_mujoco: bool):
   NV = nv
+  LS_MUJOCO = ls_mujoco
+  from mujoco_warp._src import solver as S  # noqa: PLC0415 (solver imports this module)
+
+  ev_zero = S._compute_efc_eval_pt_alpha_zero_pyramidal
+  ev_one = S._compute_efc_eval_pt_pyramidal
+  ev_three = S._compute_efc_eval_pt_3alphas_pyramidal
+  ev_quad = S._eval_pt
+  ev_quad3 = S._eval_pt_3alphas
+  in_bracket = S._in_bracket
+  NOISE_EPS = S._ALPHA_NOISE_EPS
   SPARSE = sparse
   PROF = prof
   RT = (njmax + 31) // 32  # row slots per lane: row lane + 32 t
@@ -212,6 +228,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     opt_tolerance: wp.array[float],
     opt_ls_tolerance: wp.array[float],
     opt_iterations: int,
+    opt_ls_iterations: int,
     M_elemid: wp.array2d[int],
     tri_ij: wp.array[int],
     # Data in:
@@ -627,50 +644,172 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       gtol = wp.max(tol * ls_tol * snorm / scale, 1.0e-6)
 
       t0 = mark(prof_out, w, lane, 5, t0)
-      a = float(0.0)
-      f0 = float(0.0)
-      fa = float(0.0)
-      lo = float(0.0)
-      hi = float(1.0e30)
-      for ls in range(_LS_MAX + 1):
-        cost = a * g1 + 0.5 * a * a * g2
-        d1 = g1 + a * g2
-        d2 = g2
-        cs = float(0.0)
-        ds = float(0.0)
-        hs = float(0.0)
+      alpha_ls = float(0.0)
+      impr_ls = float(0.0)
+      if wp.static(LS_MUJOCO):
+        # MuJoCo Warp's line search (_linesearch_iterative_kernel, pyramidal cones), with the block
+        # reductions as warp sums over the lanes' rows
+        fl_w = efc_frictionloss_in[w]
+        lg1 = float(0.0)
+        lg2 = float(0.0)
+        for i in range(lane, NV, 32):
+          p = sV(0, V_P + i, 0.0)
+          lg1 += p * (sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0))
+          lg2 += 0.5 * p * sV(0, V_MP + i, 0.0)
+        lp0 = wp.vec3(0.0)
         for t in range(wp.static(RT)):
-          if rk[t] >= 0:
-            jvr = rj[t]
-            pc = row_piece(rx[t] + a * jvr, rD[t], rF[t], rk[t])
-            cs += pc[1]
-            ds += pc[2] * jvr
-            hs += pc[3] * jvr * jvr
-        cost += _warp_sum(cs)
-        d1 += _warp_sum(ds)
-        d2 += _warp_sum(hs)
-        if ls == 0:
-          f0 = cost
-        fa = cost
-        if wp.abs(d1) < gtol or ls == _LS_MAX:
-          break
-        if d1 < 0.0:
-          lo = a
-        else:
-          hi = a
-        anew = a - d1 / wp.max(d2, types.MJ_MINVAL)
-        if anew <= lo or anew >= hi:
-          if hi < 1.0e30:
-            anew = 0.5 * (lo + hi)
+          if rk[t] == 0:
+            jvD = rj[t] * rD[t]
+            lg1 += jvD * rx[t]
+            lg2 += 0.5 * rj[t] * jvD
+          elif rk[t] > 0:
+            lp0 += ev_zero(lane + 32 * t, ne, nf, rD[t], fl_w, rx[t], rj[t])
+        qg = wp.vec3(0.0, _warp_sum(lg1), _warp_sum(lg2))
+        p0s = _warp_sum3(lp0)
+        p0 = wp.vec3(qg[0], qg[1], 2.0 * qg[2]) + p0s
+        p0_delta = wp.vec3(0.0, p0[1], p0[2])
+        q1_abs = wp.sqrt(2.0 * wp.max(p0s[0], 0.0) * wp.max(p0s[2], 0.0)) + wp.abs(qg[1])
+        gtol_accept = wp.max(gtol, NOISE_EPS * q1_abs)
+        ls_converged = wp.abs(p0[1]) < NOISE_EPS * q1_abs
+        lo_alpha_in = -smath.safe_div(p0[1], p0[2])
+        lo_in = wp.vec3(0.0)
+        if not ls_converged:
+          l1 = wp.vec3(0.0)
+          for t in range(wp.static(RT)):
+            if rk[t] > 0:
+              l1 += ev_one(lane + 32 * t, lo_alpha_in, ne, nf, rD[t], fl_w, rx[t], rj[t])
+          lo_in = ev_quad(qg, lo_alpha_in) + _warp_sum3(l1)
+          if wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0:
+            ls_converged = True
+            alpha_ls = lo_alpha_in
+            impr_ls = -lo_in[0]
+        if not ls_converged:
+          lo_less = lo_in[1] < p0[1]
+          blo = wp.where(lo_less, lo_in, p0_delta)
+          blo_alpha = wp.where(lo_less, lo_alpha_in, 0.0)
+          bhi = wp.where(lo_less, p0_delta, lo_in)
+          bhi_alpha = wp.where(lo_less, 0.0, lo_alpha_in)
+          for _ls in range(opt_ls_iterations):
+            lo_next_alpha = blo_alpha - smath.safe_div(blo[1], blo[2])
+            hi_next_alpha = bhi_alpha - smath.safe_div(bhi[1], bhi[2])
+            mid_alpha = 0.5 * (blo_alpha + bhi_alpha)
+            a_lo = wp.vec3(0.0)
+            a_hi = wp.vec3(0.0)
+            a_mid = wp.vec3(0.0)
+            for t in range(wp.static(RT)):
+              if rk[t] > 0:
+                r_lo, r_hi, r_mid = ev_three(
+                  lane + 32 * t, lo_next_alpha, hi_next_alpha, mid_alpha, ne, nf, rD[t], fl_w, rx[t], rj[t]
+                )
+                a_lo += r_lo
+                a_hi += r_hi
+                a_mid += r_mid
+            g_lo, g_hi, g_mid = ev_quad3(qg, lo_next_alpha, hi_next_alpha, mid_alpha)
+            lo_next = g_lo + _warp_sum3(a_lo)
+            hi_next = g_hi + _warp_sum3(a_hi)
+            mid = g_mid + _warp_sum3(a_mid)
+            conv_lo = wp.abs(lo_next[1]) < gtol_accept and lo_next[0] < 0.0
+            conv_hi = wp.abs(hi_next[1]) < gtol_accept and hi_next[0] < 0.0
+            conv_mid = wp.abs(mid[1]) < gtol_accept and mid[0] < 0.0
+            converged = conv_lo or conv_hi or conv_mid
+            swap_lo = False
+            swap_hi = False
+            if converged:
+              conv_pt = wp.vec3(types.MJ_MAXVAL, 0.0, 0.0)
+              conv_alpha = float(0.0)
+              if conv_lo and lo_next[0] < conv_pt[0]:
+                conv_pt = lo_next
+                conv_alpha = lo_next_alpha
+              if conv_hi and hi_next[0] < conv_pt[0]:
+                conv_pt = hi_next
+                conv_alpha = hi_next_alpha
+              if conv_mid and mid[0] < conv_pt[0]:
+                conv_pt = mid
+                conv_alpha = mid_alpha
+              blo = conv_pt
+              blo_alpha = conv_alpha
+              bhi = conv_pt
+              bhi_alpha = conv_alpha
+            else:
+              s1 = in_bracket(blo, lo_next)
+              blo = wp.where(s1, lo_next, blo)
+              blo_alpha = wp.where(s1, lo_next_alpha, blo_alpha)
+              s2 = in_bracket(blo, mid)
+              blo = wp.where(s2, mid, blo)
+              blo_alpha = wp.where(s2, mid_alpha, blo_alpha)
+              s3 = in_bracket(blo, hi_next)
+              blo = wp.where(s3, hi_next, blo)
+              blo_alpha = wp.where(s3, hi_next_alpha, blo_alpha)
+              swap_lo = s1 or s2 or s3
+              h1 = in_bracket(bhi, hi_next) or (bhi[1] < 0.0 and hi_next[1] > 0.0)
+              bhi = wp.where(h1, hi_next, bhi)
+              bhi_alpha = wp.where(h1, hi_next_alpha, bhi_alpha)
+              h2 = in_bracket(bhi, mid)
+              bhi = wp.where(h2, mid, bhi)
+              bhi_alpha = wp.where(h2, mid_alpha, bhi_alpha)
+              h3 = in_bracket(bhi, lo_next)
+              bhi = wp.where(h3, lo_next, bhi)
+              bhi_alpha = wp.where(h3, lo_next_alpha, bhi_alpha)
+              swap_hi = h1 or h2 or h3
+            ls_done = (
+              converged
+              or (not swap_lo and not swap_hi)
+              or (blo[0] < 0.0 and blo[1] < 0.0 and blo[1] > -gtol)
+              or (bhi[0] < 0.0 and bhi[1] > 0.0 and bhi[1] < gtol)
+            )
+            improved = blo[0] < 0.0 or bhi[0] < 0.0
+            lo_better = blo[0] < bhi[0]
+            alpha_ls = wp.where(improved, wp.where(lo_better, blo_alpha, bhi_alpha), alpha_ls)
+            impr_ls = wp.where(improved, -wp.where(lo_better, blo[0], bhi[0]), impr_ls)
+            if ls_done:
+              break
+      else:
+        a = float(0.0)
+        f0 = float(0.0)
+        fa = float(0.0)
+        lo = float(0.0)
+        hi = float(1.0e30)
+        for ls in range(_LS_MAX + 1):
+          cost = a * g1 + 0.5 * a * a * g2
+          d1 = g1 + a * g2
+          d2 = g2
+          cs = float(0.0)
+          ds = float(0.0)
+          hs = float(0.0)
+          for t in range(wp.static(RT)):
+            if rk[t] >= 0:
+              jvr = rj[t]
+              pc = row_piece(rx[t] + a * jvr, rD[t], rF[t], rk[t])
+              cs += pc[1]
+              ds += pc[2] * jvr
+              hs += pc[3] * jvr * jvr
+          cost += _warp_sum(cs)
+          d1 += _warp_sum(ds)
+          d2 += _warp_sum(hs)
+          if ls == 0:
+            f0 = cost
+          fa = cost
+          if wp.abs(d1) < gtol or ls == _LS_MAX:
+            break
+          if d1 < 0.0:
+            lo = a
           else:
-            anew = 2.0 * wp.max(a, 1.0)
-        if anew == a:
-          break
-        a = anew
+            hi = a
+          anew = a - d1 / wp.max(d2, types.MJ_MINVAL)
+          if anew <= lo or anew >= hi:
+            if hi < 1.0e30:
+              anew = 0.5 * (lo + hi)
+            else:
+              anew = 2.0 * wp.max(a, 1.0)
+          if anew == a:
+            break
+          a = anew
+        alpha_ls = a
+        impr_ls = f0 - fa
 
       t0 = mark(prof_out, w, lane, 6, t0)
-      improvement = f0 - fa
-      alpha = a
+      improvement = impr_ls
+      alpha = alpha_ls
       if improvement <= 0.0:
         alpha = 0.0
         improvement = 0.0
@@ -704,6 +843,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
 
 
 _ORDER = __import__("os").environ.get("MJW_FUSED_ORDER", "1") == "1"
+_LS = __import__("os").environ.get("MJW_FUSED_LS", "exact")  # exact | mujoco
 _TRI_IJ = {}
 
 
@@ -752,7 +892,9 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
   nv, nworld, njmax = m.nv, d.nworld, d.njmax
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   order = _order(d) if _ORDER else None
-  kernel = _solve_fused(nv, njmax, bool(m.is_sparse), warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None)
+  kernel = _solve_fused(
+    nv, njmax, bool(m.is_sparse), warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None, _LS == "mujoco"
+  )
   wp.launch_tiled(
     kernel,
     dim=nworld,
@@ -760,6 +902,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       m.opt.tolerance,
       m.opt.ls_tolerance,
       m.opt.iterations,
+      m.opt.ls_iterations,
       m.M_elemid,
       _tri_ij(nv),
       d.M,
