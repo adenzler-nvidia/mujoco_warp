@@ -876,7 +876,8 @@ def _tri_ij(nv: int) -> wp.array:
 
 def supported(m: types.Model, d: types.Data) -> bool:
   return (
-    m.opt.solver == types.SolverType.NEWTON
+    d.qacc.device.is_cuda
+    and m.opt.solver == types.SolverType.NEWTON
     and m.opt.cone == types.ConeType.PYRAMIDAL
     and m.opt.integrator != types.IntegratorType.DISCRETE
     and m.nv <= NV_MAX
@@ -926,7 +927,9 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
     raise NotImplementedError(f"solve_fused: nv <= {NV_MAX}")
   nv, nworld, njmax = m.nv, d.nworld, d.njmax
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
-  order = _order(d) if _ORDER else None
+  # heaviest worlds first only pays when the worlds take several waves of blocks
+  waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
+  order = _order(d) if _ORDER and waves > 2.0 else None
   kernel = _solve_fused(
     nv, njmax, bool(m.is_sparse), warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None, _LS == "mujoco"
   )
