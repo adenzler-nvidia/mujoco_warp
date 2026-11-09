@@ -51,6 +51,10 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False})
 
 
+# experiment: block size of the per-branch tree walks (MJW_BRANCH_BLOCK)
+_BRANCH_BLOCK = int(__import__("os").environ.get("MJW_BRANCH_BLOCK", "32"))
+
+
 @wp.kernel
 def _kinematics_branch(
   # Model:
@@ -84,6 +88,11 @@ def _kinematics_branch(
 
   qpos = qpos_in[worldid]
 
+  # a branch is a root-to-leaf path: each body's parent is the previous body, kept in registers
+  pid0 = body_parentid[body_branches[start]]
+  xpos_parent = xpos_out[worldid, pid0]
+  xquat_parent = xquat_out[worldid, pid0]
+
   for i in range(start, end):
     bodyid = body_branches[i]
     pid = body_parentid[bodyid]
@@ -102,6 +111,8 @@ def _kinematics_branch(
         xquat_out[worldid, bodyid] = xquat
         xanchor_out[worldid, jntadr] = xpos
         xaxis_out[worldid, jntadr] = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
+        xpos_parent = xpos
+        xquat_parent = xquat
         continue
 
     # regular or no joints
@@ -119,8 +130,8 @@ def _kinematics_branch(
       xquat = body_quat[worldid % body_quat.shape[0], bodyid]
 
     if pid >= 0:
-      xpos = math.rot_vec_quat(xpos, xquat_out[worldid, pid]) + xpos_out[worldid, pid]
-      xquat = math.mul_quat(xquat_out[worldid, pid], xquat)
+      xpos = math.rot_vec_quat(xpos, xquat_parent) + xpos_parent
+      xquat = math.mul_quat(xquat_parent, xquat)
 
     for _ in range(jntnum):
       qadr = jnt_qposadr[jntadr]
@@ -151,6 +162,8 @@ def _kinematics_branch(
     xquat = wp.normalize(xquat)
     xpos_out[worldid, bodyid] = xpos
     xquat_out[worldid, bodyid] = xquat
+    xpos_parent = xpos
+    xquat_parent = xquat
 
 
 @wp.kernel
@@ -472,6 +485,7 @@ def kinematics(m: Model, d: Data):
       d.mocap_quat,
     ],
     outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis],
+    block_dim=_BRANCH_BLOCK,
   )
 
   wp.launch(
@@ -1729,6 +1743,7 @@ def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False):
       flg_acc,
     ],
     outputs=[d.cacc],
+    block_dim=_BRANCH_BLOCK,
   )
 
 
@@ -3049,16 +3064,19 @@ def _comvel_branch(
   qvel = qvel_in[worldid]
   cdof = cdof_in[worldid]
 
+  # a branch is a root-to-leaf path: each body's parent is the previous body, kept in registers
+  cvel_parent = cvel_out[worldid, body_parentid[body_branches[start]]]
+
   for i in range(start, end):
     bodyid = body_branches[i]
-    pid = body_parentid[bodyid]
-    cvel = cvel_out[worldid, pid]
+    cvel = cvel_parent
     dofid = body_dofadr[bodyid]
     jntid = body_jntadr[bodyid]
     jntnum = body_jntnum[bodyid]
 
     if jntnum == 0:
       cvel_out[worldid, bodyid] = cvel
+      cvel_parent = cvel
       continue
 
     for j in range(jntid, jntid + jntnum):
@@ -3098,6 +3116,7 @@ def _comvel_branch(
         dofid += 1
 
     cvel_out[worldid, bodyid] = cvel
+    cvel_parent = cvel
 
 
 @event_scope
@@ -3124,6 +3143,7 @@ def com_vel(m: Model, d: Data):
       d.cdof,
     ],
     outputs=[d.cvel, d.cdof_dot],
+    block_dim=_BRANCH_BLOCK,
   )
 
 
