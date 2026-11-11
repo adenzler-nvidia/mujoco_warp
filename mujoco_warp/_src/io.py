@@ -853,6 +853,31 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     wp.array(body_depth, dtype=int),
   )
 
+  # experiment: the largest contact Jacobian support (merged dof chains below the common dofs of two
+  # bodies with geoms) and the largest condim, for the compact contact Jacobian
+  from mujoco_warp._src import constraint as _constraint  # noqa: PLC0415
+
+  def _chain(b):
+    b = mjm.body_weldid[b]
+    da = mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1 if mjm.body_dofnum[b] else -1
+    while da < 0 and b > 0:
+      b = mjm.body_weldid[mjm.body_parentid[b]]
+      da = mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1 if mjm.body_dofnum[b] else -1
+    out = []
+    while da >= 0:
+      out.append(int(da))
+      da = mjm.dof_parentid[da]
+    return out
+
+  gbodies = sorted({int(mjm.body_weldid[b]) for b in mjm.geom_bodyid})
+  if len(gbodies) <= 256:
+    chains = {b: set(_chain(b)) for b in gbodies}
+    kmax = max([len(chains[a] ^ chains[b]) for a in gbodies for b in gbodies] or [0])
+  else:
+    kmax = mjm.nv
+  maxcondim = max([int(mjm.geom_condim.max()) if mjm.ngeom else 1] + ([int(mjm.pair_dim.max())] if mjm.npair else []))
+  _constraint._CONTACT_K[id(m.body_tree)] = (max(kmax, 1), maxcondim)
+
   # Subtree sizes include the body itself; parents precede their descendants.
   m.body_subtreenum = np.ones(mjm.nbody, dtype=int)
   for i in reversed(range(1, mjm.nbody)):

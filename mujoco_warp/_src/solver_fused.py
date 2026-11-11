@@ -130,6 +130,22 @@ def _popc(x: wp.uint32) -> int: ...
 def _syncwarp(): ...
 
 
+@wp.func_native("return ((m >> i) & 1ull) ? __popcll(m & ((1ull << i) - 1ull)) : -1;")
+def _bit_rank(m: wp.uint64, i: int) -> int: ...
+
+
+@wp.func_native("return __ffsll((long long)m) - 1;")
+def _low_bit(m: wp.uint64) -> int: ...
+
+
+@wp.func_native("return m & (m - 1ull);")
+def _clear_low(m: wp.uint64) -> wp.uint64: ...
+
+
+@wp.func_native("return __popcll(m);")
+def _popc64(m: wp.uint64) -> int: ...
+
+
 @wp.func_native("return clock64();")
 def _clock() -> wp.int64: ...
 
@@ -143,7 +159,7 @@ NPROF = 12
 
 
 @cache_kernel
-def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_smooth: bool, prof: bool):
+def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_smooth: bool, prof: bool, compact: bool = False):
   from mujoco_warp._src import solver as S  # noqa: PLC0415 (solver imports this module)
 
   ev_zero = S._compute_efc_eval_pt_alpha_zero_pyramidal
@@ -179,6 +195,12 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   rowf = wp.types.vector(length=RT, dtype=float)
   rowi = wp.types.vector(length=RT, dtype=int)
   V_QACC, V_MA, V_QSM, V_GRAD, V_P, V_MP, V_JTF = (k * NV for k in range(7))
+  # compact contact Jacobians (constraint.contact_compact): a world's contacts (at most NCMAX, else
+  # the row path) are listed in shared memory; their frame forces use sR's [2 NJ, 2 NJ + 3 NCMAX)
+  COMPACT = compact
+  NCMAX = min(64, NJ // 3)
+  T_PYR = int(types.ConstraintType.CONTACT_PYRAMIDAL.value)
+  T_FRL = int(types.ConstraintType.CONTACT_FRICTIONLESS.value)
 
   # shared buffers (one world per block); op 0 reads, 1 writes, 2 adds atomically
   @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
@@ -200,6 +222,71 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
 
   @wp.func_native(f"__shared__ float buf[{3 * NJ}]; if (op == 1) buf[i] = v; return buf[i];")
   def sR(op: int, i: int, v: float) -> float: ...  # line search rows: jaref at r, jv at NJ + r, D at 2 NJ + r
+
+  @wp.func_native(f"__shared__ int buf[{NCMAX}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sCi(op: int, i: int, v: int) -> int: ...  # the world's contacts (conid)
+
+  @wp.func_native(f"__shared__ unsigned long long buf[{NCMAX}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sCm(op: int, i: int, v: wp.uint64) -> wp.uint64: ...  # their support masks
+
+  @wp.func
+  def contact_rows(
+    c: int,
+    nefc: int,
+    contact_efc_address_in: wp.array2d[int],
+    contact_dim_in: wp.array[int],
+    contact_friction_in: wp.array2d[float],
+  ) -> wp.vec4:
+    """(conid, first row, rows below nefc, condim) of the world's contact c."""
+    cid = sCi(0, c, 0)
+    r0 = contact_efc_address_in[cid, 0]
+    condim = contact_dim_in[cid]
+    nr = 1
+    if condim > 1:
+      nr = 4
+    return wp.vec4(float(cid), float(r0), float(wp.min(nr, nefc - r0)), float(condim))
+
+  @wp.func
+  def contact_jv(
+    lane: int,
+    ncw: int,
+    nefc: int,
+    off: int,
+    contact_efc_address_in: wp.array2d[int],
+    contact_dim_in: wp.array[int],
+    contact_friction_in: wp.array2d[float],
+    cJ_in: wp.array3d[float],
+  ):
+    """J v of the contact rows into sR[NJ + r], v the shared dof vector at off."""
+    for c in range(lane, ncw, 32):
+      info = contact_rows(c, nefc, contact_efc_address_in, contact_dim_in, contact_friction_in)
+      cid = int(info[0])
+      r0 = int(info[1])
+      nr = int(info[2])
+      mk = sCm(0, c, wp.uint64(0))
+      u0 = float(0.0)
+      u1 = float(0.0)
+      u2 = float(0.0)
+      tangent = info[3] > 1.0
+      for k in range(_popc64(mk)):
+        v = sV(0, off + _low_bit(mk), 0.0)
+        mk = _clear_low(mk)
+        u0 += cJ_in[cid, 0, k] * v
+        if tangent:
+          u1 += cJ_in[cid, 1, k] * v
+          u2 += cJ_in[cid, 2, k] * v
+      if tangent:
+        mu1 = contact_friction_in[cid, 0] * u1
+        mu2 = contact_friction_in[cid, 1] * u2
+        sR(1, NJ + r0, u0 + mu1)
+        if nr > 1:
+          sR(1, NJ + r0 + 1, u0 - mu1)
+        if nr > 2:
+          sR(1, NJ + r0 + 2, u0 + mu2)
+        if nr > 3:
+          sR(1, NJ + r0 + 3, u0 - mu2)
+      else:
+        sR(1, NJ + r0, u0)
 
   # Cholesky broadcast, two halves of HS + 32: [0, NT) the tail rows' L[NH + t][k], NT y_k,
   # HS + (j - k - 1) L[j][k]; op 1 writes v[0] at i, 0 reads 4 at i (16-byte aligned)
@@ -318,6 +405,13 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     efc_D_in: wp.array2d[float],
     efc_aref_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    contact_efc_address_in: wp.array2d[int],
+    contact_dim_in: wp.array[int],
+    contact_friction_in: wp.array2d[float],
+    cJ_in: wp.array3d[float],
+    cmask_in: wp.array[wp.uint64],
     qfrc_smooth_in: wp.array2d[float],
     qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
@@ -383,14 +477,48 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         s += mget(Mg, w, trim(i, j)) * sV(0, V_QACC + j, 0.0)
       sV(1, V_MA + i, s)
 
+    # the world's contacts with compact Jacobians; crow bit t: row lane + 32 t is one of their rows
+    ncw = int(0)
+    crow = int(0)
+    if wp.static(COMPACT):
+      bad = int(0)
+      for t in range(wp.static(RT)):
+        r = lane + 32 * t
+        first = int(0)
+        cid = int(0)
+        if r < nefc:
+          ty = efc_type_in[w, r]
+          if ty == T_PYR or ty == T_FRL:
+            crow = crow | (1 << t)
+            cid = efc_id_in[w, r]
+            if contact_efc_address_in[cid, 0] == r:
+              first = 1
+              if cmask_in[cid] == wp.uint64(0):
+                bad = 1
+        bal = _ballot(first)
+        idx = ncw + _rank_below(bal, lane)
+        if first != 0 and idx < NCMAX:
+          sCi(1, idx, cid)
+          sCm(1, idx, cmask_in[cid])
+        ncw += _popc(bal)
+      if _warp_any(bad) != 0 or ncw > NCMAX:
+        ncw = 0
+        crow = 0
+      _syncwarp()
+      contact_jv(lane, ncw, nefc, V_QACC, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in)
+      _syncwarp()
+
     rx = rowf()  # J qacc - aref
     rs = rowi()  # state; -1: not yet set
     for t in range(wp.static(RT)):
       r = lane + 32 * t
       rs[t] = -1
       if r < nefc:
-        adr = row_adr(efc_J_rowadr_in, w, r)
-        rx[t] = row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_QACC) - efc_aref_in[w, r]
+        if (crow >> t) & 1:
+          rx[t] = sR(0, NJ + r, 0.0) - efc_aref_in[w, r]
+        else:
+          adr = row_adr(efc_J_rowadr_in, w, r)
+          rx[t] = row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_QACC) - efc_aref_in[w, r]
     _syncwarp()
 
     t0 = mark(prof_out, w, lane, 0, t0)
@@ -421,7 +549,9 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             chg = 1
           rs[t] = state
           force = -pc[1]
-          if wp.static("scatter" not in STUB):
+          if (crow >> t) & 1:
+            sR(1, NJ + r, force)
+          elif wp.static("scatter" not in STUB):
             if force != 0.0:
               # staggered start: rows share leading columns (e.g. a floating base)
               nnz = row_nnz(efc_J_rownnz_in, w, r)
@@ -439,6 +569,46 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
                     k = 0
       changed = _warp_any(chg)
       _syncwarp()
+      if wp.static(COMPACT):
+        if ncw > 0:
+          # contact forces per frame direction, then J' f gathered per dof over the supports
+          for cc in range(lane, ncw, 32):
+            info = contact_rows(cc, nefc, contact_efc_address_in, contact_dim_in, contact_friction_in)
+            cid = int(info[0])
+            r0 = int(info[1])
+            nr = int(info[2])
+            f0 = sR(0, NJ + r0, 0.0)
+            f1 = float(0.0)
+            f2 = float(0.0)
+            f3 = float(0.0)
+            if nr > 1:
+              f1 = sR(0, NJ + r0 + 1, 0.0)
+            if nr > 2:
+              f2 = sR(0, NJ + r0 + 2, 0.0)
+            if nr > 3:
+              f3 = sR(0, NJ + r0 + 3, 0.0)
+            ft1 = float(0.0)
+            ft2 = float(0.0)
+            if info[3] > 1.0:
+              ft1 = contact_friction_in[cid, 0] * (f0 - f1)
+              ft2 = contact_friction_in[cid, 1] * (f2 - f3)
+            sR(1, 2 * NJ + 3 * cc, f0 + f1 + f2 + f3)
+            sR(1, 2 * NJ + 3 * cc + 1, ft1)
+            sR(1, 2 * NJ + 3 * cc + 2, ft2)
+          _syncwarp()
+          for i in range(lane, NV, 32):
+            jtf_c = float(0.0)
+            for cc in range(ncw):
+              k = _bit_rank(sCm(0, cc, wp.uint64(0)), i)
+              if k >= 0:
+                cid = sCi(0, cc, 0)
+                jtf_c += sR(0, 2 * NJ + 3 * cc, 0.0) * cJ_in[cid, 0, k]
+                ft1 = sR(0, 2 * NJ + 3 * cc + 1, 0.0)
+                ft2 = sR(0, 2 * NJ + 3 * cc + 2, 0.0)
+                if ft1 != 0.0 or ft2 != 0.0:
+                  jtf_c += ft1 * cJ_in[cid, 1, k] + ft2 * cJ_in[cid, 2, k]
+            sV(1, V_JTF + i, sV(0, V_JTF + i, 0.0) + jtf_c)
+          _syncwarp()
 
       # gradient = Ma - qfrc_smooth - J' f
       gd = float(0.0)
@@ -719,14 +889,20 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           p = sV(0, V_P + i, 0.0)
           lg1 += p * (sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0))
           lg2 += 0.5 * p * mp
+        if wp.static(COMPACT):
+          contact_jv(lane, ncw, nefc, V_P, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in)
+          _syncwarp()
         for t in range(wp.static(RT)):
           r = lane + 32 * t
           if r < nefc:
-            adr = row_adr(efc_J_rowadr_in, w, r)
             jv = float(0.0)
-            for _rv in range(wp.static(REP_JV)):
-              jv += row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_P)
-            jv = jv * wp.static(1.0 / REP_JV)
+            if (crow >> t) & 1:
+              jv = sR(0, NJ + r, 0.0)
+            else:
+              adr = row_adr(efc_J_rowadr_in, w, r)
+              for _rv in range(wp.static(REP_JV)):
+                jv += row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_P)
+              jv = jv * wp.static(1.0 / REP_JV)
             rj[t] = jv
             if r < ne:  # equality rows: always quadratic, part of the Gauss term
               jvD = jv * efc_D_in[w, r]
@@ -937,6 +1113,11 @@ def _order(d: types.Data) -> wp.array:
   return order
 
 
+def _friction2d(d: types.Data) -> wp.array2d[float]:
+  f = d.contact.friction
+  return wp.array(ptr=f.ptr, dtype=float, shape=(f.shape[0], 5), device=f.device, copy=False)
+
+
 def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
   """Newton solve, one warp per world for the whole solve (see module docstring)."""
   if not supported(m, d):
@@ -946,7 +1127,12 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
   # heaviest worlds first only pays when the worlds take several waves of blocks
   waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
   order = _order(d) if _ORDER and waves > 2.0 else None
-  kernel = _solve_fused(nv, njmax, bool(m.is_sparse), warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None)
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  compact = constraint.contact_compact(m, d)
+  kernel = _solve_fused(
+    nv, njmax, bool(m.is_sparse), warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None, compact is not None
+  )
   wp.launch_tiled(
     kernel,
     dim=nworld,
@@ -968,6 +1154,13 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       d.efc.D,
       d.efc.aref,
       d.efc.frictionloss,
+      d.efc.type,
+      d.efc.id,
+      d.contact.efc_address,
+      d.contact.dim,
+      _friction2d(d),
+      compact[0] if compact else None,
+      compact[1] if compact else None,
       d.qfrc_smooth,
       d.qacc_warmstart,
       d.qacc_smooth,

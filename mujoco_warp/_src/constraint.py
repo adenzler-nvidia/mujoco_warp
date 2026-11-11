@@ -4645,6 +4645,39 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
 
 # experiment: contact rows in one kernel (init + sparse Jacobian + update), MJW_CONTACT_FUSED=1
 _CONTACT_FUSED = __import__("os").environ.get("MJW_CONTACT_FUSED") == "1"
+# experiment: compact contact Jacobians for the fused solver, MJW_CONTACT_COMPACT=1 (needs MJW_CONTACT_FUSED)
+_CONTACT_COMPACT = __import__("os").environ.get("MJW_CONTACT_COMPACT") == "1"
+_CONTACT_K = {}  # id(m.body_tree): (largest contact Jacobian support, largest condim), from put_model
+_COMPACT_BUF = {}  # id(d.contact.dist): (cJ, cmask)
+
+
+def contact_compact(m: types.Model, d: types.Data):
+  """(cJ, cmask) if the contact rows also get compact Jacobians, else None.
+
+  cJ[conid, a, k]: frame direction a (normal, tangents) of the Jacobian on the k-th dof of the
+  contact's support in ascending order; cmask[conid]: the support as dof bits. Pyramidal cones,
+  condim <= 3 and nv <= 64. Allocated on first use (an eager step before graph capture).
+  """
+  info = _CONTACT_K.get(id(m.body_tree))
+  if not (_CONTACT_COMPACT and info and contact_fused_supported(m, d)):
+    return None
+  if m.opt.cone != types.ConeType.PYRAMIDAL or info[1] > 3 or m.nv > 64:
+    return None
+  key = id(d.contact.dist)
+  if key not in _COMPACT_BUF:
+    _COMPACT_BUF[key] = (
+      wp.zeros((d.naconmax, 3, info[0]), dtype=float, device=d.contact.dist.device),
+      wp.zeros(d.naconmax, dtype=wp.uint64, device=d.contact.dist.device),
+    )
+  return _COMPACT_BUF[key]
+
+
+@wp.func_native("return __shfl_xor_sync(0xffu << (threadIdx.x & 24), v, off, 8);")
+def _grp_shfl_xor_u64(v: wp.uint64, off: int) -> wp.uint64: ...
+
+
+@wp.func_native("return v | (1ull << b);")
+def _set_bit64(v: wp.uint64, b: int) -> wp.uint64: ...
 
 
 @wp.func_native("return __shfl_sync(0xffu << (threadIdx.x & 24), v, src, 8);")
@@ -4667,7 +4700,9 @@ def contact_fused_supported(m: types.Model, d: types.Data) -> bool:
 
 
 @cache_kernel
-def _efc_contact_fused(cone_type: types.ConeType, nmaxdim: int, newton: bool, flg_adhesion: bool, is_discrete: bool):
+def _efc_contact_fused(
+  cone_type: types.ConeType, nmaxdim: int, newton: bool, flg_adhesion: bool, is_discrete: bool, compact_k: int = 0
+):
   """_efc_contact_init, _efc_contact_jac_sparse and _efc_contact_update in one kernel.
 
   A group of _CONTACT_JAC_LANES lanes (an aligned part of a warp) handles a contact; control flow
@@ -4676,6 +4711,7 @@ def _efc_contact_fused(cone_type: types.ConeType, nmaxdim: int, newton: bool, fl
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   NL = _CONTACT_JAC_LANES
   vecdim = wp.types.vector(length=nmaxdim, dtype=float)
+  COMPACT = compact_k > 0
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -4738,6 +4774,8 @@ def _efc_contact_fused(cone_type: types.ConeType, nmaxdim: int, newton: bool, fl
     efc_frictionloss_out: wp.array2d[float],
     # Out:
     efc_nnz_out: wp.array[int],
+    cJ_out: wp.array3d[float],
+    cmask_out: wp.array[wp.uint64],
   ):
     tid = wp.tid()
     lane = tid % NL
@@ -4820,6 +4858,7 @@ def _efc_contact_fused(cone_type: types.ConeType, nmaxdim: int, newton: bool, fl
       Jqvel = vecdim()
       da1 = s1
       da2 = s2
+      cm = wp.uint64(0)
       for nnz in range(lane, rownnz, NL):
         dofid = wp.max(da1, da2)
         jac1p, jac1r = support.jac_dof(
@@ -4831,6 +4870,14 @@ def _efc_contact_fused(cone_type: types.ConeType, nmaxdim: int, newton: bool, fl
         jacp_dif = jac2p - jac1p
         jacr_dif = jac2r - jac1r
         qvel = qvel_in[worldid, dofid]
+        if wp.static(COMPACT):
+          if rownnz <= compact_k:
+            cm = _set_bit64(cm, dofid)
+            kc = rownnz - 1 - nnz  # ascending dof order
+            cJ_out[conid, 0, kc] = wp.dot(frame_0, jacp_dif)
+            if condim > 1:
+              cJ_out[conid, 1, kc] = wp.dot(frame_in[conid, 1], jacp_dif)
+              cJ_out[conid, 2, kc] = wp.dot(frame_in[conid, 2], jacp_dif)
         for dimid in range(nmaxdim):
           if dimid < nrow:
             if wp.static(IS_ELLIPTIC):
@@ -4858,6 +4905,12 @@ def _efc_contact_fused(cone_type: types.ConeType, nmaxdim: int, newton: bool, fl
         if nnz + NL < rownnz:
           da1, da2 = _dof_chain_advance(dof_parentid, da1, da2, NL)
 
+      if wp.static(COMPACT):
+        cm = cm | _grp_shfl_xor_u64(cm, 4)
+        cm = cm | _grp_shfl_xor_u64(cm, 2)
+        cm = cm | _grp_shfl_xor_u64(cm, 1)
+        if lane == 0:
+          cmask_out[conid] = cm  # 0: no compact Jacobian (support beyond the capacity)
       for dimid in range(nmaxdim):
         v = Jqvel[dimid]
         v += _grp_shfl_xor_f(v, 4)
@@ -4955,8 +5008,9 @@ def _contact_fused_launch(
 ):
   ncontact_per_pass = min(d.naconmax, 1024 * wp.get_device().sm_count)
   ncontact_per_pass = max((ncontact_per_pass + 3) // 4 * 4, 4)  # whole warps
+  compact = contact_compact(m, d)
   wp.launch(
-    _efc_contact_fused(m.opt.cone, nmaxdim, newton, m.flg_adhesion, is_discrete),
+    _efc_contact_fused(m.opt.cone, nmaxdim, newton, m.flg_adhesion, is_discrete, compact[0].shape[2] if compact else 0),
     dim=ncontact_per_pass * _CONTACT_JAC_LANES,
     inputs=[
       m.opt.timestep,
@@ -5015,6 +5069,8 @@ def _contact_fused_launch(
       d.efc.aref,
       d.efc.frictionloss,
       efc_nnz,
+      compact[0] if compact else None,
+      compact[1] if compact else None,
     ],
   )
 
