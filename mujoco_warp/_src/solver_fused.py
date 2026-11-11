@@ -71,6 +71,7 @@ _JTF_SEQ = os.environ.get("MJW_FUSED_JTF", "seq") == "seq"
 # J' f of the contact rows per contact from the compact contact Jacobians (NablaEngine's rows_jtf):
 # frame forces from the pyramid rows' forces, then one update over the support per contact
 _CJTF = os.environ.get("MJW_FUSED_CJTF") == "1"
+_HAND_LEAN = os.environ.get("MJW_FUSED_HAND") == "1" and os.environ.get("MJW_FUSED_HAND_LEAN") == "1"
 # experiment: the factorization as a separate (not inlined) function, NablaEngine's __noinline__
 # chol_solve_bcast; slower here (MJW_FUSED_FACTOR_INLINE=0)
 _FACTOR_INLINE = False if os.environ.get("MJW_FUSED_FACTOR_INLINE") == "0" else None
@@ -291,6 +292,7 @@ def _solve_fused(
   # compact contact Jacobians (constraint.contact_compact): a world's contacts (at most NCMAX, else
   # the row path) are listed in shared memory; their frame forces use sR's [2 NJ, 2 NJ + 3 NCMAX)
   HAND = hand_k > 0 and _JTF_SEQ  # per-world contact records (constraint.contact_hand)
+  HLEAN = HAND and _HAND_LEAN  # contact rows with a record have no efc.J: J v and staging from the records
   HK = max(hand_k, 1)
   NCS = 64  # constraint.HAND_NCS
   CJTF = compact and _CJTF and _JTF_SEQ and not HAND
@@ -468,6 +470,46 @@ def _solve_fused(
 
   @wp.func_native(f"return ((const float*)a.data)[(long long)w * {NCS * 3 * HK} + i];")
   def ldhj(a: wp.array2d[float], w: int, i: int) -> float: ...
+
+  @wp.func_native(f"__shared__ signed char buf[{NJ if HLEAN else 1}]; if (op == 1) buf[i] = (signed char)v; return buf[i];")
+  def sMap(op: int, i: int, v: int) -> int: ...  # row -> its contact's slot (-1: the row path)
+
+  @wp.func
+  def hand_jv(
+    lane: int,
+    w: int,
+    ncw: int,
+    off: int,
+    hmeta_in: wp.array2d[wp.vec4],
+    hmask_in: wp.array2d[wp.uint64],
+    hJ_in: wp.array2d[float],
+  ):
+    """J v of the rows with a contact record into sR[O_JV + r] (v the shared dof vector at off)."""
+    for q in range(lane, 3 * ncw, 32):  # one (contact, frame direction) per lane; dots to O_D + q
+      c = q // 3
+      mk = hmask_in[w, c]
+      jb = q * HK
+      u = float(0.0)
+      for k in range(_popc64(mk)):
+        u += ldhj(hJ_in, w, jb + k) * sV(0, off + _low_bit(mk), 0.0)
+        mk = _clear_low(mk)
+      sR(1, O_D + q, u)
+    _syncwarp()
+    for c in range(lane, ncw, 32):  # the pyramid rows n + mu1 t1, n - mu1 t1, n + mu2 t2, n - mu2 t2
+      meta = hmeta_in[w, c]
+      r0 = int(meta[0])
+      nr = int(meta[1])
+      un = sR(0, O_D + 3 * c, 0.0)
+      u1 = meta[2] * sR(0, O_D + 3 * c + 1, 0.0)
+      u2 = meta[3] * sR(0, O_D + 3 * c + 2, 0.0)
+      sR(1, O_JV + r0, un + u1)
+      if nr > 1:
+        sR(1, O_JV + r0 + 1, un - u1)
+      if nr > 2:
+        sR(1, O_JV + r0 + 2, un + u2)
+      if nr > 3:
+        sR(1, O_JV + r0 + 3, un - u2)
+    _syncwarp()
 
   @wp.func
   def mget(Mg: wp.array2d[float], w: int, e: int) -> float:
@@ -818,6 +860,7 @@ def _solve_fused(
     hmeta_in: wp.array2d[wp.vec4],
     hmask_in: wp.array2d[wp.uint64],
     hJ_in: wp.array2d[float],
+    hncs: int,
     qfrc_smooth_in: wp.array2d[float],
     qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
@@ -922,7 +965,18 @@ def _solve_fused(
 
     if wp.static(HAND):
       ncw = _uni_int(hcount_in[w], 8)
-      if ncw > NCS:
+      if wp.static(HLEAN):
+        ncw = wp.min(ncw, hncs)  # the contacts beyond have efc.J rows
+        for r in range(lane, NJ, 32):
+          sMap(1, r, -1)
+        _syncwarp()
+        for c in range(lane, ncw, 32):
+          meta = hmeta_in[w, c]
+          for i in range(int(meta[1])):
+            sMap(1, int(meta[0]) + i, c)
+        _syncwarp()
+        hand_jv(lane, w, ncw, V_QACC, hmeta_in, hmask_in, hJ_in)
+      elif ncw > hncs:
         ncw = 0  # (overflow: the row path)
     if wp.static(CJTF):
       # the world's contacts (conid by first row) in shared memory; ncw = 0: the row path for all rows
@@ -957,6 +1011,8 @@ def _solve_fused(
       if r < nefc:
         if wp.static(COMPACT_JV) and (crow >> t) & 1:
           rx = xset(rx, t, lane, sR(0, NJ + r, 0.0) - rowval(efc_aref_in, w, r))
+        elif wp.static(HLEAN) and sMap(0, r, 0) >= 0:
+          rx = xset(rx, t, lane, sR(0, O_JV + r, 0.0) - rowval(efc_aref_in, w, r))
         else:
           adr = row_adr(efc_J_rowadr_in, w, r)
           rx = xset(
@@ -1022,7 +1078,10 @@ def _solve_fused(
           if 32 * t < nefc:
             r_own = lane + 32 * t
             skip = int(0)
-            if wp.static(CJTF or HAND):
+            if wp.static(HLEAN):
+              if r_own < nefc:
+                skip = int(sMap(0, r_own, 0) >= 0)
+            elif wp.static(CJTF or HAND):
               if ncw > 0 and r_own < nefc:
                 ty = rowint(efc_type_in, w, r_own)
                 skip = int(ty == T_PYR or ty == T_FRL)
@@ -1224,9 +1283,27 @@ def _solve_fused(
                     sb(1, slot, float(rdel[t]))
                     adr = row_adr(efc_J_rowadr_in, w, r)
                     sD = wp.sqrt(rowval(efc_D_in, w, r))
-                    for _rs in range(wp.static(REP_STAGE)):
-                      for k in range(row_nnz(efc_J_rownnz_in, w, r)):
-                        sL(1, slot * NVP + row_col(adr, efc_J_colind_in, w, k), sD * row_val(adr, efc_J_in, w, r, k))
+                    hcs = int(-1)
+                    if wp.static(HLEAN):
+                      hcs = sMap(0, r, 0)
+                    if hcs >= 0:
+                      meta = hmeta_in[w, hcs]
+                      di = r - int(meta[0])
+                      hmu = meta[2]
+                      if di >= 2:
+                        hmu = meta[3]
+                      if di % 2 == 1:
+                        hmu = -hmu
+                      jb0 = 3 * hcs * HK
+                      jba = jb0 + (1 + di // 2) * HK
+                      mk = hmask_in[w, hcs]
+                      for k in range(_popc64(mk)):
+                        sL(1, slot * NVP + _low_bit(mk), sD * (ldhj(hJ_in, w, jb0 + k) + hmu * ldhj(hJ_in, w, jba + k)))
+                        mk = _clear_low(mk)
+                    else:
+                      for _rs in range(wp.static(REP_STAGE)):
+                        for k in range(row_nnz(efc_J_rownnz_in, w, r)):
+                          sL(1, slot * NVP + row_col(adr, efc_J_colind_in, w, k), sD * row_val(adr, efc_J_in, w, r, k))
                 _syncwarp()
                 for b in range(wp.static(TPL)):
                   tile = lane + 32 * b
@@ -1347,12 +1424,16 @@ def _solve_fused(
         if wp.static(COMPACT_JV):
           contact_jv(lane, ncw, nefc, V_P, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in, cmask_in)
           _syncwarp()
+        if wp.static(HLEAN):
+          hand_jv(lane, w, ncw, V_P, hmeta_in, hmask_in, hJ_in)
         for t in range(wp.static(RT)):
           r = lane + 32 * t
           if r < nefc:
             jv = float(0.0)
             if wp.static(COMPACT_JV) and (crow >> t) & 1:
               jv = sR(0, NJ + r, 0.0)
+            elif wp.static(HLEAN) and sMap(0, r, 0) >= 0:
+              jv = sR(0, O_JV + r, 0.0)
             else:
               adr = row_adr(efc_J_rowadr_in, w, r)
               for _rv in range(wp.static(REP_JV)):
@@ -1694,6 +1775,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       compact[1] if compact else None,
       compact[2] if compact else None,
       *(hand if hand else (None, None, None, None)),
+      constraint.hand_slots(d),
       d.qfrc_smooth,
       d.qacc_warmstart,
       d.qacc_smooth,
