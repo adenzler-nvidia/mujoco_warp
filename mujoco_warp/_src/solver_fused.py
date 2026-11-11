@@ -175,6 +175,10 @@ def _shfl_u(x: wp.uint32, src: int) -> wp.uint32: ...
 def _nth_bit64(m: wp.uint64, k: int) -> int: ...
 
 
+@wp.func_native("return ((unsigned long long)hi << 32) | lo;")
+def _mk64(lo: wp.uint32, hi: wp.uint32) -> wp.uint64: ...
+
+
 @wp.func_native("return (unsigned)m;")
 def _lo32(m: wp.uint64) -> wp.uint32: ...
 
@@ -304,6 +308,8 @@ def _solve_fused(
   HASM = HAND and _HAND_ASM
   HLEAN = HAND and _HAND_LEAN  # contact rows with a record have no efc.J: J v and staging from the records
   HK = max(hand_k, 1)
+  HPAIRS = (HK * (HK + 1) // 2 + 31) // 32
+  vecp = wp.types.vector(length=max(HPAIRS, 1), dtype=int)
   NCS = 64  # constraint.HAND_NCS
   CJTF = compact and _CJTF and _JTF_SEQ and not HAND
   COMPACT = compact and not CJTF and not HAND  # (the per-dof gather variant)
@@ -889,6 +895,16 @@ def _solve_fused(
       lane = _lane_id()  # bounded by 32: lane-strided loops stay short instead of unrolled with a remainder
     if order_in:
       w = order_in[w]
+    hpa = vecp()  # support pairs (a >= b) p = lane + 32 j of the per-contact assembly
+    hpb = vecp()
+    if wp.static(HASM):
+      for jj in range(wp.static(HPAIRS)):
+        pq = lane + 32 * jj
+        pa = int((wp.sqrt(float(8 * pq + 1)) - 1.0) * 0.5)
+        if (pa + 1) * (pa + 2) // 2 <= pq:
+          pa += 1
+        hpa[jj] = pa
+        hpb[jj] = pq - pa * (pa + 1) // 2
     t_start = _clock()
     t0 = t_start
     nefc = _uni_int(wp.min(nefc_in[w], NJ), wp.static(NJ.bit_length()))
@@ -1285,18 +1301,18 @@ def _solve_fused(
                 rdel[t] = 0
           _syncwarp()
           for hc0 in range(0, ncw, 32):
+            # lane c: contact hc0 + c's coefficients and support, then the changed contacts one by one
             hc = hc0 + lane
             hch = int(0)
+            k0 = float(0.0)
+            k1 = float(0.0)
+            k2 = float(0.0)
+            k3 = float(0.0)
+            k4 = float(0.0)
+            glo = wp.uint32(0)
+            ghi = wp.uint32(0)
             if hc < ncw:
               meta = hmeta_in[w, hc]
-              for i in range(int(meta[1])):
-                if sR(0, O_D + int(meta[0]) + i, 0.0) != 0.0:
-                  hch = 1
-            hbits = _ballot(hch)
-            while hbits != wp.uint32(0):
-              ci = hc0 + _ffs(hbits)
-              hbits = _clear_low32(hbits)
-              meta = hmeta_in[w, ci]
               r0 = int(meta[0])
               nr = int(meta[1])
               d0 = sR(0, O_D + r0, 0.0)
@@ -1309,29 +1325,42 @@ def _solve_fused(
                 d2 = sR(0, O_D + r0 + 2, 0.0)
               if nr > 3:
                 d3 = sR(0, O_D + r0 + 3, 0.0)
+              hch = int(d0 != 0.0 or d1 != 0.0 or d2 != 0.0 or d3 != 0.0)
               k0 = d0 + d1 + d2 + d3
               k1 = meta[2] * (d0 - d1)
               k2 = meta[2] * meta[2] * (d0 + d1)
               k3 = meta[3] * (d2 - d3)
               k4 = meta[3] * meta[3] * (d2 + d3)
-              mk = hmask_in[w, ci]
+              hm = hmask_in[w, hc]
+              glo = _lo32(hm)
+              ghi = _hi32(hm)
+            hbits = _ballot(hch)
+            while hbits != wp.uint32(0):
+              src = _ffs(hbits)
+              hbits = _clear_low32(hbits)
+              c0_ = _shfl_f(k0, src)
+              c1_ = _shfl_f(k1, src)
+              c2_ = _shfl_f(k2, src)
+              c3_ = _shfl_f(k3, src)
+              c4_ = _shfl_f(k4, src)
+              mk = _mk64(_shfl_u(glo, src), _shfl_u(ghi, src))
               nsup = _popc64(mk)
-              jb = 3 * ci * HK
-              for pq in range(lane, nsup * (nsup + 1) // 2, 32):
-                pa = int((wp.sqrt(float(8 * pq + 1)) - 1.0) * 0.5)
-                if (pa + 1) * (pa + 2) // 2 <= pq:
-                  pa += 1
-                pb = pq - pa * (pa + 1) // 2
-                jnb = ldhj(hJ_in, w, jb + pb)
-                j1b = ldhj(hJ_in, w, jb + HK + pb)
-                j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
-                hv = (
-                  ldhj(hJ_in, w, jb + pa) * (k0 * jnb + k1 * j1b + k3 * j2b)
-                  + ldhj(hJ_in, w, jb + HK + pa) * (k1 * jnb + k2 * j1b)
-                  + ldhj(hJ_in, w, jb + 2 * HK + pa) * (k3 * jnb + k4 * j2b)
-                )
-                he = tri(_nth_bit64(mk, pa), _nth_bit64(mk, pb))
-                cset(Cg, w, he, cget(Cg, w, he) + hv)
+              jb = 3 * (hc0 + src) * HK
+              for jj in range(wp.static(HPAIRS)):
+                pq = lane + 32 * jj
+                if pq < nsup * (nsup + 1) // 2:
+                  pa = hpa[jj]
+                  pb = hpb[jj]
+                  jnb = ldhj(hJ_in, w, jb + pb)
+                  j1b = ldhj(hJ_in, w, jb + HK + pb)
+                  j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
+                  hv = (
+                    ldhj(hJ_in, w, jb + pa) * (c0_ * jnb + c1_ * j1b + c3_ * j2b)
+                    + ldhj(hJ_in, w, jb + HK + pa) * (c1_ * jnb + c2_ * j1b)
+                    + ldhj(hJ_in, w, jb + 2 * HK + pa) * (c3_ * jnb + c4_ * j2b)
+                  )
+                  he = tri(_nth_bit64(mk, pa), _nth_bit64(mk, pb))
+                  cset(Cg, w, he, cget(Cg, w, he) + hv)
               _syncwarp()
         if wp.static("assembly" not in STUB):
           acc = veca()
