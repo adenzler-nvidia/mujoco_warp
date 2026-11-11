@@ -5112,7 +5112,7 @@ def _contact_fused_launch(
   m: types.Model, d: types.Data, newton: bool, is_discrete: bool, nmaxdim: int, efc_nnz, frame2d, friction2d
 ):
   # experiment (MJW_CONTACT_PASS): contacts per grid pass, as a multiple of 1024 per SM; 0: all
-  per_sm = int(__import__("os").environ.get("MJW_CONTACT_PASS", "1024"))
+  per_sm = int(__import__("os").environ.get("MJW_CONTACT_PASS", "512"))
   ncontact_per_pass = d.naconmax if per_sm == 0 else min(d.naconmax, per_sm * wp.get_device().sm_count)
   ncontact_per_pass = max((ncontact_per_pass + 3) // 4 * 4, 4)  # whole warps
   compact = contact_compact(m, d)
