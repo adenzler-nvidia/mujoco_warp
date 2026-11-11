@@ -45,7 +45,11 @@ _ORDER = os.environ.get("MJW_FUSED_ORDER", "1") == "1"
 _LINEINFO = os.environ.get("MJW_FUSED_LINEINFO") == "1"
 _MAXREG = int(os.environ.get("MJW_FUSED_MAXREG", "0"))
 _GLOBAL_M = os.environ.get("MJW_FUSED_GLOBAL_M") == "1"
-_COMPACT_JV = os.environ.get("MJW_COMPACT_JV") == "1"  # M in a global scratch (smaller shared)
+_COMPACT_JV = os.environ.get("MJW_COMPACT_JV") == "1"
+# J' f: "seq" walks the rows with a force one at a time, the lanes on its nonzeros (no atomics: shared
+# float atomics are CAS loops whose divergence costs the rest of the kernel its convergence); "atomic"
+# scatters every lane's rows with shared atomics
+_JTF_SEQ = os.environ.get("MJW_FUSED_JTF", "seq") == "seq"  # M in a global scratch (smaller shared)
 # experiment: phases compiled out (results wrong) to attribute register use
 STUB = set(os.environ.get("MJW_FUSED_STUB", "").split(","))
 # experiment: phases run twice (same results) to measure their in-kernel wall cost
@@ -127,8 +131,39 @@ def _rank_below(x: wp.uint32, lane: int) -> int: ...
 def _popc(x: wp.uint32) -> int: ...
 
 
+@wp.func_native("return __ffs(x) - 1;")
+def _ffs(x: wp.uint32) -> int: ...
+
+
+@wp.func_native("return x & (x - 1u);")
+def _clear_low32(x: wp.uint32) -> wp.uint32: ...
+
+
 @wp.func_native("__syncwarp();")
 def _syncwarp(): ...
+
+
+# Warp votes for values that are the same on every lane: the compiler then treats branches and loop
+# bounds on them as uniform, without divergence checks around the shuffles they contain (NablaEngine's
+# UNIFORM). MJW_FUSED_UNIFORM=0 disables them.
+_UNIFORM = os.environ.get("MJW_FUSED_UNIFORM", "1") == "1"
+if _UNIFORM:
+
+  @wp.func_native("return __all_sync(0xffffffffu, c);")
+  def _uni(c: int) -> int: ...
+
+  @wp.func_native("int u = 0;\nfor (int b = 0; b < bits; b++) u |= (int)__any_sync(0xffffffffu, (x >> b) & 1) << b;\nreturn u;")
+  def _uni_int(x: int, bits: int) -> int: ...
+
+else:
+
+  @wp.func
+  def _uni(c: int) -> int:
+    return c
+
+  @wp.func
+  def _uni_int(x: int, bits: int) -> int:
+    return x
 
 
 @wp.func_native("return ((m >> i) & 1ull) ? __popcll(m & ((1ull << i) - 1ull)) : -1;")
@@ -430,9 +465,9 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       w = order_in[w]
     t_start = _clock()
     t0 = t_start
-    nefc = wp.min(nefc_in[w], NJ)
-    ne = ne_in[w]
-    nf = nf_in[w]
+    nefc = _uni_int(wp.min(nefc_in[w], NJ), wp.static(NJ.bit_length()))
+    ne = _uni_int(wp.min(ne_in[w], NJ), wp.static(NJ.bit_length()))
+    nf = _uni_int(wp.min(nf_in[w], NJ), wp.static(NJ.bit_length()))
     tol = opt_tolerance[w % opt_tolerance.shape[0]]
     ls_tol = opt_ls_tolerance[w % opt_ls_tolerance.shape[0]]
     i0 = lane
@@ -500,7 +535,8 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         if first != 0 and idx < NCMAX:
           sCi(1, idx, cid)
         ncw += _popc(bal)
-      if _warp_any(bad) != 0 or ncw > NCMAX:
+      ncw = _uni_int(ncw, wp.static(NJ.bit_length()))
+      if _uni(int(_warp_any(bad) != 0 or ncw > NCMAX)) != 0:
         ncw = 0
         crow = 0
       _syncwarp()
@@ -534,6 +570,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         sV(1, V_JTF + i, 0.0)
       _syncwarp()
       rdel = rowi()  # +1 entered / -1 left the quadratic set
+      rf = rowf()  # forces
       chg = int(0)
       for t in range(wp.static(RT)):
         r = lane + 32 * t
@@ -549,9 +586,10 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             chg = 1
           rs[t] = state
           force = -pc[1]
+          rf[t] = force
           if (crow >> t) & 1:
             sR(1, NJ + r, force)
-          elif wp.static("scatter" not in STUB):
+          elif wp.static("scatter" not in STUB and not _JTF_SEQ):
             if force != 0.0:
               # staggered start: rows share leading columns (e.g. a floating base)
               nnz = row_nnz(efc_J_rownnz_in, w, r)
@@ -567,6 +605,22 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
                   k += 1
                   if k == nnz:
                     k = 0
+      if wp.static(_JTF_SEQ and "scatter" not in STUB):
+        for t in range(wp.static(RT)):
+          if 32 * t < nefc:
+            r_own = lane + 32 * t
+            bits = _ballot(int(r_own < nefc and rf[t] != 0.0 and ((crow >> t) & 1) == 0))
+            while bits != wp.uint32(0):
+              src = _ffs(bits)
+              bits = _clear_low32(bits)
+              f = _shfl_f(rf[t], src)
+              r = src + 32 * t
+              nnz = row_nnz(efc_J_rownnz_in, w, r)
+              adr = row_adr(efc_J_rowadr_in, w, r)
+              for k in range(lane, nnz, 32):
+                jc = V_JTF + row_col(adr, efc_J_colind_in, w, k)
+                sV(1, jc, sV(0, jc, 0.0) + row_val(adr, efc_J_in, w, r, k) * f)
+              _syncwarp()
       changed = _warp_any(chg)
       _syncwarp()
       if wp.static(COMPACT):
@@ -622,11 +676,11 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         break
       if first == 0:
         niter += 1
-        if alpha == 0.0:
+        if _uni(int(alpha == 0.0)) != 0:
           break
-        if improvement > 0.0 and scale * improvement < tol:
+        if _uni(int(improvement > 0.0 and scale * improvement < tol)) != 0:
           break
-        if scale * wp.sqrt(grad_dot) < tol:
+        if _uni(int(scale * wp.sqrt(grad_dot) < tol)) != 0:
           break
         if niter >= opt_iterations:
           break
@@ -634,7 +688,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       t0 = mark(prof_out, w, lane, 1, t0)
       x0 = float(0.0)
       x1 = float(0.0)
-      if changed != 0 or first != 0:
+      if _uni(int(changed != 0 or first != 0)) != 0:
         if wp.static(PROF):
           if lane == 0:
             prof_out[w, _P_FACTORS] = prof_out[w, _P_FACTORS] + wp.int64(1)
@@ -646,7 +700,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           for t in range(wp.static(RT)):
             if 32 * t < nefc:
               mask = _ballot(rdel[t])
-              nq = _popc(mask)
+              nq = _uni_int(_popc(mask), 6)
               for c0 in range(0, nq, CH):
                 nc = wp.min(CH, nq - c0)
                 _syncwarp()
@@ -870,7 +924,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       decrement = _warp_sum(dec)
       snorm = wp.sqrt(_warp_sum(sn))
       if first == 0:
-        if scale * 0.5 * decrement < tol:
+        if _uni(int(scale * 0.5 * decrement < tol)) != 0:
           break
       first = 0
       _syncwarp()
@@ -931,7 +985,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         p0_delta = wp.vec3(0.0, p0[1], p0[2])
         q1_abs = wp.sqrt(2.0 * wp.max(p0s[0], 0.0) * wp.max(p0s[2], 0.0)) + wp.abs(qg[1])
         gtol_accept = wp.max(gtol, NOISE_EPS * q1_abs)
-        ls_converged = wp.abs(p0[1]) < NOISE_EPS * q1_abs
+        ls_converged = _uni(int(wp.abs(p0[1]) < NOISE_EPS * q1_abs)) != 0
         lo_alpha_in = -smath.safe_div(p0[1], p0[2])
         lo_in = wp.vec3(0.0)
         if not ls_converged:
@@ -939,7 +993,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           for r in range(ne + lane, nefc, 32):
             l1 += ev_one(r, lo_alpha_in, ne, nf, sR(0, 2 * NJ + r, 0.0), fl_w, sR(0, r, 0.0), sR(0, NJ + r, 0.0))
           lo_in = ev_quad(qg, lo_alpha_in) + _warp_sum3(l1)
-          if wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0:
+          if _uni(int(wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0)) != 0:
             ls_converged = True
             alpha_ls = lo_alpha_in
             impr_ls = -lo_in[0]
@@ -980,7 +1034,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             conv_lo = wp.abs(lo_next[1]) < gtol_accept and lo_next[0] < 0.0
             conv_hi = wp.abs(hi_next[1]) < gtol_accept and hi_next[0] < 0.0
             conv_mid = wp.abs(mid[1]) < gtol_accept and mid[0] < 0.0
-            converged = conv_lo or conv_hi or conv_mid
+            converged = _uni(int(conv_lo or conv_hi or conv_mid)) != 0
             swap_lo = False
             swap_hi = False
             if converged:
@@ -1030,7 +1084,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             lo_better = blo[0] < bhi[0]
             alpha_ls = wp.where(improved, wp.where(lo_better, blo_alpha, bhi_alpha), alpha_ls)
             impr_ls = wp.where(improved, -wp.where(lo_better, blo[0], bhi[0]), impr_ls)
-            if ls_done:
+            if _uni(int(ls_done)) != 0:
               break
 
       t0 = mark(prof_out, w, lane, 6, t0)
