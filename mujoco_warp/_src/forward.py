@@ -28,6 +28,7 @@ from mujoco_warp._src import sensor
 from mujoco_warp._src import sleep
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
+from mujoco_warp._src import solver_fused
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.support import mat33_to_quat_polar
@@ -2600,6 +2601,10 @@ def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None):
   derivative.deriv_rne_vel(m, d, qLU)
 
 
+# experiment: the implicitfast solve with the warp-per-block Cholesky of the fused solver
+_WARP_CHOL = __import__("os").environ.get("MJW_WARP_CHOL") == "1"
+
+
 @event_scope
 def implicit(m: Model, d: Data):
   """Integrates fully implicit in velocity."""
@@ -2632,7 +2637,10 @@ def implicit(m: Model, d: Data):
       outputs=[qDeriv],
     )
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
-    smooth.factor_solve_i(m, d, qDeriv, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False)
+    if _WARP_CHOL and solver_fused.chol_solve_blocks_supported(m, d) and m.qLD_block_total == d.qLD.shape[1]:
+      solver_fused.chol_solve_blocks(m, d, qDeriv, qacc, d.efc.Ma)
+    else:
+      smooth.factor_solve_i(m, d, qDeriv, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False)
     implicit_free_body(m, d, d.efc.Ma, qacc, solve=True)
     _advance(m, d, qacc)
   else:

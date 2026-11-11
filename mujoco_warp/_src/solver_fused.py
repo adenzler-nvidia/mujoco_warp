@@ -905,3 +905,186 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
     outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, prof, order],
     block_dim=32,
   )
+
+
+@cache_kernel
+def _chol_solve_block(n: int):
+  """Solves A x = y for a dense SPD block of size n <= NV_MAX gathered by elemid, one warp each."""
+  NV = n
+  NTRI = NV * (NV + 1) // 2
+  NH = min(NV, 32)
+  NT = NV - NH
+  HV = (NT + 1 + 3) // 4
+  HS = 4 * HV
+  vecw = wp.types.vector(length=NH, dtype=float)
+  vect = wp.types.vector(length=max(NT, 1), dtype=float)
+  vectb = wp.types.vector(length=max(NT * (NT + 1) // 2, 1), dtype=float)
+  vect1 = wp.types.vector(length=NT + 1, dtype=float)
+
+  @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sL(op: int, i: int, v: float) -> float: ...
+
+  @wp.func_native(f"__shared__ float buf[{NV}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sy(op: int, i: int, v: float) -> float: ...
+
+  sbx_src = (
+    f"__shared__ __align__(16) float buf[{2 * (HS + 32)}];\n"
+    "if (op == 1) { buf[i] = v[0]; return v; }\n"
+    "float4 c = *reinterpret_cast<const float4*>(&buf[i]);\n"
+    "return wp::vec4(c.x, c.y, c.z, c.w);"
+  )
+
+  @wp.func_native(sbx_src)
+  def sbx(op: int, i: int, v: wp.vec4) -> wp.vec4: ...
+
+  @wp.func
+  def tri(i: int, j: int) -> int:
+    return i * (i + 1) // 2 + j
+
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  def kernel(
+    M_in: wp.array2d[float],
+    block_elemid: wp.array[int],
+    block_dof: wp.array[int],
+    y_in: wp.array2d[float],
+    x_out: wp.array2d[float],
+  ):
+    w, blk, lane = wp.tid()
+    start = block_dof[blk]
+    nc = M_in.shape[1]
+    nh = wp.min(block_dof.shape[0] * 0 + NV, NH)  # runtime bound (= NH): keeps the loop rolled
+    for e in range(lane, NTRI, 32):
+      i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
+      j = e - i * (i + 1) // 2
+      idx = block_elemid[blk * NV * NV + i * NV + j]
+      v = float(0.0)
+      if idx < nc:
+        v = M_in[w, idx]
+      sL(1, e, v)
+    for i in range(lane, NV, 32):
+      sy(1, i, y_in[w, start + i])
+    _syncwarp()
+
+    win = vecw()
+    for m in range(wp.static(NH)):
+      if m <= lane and lane < NH:
+        win[m] = sL(0, tri(lane, m), 0.0)
+    T = vect()
+    TB = vectb()
+    bt = vect()
+    for tt in range(wp.static(NT)):
+      if lane < NH:
+        T[tt] = sL(0, tri(NH + tt, lane), 0.0)
+      bt[tt] = sy(0, NH + tt, 0.0)
+      for tu in range(wp.static(NT)):
+        if wp.static(tu <= tt):
+          TB[wp.static(tt * (tt + 1) // 2 + tu)] = sL(0, tri(NH + tt, NH + tu), 0.0)
+    y = float(0.0)
+    if lane < NH:
+      y = sy(0, lane, 0.0)
+    id0 = float(1.0)
+    _syncwarp()
+    dn = win[0]
+    for k in range(nh):
+      bo = (k & 1) * (HS + 32)
+      dkk = wp.max(_shfl_f(dn, k), types.MJ_MINVAL)
+      inv = 1.0 / wp.sqrt(dkk)
+      l = float(0.0)
+      if lane > k and lane < NH:
+        l = win[0] * inv
+        sL(1, tri(lane, k), l)
+        sbx(1, bo + HS + lane - k - 1, wp.vec4(l, 0.0, 0.0, 0.0))
+      if lane == k:
+        id0 = inv
+        y = y * inv
+        sbx(1, bo + NT, wp.vec4(y, 0.0, 0.0, 0.0))
+        for tt in range(wp.static(NT)):
+          lt = T[tt] * inv
+          T[tt] = lt
+          sbx(1, bo + tt, wp.vec4(lt, 0.0, 0.0, 0.0))
+      if wp.static(NH > 1):
+        dn = win[1] - l * l
+      _syncwarp()
+      hdr = vect1()
+      for hv in range(wp.static(HV)):
+        c4 = sbx(0, bo + 4 * hv, wp.vec4())
+        for jj in range(wp.static(4)):
+          if wp.static(4 * hv + jj <= NT):
+            hdr[wp.static(4 * hv + jj)] = c4[jj]
+      yk = hdr[NT]
+      y = y - l * yk
+      for tt in range(wp.static(NT)):
+        T[tt] = T[tt] - hdr[tt] * l
+        bt[tt] = bt[tt] - hdr[tt] * yk
+        for tu in range(wp.static(NT)):
+          if wp.static(tu <= tt):
+            TB[wp.static(tt * (tt + 1) // 2 + tu)] = TB[wp.static(tt * (tt + 1) // 2 + tu)] - hdr[tt] * hdr[tu]
+      for grp in range(wp.static((NH + 2) // 4)):
+        c = sbx(0, bo + HS + 4 * grp, wp.vec4())
+        for jj in range(wp.static(4)):
+          if wp.static(4 * grp + jj < NH - 1):
+            win[wp.static(4 * grp + jj)] = win[wp.static(4 * grp + jj + 1)] - l * c[jj]
+      win[NH - 1] = 0.0
+    xt = vect()
+    for tt in range(wp.static(NT)):
+      dtt = wp.max(TB[wp.static(tt * (tt + 1) // 2 + tt)], types.MJ_MINVAL)
+      isq = 1.0 / wp.sqrt(dtt)
+      for tv_ in range(wp.static(NT)):
+        if wp.static(tv_ > tt):
+          TB[wp.static(tv_ * (tv_ + 1) // 2 + tt)] = TB[wp.static(tv_ * (tv_ + 1) // 2 + tt)] * isq
+      for tv_ in range(wp.static(NT)):
+        for tu in range(wp.static(NT)):
+          if wp.static(tv_ > tt and tu > tt and tu <= tv_):
+            TB[wp.static(tv_ * (tv_ + 1) // 2 + tu)] = (
+              TB[wp.static(tv_ * (tv_ + 1) // 2 + tu)]
+              - TB[wp.static(tv_ * (tv_ + 1) // 2 + tt)] * TB[wp.static(tu * (tu + 1) // 2 + tt)]
+            )
+      yt = bt[tt]
+      for tu in range(wp.static(NT)):
+        if wp.static(tu < tt):
+          yt = yt - TB[wp.static(tt * (tt + 1) // 2 + tu)] * xt[tu]
+      xt[tt] = yt * isq
+      bt[tt] = isq
+    for ttb in range(wp.static(NT)):
+      tt = wp.static(NT - 1) - ttb
+      xv = xt[tt]
+      for tv_ in range(wp.static(NT)):
+        if tv_ > tt:
+          xv = xv - TB[tv_ * (tv_ + 1) // 2 + tt] * xt[tv_]
+      xt[tt] = xv * bt[tt]
+    for tt in range(wp.static(NT)):
+      y = y - T[tt] * xt[tt]
+    _syncwarp()
+    for kk in range(nh):
+      kb = nh - 1 - kk
+      xk = _shfl_f(y * id0, kb)
+      if lane == kb:
+        y = xk
+      elif lane < kb:
+        y = y - sL(0, tri(kb, lane), 0.0) * xk
+    if lane < NH:
+      x_out[w, start + lane] = y
+    for tt in range(wp.static(NT)):
+      if lane == tt:
+        x_out[w, start + NH + tt] = xt[tt]
+
+  return kernel
+
+
+def chol_solve_blocks_supported(m: types.Model, d: types.Data) -> bool:
+  """Whether factor_solve_i's matrix is only dense gathered blocks of size <= NV_MAX."""
+  if not d.qacc.device.is_cuda or not m.M_tiles:
+    return False
+  return all(t.elemid.size > 0 and t.size <= NV_MAX for t in m.M_tiles)
+
+
+def chol_solve_blocks(m: types.Model, d: types.Data, M: wp.array2d[float], x: wp.array2d[float], y: wp.array2d[float]):
+  """Solves M x = y on the dense gathered blocks of M (factor_solve_i without the factor)."""
+  for tile in m.M_tiles:
+    wp.launch_tiled(
+      _chol_solve_block(tile.size),
+      dim=(d.nworld, tile.adr.size),
+      inputs=[M, tile.elemid, tile.adr, y],
+      outputs=[x],
+      block_dim=32,
+    )
