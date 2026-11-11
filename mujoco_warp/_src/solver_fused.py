@@ -44,7 +44,8 @@ NV_MAX = 40
 _ORDER = os.environ.get("MJW_FUSED_ORDER", "1") == "1"
 _LINEINFO = os.environ.get("MJW_FUSED_LINEINFO") == "1"
 _MAXREG = int(os.environ.get("MJW_FUSED_MAXREG", "0"))
-_GLOBAL_M = os.environ.get("MJW_FUSED_GLOBAL_M") == "1"  # M in a global scratch (smaller shared)
+_GLOBAL_M = os.environ.get("MJW_FUSED_GLOBAL_M") == "1"
+_COMPACT_JV = os.environ.get("MJW_COMPACT_JV") == "1"  # M in a global scratch (smaller shared)
 # experiment: phases compiled out (results wrong) to attribute register use
 STUB = set(os.environ.get("MJW_FUSED_STUB", "").split(","))
 # experiment: phases run twice (same results) to measure their in-kernel wall cost
@@ -198,6 +199,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   # compact contact Jacobians (constraint.contact_compact): a world's contacts (at most NCMAX, else
   # the row path) are listed in shared memory; their frame forces use sR's [2 NJ, 2 NJ + 3 NCMAX)
   COMPACT = compact
+  COMPACT_JV = compact and _COMPACT_JV  # J v of the contact rows from the compact Jacobians too
   NCMAX = min(64, NJ // 3)
   T_PYR = int(types.ConstraintType.CONTACT_PYRAMIDAL.value)
   T_FRL = int(types.ConstraintType.CONTACT_FRICTIONLESS.value)
@@ -505,8 +507,9 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         ncw = 0
         crow = 0
       _syncwarp()
-      contact_jv(lane, ncw, nefc, V_QACC, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in)
-      _syncwarp()
+      if wp.static(COMPACT_JV):
+        contact_jv(lane, ncw, nefc, V_QACC, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in)
+        _syncwarp()
 
     rx = rowf()  # J qacc - aref
     rs = rowi()  # state; -1: not yet set
@@ -514,7 +517,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       r = lane + 32 * t
       rs[t] = -1
       if r < nefc:
-        if (crow >> t) & 1:
+        if wp.static(COMPACT_JV) and (crow >> t) & 1:
           rx[t] = sR(0, NJ + r, 0.0) - efc_aref_in[w, r]
         else:
           adr = row_adr(efc_J_rowadr_in, w, r)
@@ -889,14 +892,14 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           p = sV(0, V_P + i, 0.0)
           lg1 += p * (sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0))
           lg2 += 0.5 * p * mp
-        if wp.static(COMPACT):
+        if wp.static(COMPACT_JV):
           contact_jv(lane, ncw, nefc, V_P, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in)
           _syncwarp()
         for t in range(wp.static(RT)):
           r = lane + 32 * t
           if r < nefc:
             jv = float(0.0)
-            if (crow >> t) & 1:
+            if wp.static(COMPACT_JV) and (crow >> t) & 1:
               jv = sR(0, NJ + r, 0.0)
             else:
               adr = row_adr(efc_J_rowadr_in, w, r)
