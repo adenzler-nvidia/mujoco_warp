@@ -45,7 +45,10 @@ _ORDER = os.environ.get("MJW_FUSED_ORDER", "1") == "1"
 _LINEINFO = os.environ.get("MJW_FUSED_LINEINFO") == "1"
 _MAXREG = int(os.environ.get("MJW_FUSED_MAXREG", "0"))
 _GLOBAL_M = os.environ.get("MJW_FUSED_GLOBAL_M") == "1"
-_COMPACT_JV = os.environ.get("MJW_COMPACT_JV") == "1"  # M in a global scratch (smaller shared)
+_COMPACT_JV = os.environ.get("MJW_COMPACT_JV") == "1"
+_PAD_SHARED = int(
+  os.environ.get("MJW_FUSED_PAD_SHARED", "0")
+)  # experiment: bytes of unused shared memory  # M in a global scratch (smaller shared)
 # experiment: phases compiled out (results wrong) to attribute register use
 STUB = set(os.environ.get("MJW_FUSED_STUB", "").split(","))
 # experiment: phases run twice (same results) to measure their in-kernel wall cost
@@ -219,8 +222,10 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   )
   def sV(op: int, i: int, v: float) -> float: ...
 
-  @wp.func_native("__shared__ float buf[32]; if (op == 1) buf[i] = v; return buf[i];")
-  def sb(op: int, i: int, v: float) -> float: ...  # signs of the staged rows
+  @wp.func_native(
+    f"__shared__ float buf[{32 + _PAD_SHARED // 4}]; if (op == 1) buf[i] = v; else if (op == 3) buf[{32 + _PAD_SHARED // 4} - 1] = v; return buf[i];"
+  )
+  def sb(op: int, i: int, v: float) -> float: ...  # signs of the staged rows (op 3: touches the padding)
 
   @wp.func_native(f"__shared__ float buf[{3 * NJ}]; if (op == 1) buf[i] = v; return buf[i];")
   def sR(op: int, i: int, v: float) -> float: ...  # line search rows: jaref at r, jv at NJ + r, D at 2 NJ + r
@@ -459,6 +464,9 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       if i == j:
         tr += v
     scale = 1.0 / wp.max(types.MJ_MINVAL, _warp_sum(tr))
+    if wp.static(_PAD_SHARED > 0):
+      if lane == 99:
+        sb(3, 0, scale)
 
     for i in range(lane, NV, 32):
       q = qacc_warmstart_in[w, i]
