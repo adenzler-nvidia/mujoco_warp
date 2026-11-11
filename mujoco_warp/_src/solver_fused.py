@@ -73,6 +73,9 @@ _JTF_SEQ = os.environ.get("MJW_FUSED_JTF", "seq") == "seq"
 _CJTF = os.environ.get("MJW_FUSED_CJTF") == "1"
 # with lean records: C updated per changed contact on its support (J' dC J, dC the 5 pyramid coefficients)
 _HAND_ASM = os.environ.get("MJW_FUSED_HAND_ASM") == "1"
+# with lean records: the contacts' part of H added at every factorization, grouped by support
+# (NablaEngine's hessian); C keeps the other rows
+_HAND_FULL = os.environ.get("MJW_FUSED_HAND_FULL") == "1"
 # experiment: the factorization as a separate (not inlined) function, NablaEngine's __noinline__
 # chol_solve_bcast; slower here (MJW_FUSED_FACTOR_INLINE=0)
 _FACTOR_INLINE = False if os.environ.get("MJW_FUSED_FACTOR_INLINE") == "0" else None
@@ -172,6 +175,14 @@ def _shfl_u(x: wp.uint32, src: int) -> wp.uint32: ...
   "return k < c ? (int)__fns(lo, 0, k + 1) : 32 + (int)__fns(hi, 0, k - c + 1);"
 )
 def _nth_bit64(m: wp.uint64, k: int) -> int: ...
+
+
+@wp.func_native("return __match_any_sync(0xffffffffu, k);")
+def _match_any64(k: wp.uint64) -> wp.uint32: ...
+
+
+@wp.func_native("return ((unsigned long long)hi << 32) | lo;")
+def _mk64(lo: wp.uint32, hi: wp.uint32) -> wp.uint64: ...
 
 
 @wp.func_native("return (unsigned)m;")
@@ -301,9 +312,13 @@ def _solve_fused(
   # compact contact Jacobians (constraint.contact_compact): a world's contacts (at most NCMAX, else
   # the row path) are listed in shared memory; their frame forces use sR's [2 NJ, 2 NJ + 3 NCMAX)
   HAND = hand_k > 0 and _JTF_SEQ  # per-world contact records (constraint.contact_hand)
-  HASM = HAND and hand_lean and _HAND_ASM
+  HASM = HAND and hand_lean and _HAND_ASM and not _HAND_FULL
+  HFULL = HAND and hand_lean and _HAND_FULL
   HLEAN = HAND and hand_lean  # contact rows with a record have no efc.J: J v and staging from the records
   HK = max(hand_k, 1)
+  HPAIRS = (HK * (HK + 1) // 2 + 31) // 32
+  vecp = wp.types.vector(length=max(HPAIRS, 1), dtype=float)
+  vecpi = wp.types.vector(length=max(HPAIRS, 1), dtype=int)
   NCS = 64  # constraint.HAND_NCS
   CJTF = compact and _CJTF and _JTF_SEQ and not HAND
   COMPACT = compact and not CJTF and not HAND  # (the per-dof gather variant)
@@ -1333,6 +1348,11 @@ def _solve_fused(
                 he = tri(_nth_bit64(mk, pa), _nth_bit64(mk, pb))
                 cset(Cg, w, he, cget(Cg, w, he) + hv)
               _syncwarp()
+        if wp.static(HFULL):
+          for t in range(wp.static(RT)):
+            if lane + 32 * t < nefc:
+              if sMap(0, lane + 32 * t, 0) >= 0:
+                rdel[t] = 0
         if wp.static("assembly" not in STUB):
           acc = veca()
           for t in range(wp.static(RT)):
@@ -1410,6 +1430,91 @@ def _solve_fused(
           for e in range(lane, NTRI, 32):
             sL(1, e, mget(Mg, w, e) + cget(Cg, w, e))
           _syncwarp()
+          if wp.static(HFULL):
+            # the quadratic contact rows: per contact the 5 pyramid coefficients (lane c), then per group of
+            # contacts with the same support J' C J on the support's lower triangle, summed in registers
+            for hc0 in range(0, ncw, 32):
+              hc = hc0 + lane
+              k0 = float(0.0)
+              k1 = float(0.0)
+              k2 = float(0.0)
+              k3 = float(0.0)
+              k4 = float(0.0)
+              hm = wp.uint64(0)
+              if hc < ncw:
+                meta = hmeta_in[w, hc]
+                r0 = int(meta[0])
+                nr = int(meta[1])
+                dd0 = float(0.0)
+                dd1 = float(0.0)
+                dd2 = float(0.0)
+                dd3 = float(0.0)
+                if sS(0, r0, 0) == _QUADRATIC:
+                  dd0 = rowval(efc_D_in, w, r0)
+                if nr > 1:
+                  if sS(0, r0 + 1, 0) == _QUADRATIC:
+                    dd1 = rowval(efc_D_in, w, r0 + 1)
+                if nr > 2:
+                  if sS(0, r0 + 2, 0) == _QUADRATIC:
+                    dd2 = rowval(efc_D_in, w, r0 + 2)
+                if nr > 3:
+                  if sS(0, r0 + 3, 0) == _QUADRATIC:
+                    dd3 = rowval(efc_D_in, w, r0 + 3)
+                k0 = dd0 + dd1 + dd2 + dd3
+                k1 = meta[2] * (dd0 - dd1)
+                k2 = meta[2] * meta[2] * (dd0 + dd1)
+                k3 = meta[3] * (dd2 - dd3)
+                k4 = meta[3] * meta[3] * (dd2 + dd3)
+                hm = hmask_in[w, hc]
+              hact = int(k0 != 0.0)
+              hkey = hm
+              if hact == 0:
+                hkey = ~wp.uint64(0) - wp.uint64(lane)  # (inactive lanes: groups of their own)
+              grp = _match_any64(hkey)
+              lead = _ballot(int(hact != 0 and _ffs(grp) == lane))
+              while lead != wp.uint32(0):
+                hgl = _ffs(lead)
+                lead = _clear_low32(lead)
+                gm = _shfl_u(grp, hgl)
+                mk = _mk64(_shfl_u(_lo32(hm), hgl), _shfl_u(_hi32(hm), hgl))
+                nsup = _popc64(mk)
+                npairs = nsup * (nsup + 1) // 2
+                hv = vecp()
+                hpa = vecpi()
+                hpb = vecpi()
+                for jj in range(wp.static(HPAIRS)):
+                  pq = lane + 32 * jj
+                  pa = int((wp.sqrt(float(8 * pq + 1)) - 1.0) * 0.5)
+                  if (pa + 1) * (pa + 2) // 2 <= pq:
+                    pa += 1
+                  hpa[jj] = pa
+                  hpb[jj] = pq - pa * (pa + 1) // 2
+                while gm != wp.uint32(0):
+                  ci = _ffs(gm)
+                  gm = _clear_low32(gm)
+                  q0 = _shfl_f(k0, ci)
+                  q1 = _shfl_f(k1, ci)
+                  q2 = _shfl_f(k2, ci)
+                  q3 = _shfl_f(k3, ci)
+                  q4 = _shfl_f(k4, ci)
+                  jb = 3 * (hc0 + ci) * HK
+                  for jj in range(wp.static(HPAIRS)):
+                    if lane + 32 * jj < npairs:
+                      pa = hpa[jj]
+                      pb = hpb[jj]
+                      jnb = ldhj(hJ_in, w, jb + pb)
+                      j1b = ldhj(hJ_in, w, jb + HK + pb)
+                      j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
+                      hv[jj] = hv[jj] + (
+                        ldhj(hJ_in, w, jb + pa) * (q0 * jnb + q1 * j1b + q3 * j2b)
+                        + ldhj(hJ_in, w, jb + HK + pa) * (q1 * jnb + q2 * j1b)
+                        + ldhj(hJ_in, w, jb + 2 * HK + pa) * (q3 * jnb + q4 * j2b)
+                      )
+                for jj in range(wp.static(HPAIRS)):
+                  if lane + 32 * jj < npairs:
+                    he = tri(_nth_bit64(mk, hpa[jj]), _nth_bit64(mk, hpb[jj]))
+                    sL(1, he, sL(0, he, 0.0) + hv[jj])
+                _syncwarp()
 
           t0 = mark(prof_out, w, lane, 2, t0)
           # Cholesky (in place, packed lower triangle) with the forward substitution L y = grad fused
