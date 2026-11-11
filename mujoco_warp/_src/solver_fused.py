@@ -68,6 +68,9 @@ _PAD_SHARED = int(
 # float atomics are CAS loops whose divergence costs the rest of the kernel its convergence); "atomic"
 # scatters every lane's rows with shared atomics
 _JTF_SEQ = os.environ.get("MJW_FUSED_JTF", "seq") == "seq"
+# J' f of the contact rows per contact from the compact contact Jacobians (NablaEngine's rows_jtf):
+# frame forces from the pyramid rows' forces, then one update over the support per contact
+_CJTF = os.environ.get("MJW_FUSED_CJTF") == "1"
 # experiment: phases compiled out (results wrong) to attribute register use
 STUB = set(os.environ.get("MJW_FUSED_STUB", "").split(","))
 # experiment: phases run twice (same results) to measure their in-kernel wall cost
@@ -271,7 +274,8 @@ def _solve_fused(
   V_QACC, V_MA, V_QSM, V_GRAD, V_P, V_MP, V_JTF = (k * NV for k in range(7))
   # compact contact Jacobians (constraint.contact_compact): a world's contacts (at most NCMAX, else
   # the row path) are listed in shared memory; their frame forces use sR's [2 NJ, 2 NJ + 3 NCMAX)
-  COMPACT = compact
+  CJTF = compact and _CJTF and _JTF_SEQ
+  COMPACT = compact and not CJTF  # (the per-dof gather variant)
   COMPACT_JV = compact and _COMPACT_JV  # J v of the contact rows from the compact Jacobians too
   NCMAX = min(64, NJ // 3)
   T_PYR = int(types.ConstraintType.CONTACT_PYRAMIDAL.value)
@@ -299,7 +303,7 @@ def _solve_fused(
 
   # line search rows: jaref at r, jv at O_JV + r, D at O_D + r; with the row state in shared memory
   # (ROWSH) jaref is read from it and the buffer holds jv and D only
-  RSH_LS = _ROWSH and not compact
+  RSH_LS = _ROWSH and not COMPACT
   O_JV = 0 if RSH_LS else NJ
   O_D = NJ if RSH_LS else 2 * NJ
 
@@ -664,6 +668,7 @@ def _solve_fused(
     contact_friction_in: wp.array2d[float],
     cJ_in: wp.array3d[float],
     cmask_in: wp.array[wp.uint64],
+    cdof_in: wp.array2d[int],
     qfrc_smooth_in: wp.array2d[float],
     qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
@@ -766,6 +771,31 @@ def _solve_fused(
         contact_jv(lane, ncw, nefc, V_QACC, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in, cmask_in)
         _syncwarp()
 
+    if wp.static(CJTF):
+      # the world's contacts (conid by first row) in shared memory; ncw = 0: the row path for all rows
+      bad = int(0)
+      for t in range(wp.static(RT)):
+        r = lane + 32 * t
+        first = int(0)
+        cid = int(0)
+        if r < nefc:
+          ty = rowint(efc_type_in, w, r)
+          if ty == T_PYR or ty == T_FRL:
+            cid = rowint(efc_id_in, w, r)
+            if contact_efc_address_in[cid, 0] == r:
+              first = 1
+              if cmask_in[cid] == wp.uint64(0):
+                bad = 1
+        bal = _ballot(first)
+        idx = ncw + _rank_below(bal, lane)
+        if first != 0 and idx < NCMAX:
+          sCi(1, idx, cid)
+        ncw += _popc(bal)
+      ncw = _uni_int(ncw, wp.static(NJ.bit_length()))
+      if _uni(int(_warp_any(bad) != 0 or ncw > NCMAX)) != 0:
+        ncw = 0
+      _syncwarp()
+
     rx = rowf()  # J qacc - aref
     rs = rowi()  # state; -1: not yet set
     for t in range(wp.static(RT)):
@@ -814,6 +844,8 @@ def _solve_fused(
           rs = sset(rs, t, lane, state)
           force = -pc[1]
           rf[t] = force
+          if wp.static(CJTF):
+            sR(1, O_JV + r, force)
           if (crow >> t) & 1:
             sR(1, NJ + r, force)
           elif wp.static("scatter" not in STUB and not _JTF_SEQ):
@@ -836,7 +868,12 @@ def _solve_fused(
         for t in range(wp.static(RT)):
           if 32 * t < nefc:
             r_own = lane + 32 * t
-            bits = _ballot(int(r_own < nefc and rf[t] != 0.0 and ((crow >> t) & 1) == 0))
+            skip = int(0)
+            if wp.static(CJTF):
+              if ncw > 0 and r_own < nefc:
+                ty = rowint(efc_type_in, w, r_own)
+                skip = int(ty == T_PYR or ty == T_FRL)
+            bits = _ballot(int(r_own < nefc and rf[t] != 0.0 and ((crow >> t) & 1) == 0 and skip == 0))
             while bits != wp.uint32(0):
               src = _ffs(bits)
               bits = _clear_low32(bits)
@@ -848,6 +885,36 @@ def _solve_fused(
                 jc = V_JTF + row_col(adr, efc_J_colind_in, w, k)
                 sV(1, jc, sV(0, jc, 0.0) + row_val(adr, efc_J_in, w, r, k) * f)
               _syncwarp()
+      if wp.static(CJTF):
+        if ncw > 0:
+          _syncwarp()
+          for cc in range(ncw):
+            cid = sCi(0, cc, 0)
+            r0 = contact_efc_address_in[cid, 0]
+            nr = wp.min(4, nefc - r0)
+            f0 = sR(0, O_JV + r0, 0.0)
+            ft0 = f0
+            ft1 = float(0.0)
+            ft2 = float(0.0)
+            if contact_dim_in[cid] > 1:
+              f1 = float(0.0)
+              f2 = float(0.0)
+              f3 = float(0.0)
+              if nr > 1:
+                f1 = sR(0, O_JV + r0 + 1, 0.0)
+              if nr > 2:
+                f2 = sR(0, O_JV + r0 + 2, 0.0)
+              if nr > 3:
+                f3 = sR(0, O_JV + r0 + 3, 0.0)
+              ft0 = f0 + f1 + f2 + f3
+              ft1 = contact_friction_in[cid, 0] * (f0 - f1)
+              ft2 = contact_friction_in[cid, 1] * (f2 - f3)
+            nsup = _popc64(cmask_in[cid])
+            for k in range(lane, nsup, 32):
+              jc = V_JTF + cdof_in[cid, k]
+              g = ft0 * cJ_in[cid, 0, k] + ft1 * cJ_in[cid, 1, k] + ft2 * cJ_in[cid, 2, k]
+              sV(1, jc, sV(0, jc, 0.0) + g)
+            _syncwarp()
       changed = _warp_any(chg)
       _syncwarp()
       if wp.static(COMPACT):
@@ -1516,6 +1583,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       _friction2d(d),
       compact[0] if compact else None,
       compact[1] if compact else None,
+      compact[2] if compact else None,
       d.qfrc_smooth,
       d.qacc_warmstart,
       d.qacc_smooth,

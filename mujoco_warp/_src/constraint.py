@@ -4646,16 +4646,16 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
 # experiment: contact rows in one kernel (init + sparse Jacobian + update), MJW_CONTACT_FUSED=1
 _CONTACT_FUSED = __import__("os").environ.get("MJW_CONTACT_FUSED") == "1"
 # experiment: compact contact Jacobians for the fused solver, MJW_CONTACT_COMPACT=1 (needs MJW_CONTACT_FUSED)
-_CONTACT_COMPACT = __import__("os").environ.get("MJW_CONTACT_COMPACT") == "1"
+_CONTACT_COMPACT = any(__import__("os").environ.get(k) == "1" for k in ("MJW_CONTACT_COMPACT", "MJW_FUSED_CJTF"))
 _CONTACT_K = {}  # id(m.body_tree): (largest contact Jacobian support, largest condim), from put_model
 _COMPACT_BUF = {}  # id(d.contact.dist): (cJ, cmask)
 
 
 def contact_compact(m: types.Model, d: types.Data):
-  """(cJ, cmask) if the contact rows also get compact Jacobians, else None.
+  """(cJ, cmask, cdof) if the contact rows also get compact Jacobians, else None.
 
   cJ[conid, a, k]: frame direction a (normal, tangents) of the Jacobian on the k-th dof of the
-  contact's support in ascending order; cmask[conid]: the support as dof bits. Pyramidal cones,
+  contact's support in ascending order (cdof[conid, k] its dof); cmask[conid]: the support as dof bits. Pyramidal cones,
   condim <= 3 and nv <= 64. Allocated on first use (an eager step before graph capture).
   """
   info = _CONTACT_K.get(id(m.body_tree))
@@ -4668,6 +4668,7 @@ def contact_compact(m: types.Model, d: types.Data):
     _COMPACT_BUF[key] = (
       wp.zeros((d.naconmax, 3, info[0]), dtype=float, device=d.contact.dist.device),
       wp.zeros(d.naconmax, dtype=wp.uint64, device=d.contact.dist.device),
+      wp.zeros((d.naconmax, info[0]), dtype=int, device=d.contact.dist.device),
     )
   return _COMPACT_BUF[key]
 
@@ -4776,6 +4777,7 @@ def _efc_contact_fused(
     efc_nnz_out: wp.array[int],
     cJ_out: wp.array3d[float],
     cmask_out: wp.array[wp.uint64],
+    cdof_out: wp.array2d[int],
   ):
     tid = wp.tid()
     lane = tid % NL
@@ -4873,6 +4875,7 @@ def _efc_contact_fused(
         if wp.static(COMPACT):
           if rownnz <= compact_k:
             cm = _set_bit64(cm, dofid)
+            cdof_out[conid, rownnz - 1 - nnz] = dofid
             kc = rownnz - 1 - nnz  # ascending dof order
             cJ_out[conid, 0, kc] = wp.dot(frame_0, jacp_dif)
             if condim > 1:
@@ -5071,6 +5074,7 @@ def _contact_fused_launch(
       efc_nnz,
       compact[0] if compact else None,
       compact[1] if compact else None,
+      compact[2] if compact else None,
     ],
   )
 
