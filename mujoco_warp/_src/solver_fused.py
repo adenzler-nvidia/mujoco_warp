@@ -161,6 +161,18 @@ def _rank_below(x: wp.uint32, lane: int) -> int: ...
 def _popc(x: wp.uint32) -> int: ...
 
 
+@wp.func_native("return __shfl_sync(0xffffffffu, x, src);")
+def _shfl_u(x: wp.uint32, src: int) -> wp.uint32: ...
+
+
+@wp.func_native("return (unsigned)m;")
+def _lo32(m: wp.uint64) -> wp.uint32: ...
+
+
+@wp.func_native("return (unsigned)(m >> 32);")
+def _hi32(m: wp.uint64) -> wp.uint32: ...
+
+
 @wp.func_native("return __ffs(x) - 1;")
 def _ffs(x: wp.uint32) -> int: ...
 
@@ -239,6 +251,7 @@ def _solve_fused(
   compact: bool = False,
   jnnz: int = 0,
   flat: bool = True,
+  hand_k: int = 0,
 ):
   from mujoco_warp._src import solver as S  # noqa: PLC0415 (solver imports this module)
 
@@ -277,7 +290,10 @@ def _solve_fused(
   V_QACC, V_MA, V_QSM, V_GRAD, V_P, V_MP, V_JTF = (k * NV for k in range(7))
   # compact contact Jacobians (constraint.contact_compact): a world's contacts (at most NCMAX, else
   # the row path) are listed in shared memory; their frame forces use sR's [2 NJ, 2 NJ + 3 NCMAX)
-  CJTF = compact and _CJTF and _JTF_SEQ
+  HAND = hand_k > 0 and _JTF_SEQ  # per-world contact records (constraint.contact_hand)
+  HK = max(hand_k, 1)
+  NCS = 64  # constraint.HAND_NCS
+  CJTF = compact and _CJTF and _JTF_SEQ and not HAND
   COMPACT = compact and not CJTF  # (the per-dof gather variant)
   COMPACT_JV = compact and _COMPACT_JV  # J v of the contact rows from the compact Jacobians too
   NCMAX = min(64, NJ // 3)
@@ -449,6 +465,9 @@ def _solve_fused(
     out = rs
     out[t] = v
     return out
+
+  @wp.func_native(f"return ((const float*)a.data)[(long long)w * {NCS * 3 * HK} + i];")
+  def ldhj(a: wp.array2d[float], w: int, i: int) -> float: ...
 
   @wp.func
   def mget(Mg: wp.array2d[float], w: int, e: int) -> float:
@@ -795,6 +814,10 @@ def _solve_fused(
     cJ_in: wp.array3d[float],
     cmask_in: wp.array[wp.uint64],
     cdof_in: wp.array2d[int],
+    hcount_in: wp.array[int],
+    hmeta_in: wp.array2d[wp.vec4],
+    hmask_in: wp.array2d[wp.uint64],
+    hJ_in: wp.array2d[float],
     qfrc_smooth_in: wp.array2d[float],
     qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
@@ -897,6 +920,10 @@ def _solve_fused(
         contact_jv(lane, ncw, nefc, V_QACC, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in, cmask_in)
         _syncwarp()
 
+    if wp.static(HAND):
+      ncw = _uni_int(hcount_in[w], 8)
+      if ncw > NCS:
+        ncw = 0  # (overflow: the row path)
     if wp.static(CJTF):
       # the world's contacts (conid by first row) in shared memory; ncw = 0: the row path for all rows
       bad = int(0)
@@ -970,7 +997,7 @@ def _solve_fused(
           rs = sset(rs, t, lane, state)
           force = -pc[1]
           rf[t] = force
-          if wp.static(CJTF):
+          if wp.static(CJTF or HAND):
             sR(1, O_JV + r, force)
           if (crow >> t) & 1:
             sR(1, NJ + r, force)
@@ -995,7 +1022,7 @@ def _solve_fused(
           if 32 * t < nefc:
             r_own = lane + 32 * t
             skip = int(0)
-            if wp.static(CJTF):
+            if wp.static(CJTF or HAND):
               if ncw > 0 and r_own < nefc:
                 ty = rowint(efc_type_in, w, r_own)
                 skip = int(ty == T_PYR or ty == T_FRL)
@@ -1011,6 +1038,69 @@ def _solve_fused(
                 jc = V_JTF + row_col(adr, efc_J_colind_in, w, k)
                 sV(1, jc, sV(0, jc, 0.0) + row_val(adr, efc_J_in, w, r, k) * f)
               _syncwarp()
+      if wp.static(HAND):
+        if ncw > 0:
+          # contact J' f gathered per dof (lane i: dofs i, i + 32) over the supports: lane c of a block of
+          # 32 contacts forms contact c's frame forces, shuffled to all lanes with its support mask
+          _syncwarp()
+          acc0 = float(0.0)
+          acc1 = float(0.0)
+          for c0 in range(0, ncw, 32):
+            hc = c0 + lane
+            glo = wp.uint32(0)
+            ghi = wp.uint32(0)
+            g0 = float(0.0)
+            g1 = float(0.0)
+            g2 = float(0.0)
+            if hc < ncw:
+              meta = hmeta_in[w, hc]
+              hr0 = int(meta[0])
+              hnr = int(meta[1])
+              f0 = sR(0, O_JV + hr0, 0.0)
+              f1 = float(0.0)
+              f2 = float(0.0)
+              f3 = float(0.0)
+              if hnr > 1:
+                f1 = sR(0, O_JV + hr0 + 1, 0.0)
+              if hnr > 2:
+                f2 = sR(0, O_JV + hr0 + 2, 0.0)
+              if hnr > 3:
+                f3 = sR(0, O_JV + hr0 + 3, 0.0)
+              g0 = f0 + f1 + f2 + f3
+              g1 = meta[2] * (f0 - f1)
+              g2 = meta[3] * (f2 - f3)
+              hm = hmask_in[w, hc]
+              glo = _lo32(hm)
+              ghi = _hi32(hm)
+            nblk = wp.min(32, ncw - c0)
+            for i in range(nblk):
+              lo = _shfl_u(glo, i)
+              hf0 = _shfl_f(g0, i)
+              hf1 = _shfl_f(g1, i)
+              hf2 = _shfl_f(g2, i)
+              if (lo >> wp.uint32(lane)) & wp.uint32(1):
+                kk = _rank_below(lo, lane)
+                jb = (c0 + i) * 3 * HK + kk
+                acc0 += hf0 * ldhj(hJ_in, w, jb) + hf1 * ldhj(hJ_in, w, jb + HK) + hf2 * ldhj(hJ_in, w, jb + 2 * HK)
+            if wp.static(NV > 32):
+              hb = _ballot(int(ghi != wp.uint32(0)))
+              while hb != wp.uint32(0):
+                i = _ffs(hb)
+                hb = _clear_low32(hb)
+                lo = _shfl_u(glo, i)
+                hi = _shfl_u(ghi, i)
+                hf0 = _shfl_f(g0, i)
+                hf1 = _shfl_f(g1, i)
+                hf2 = _shfl_f(g2, i)
+                if (hi >> wp.uint32(lane)) & wp.uint32(1):
+                  kk = _popc(lo) + _rank_below(hi, lane)
+                  jb = (c0 + i) * 3 * HK + kk
+                  acc1 += hf0 * ldhj(hJ_in, w, jb) + hf1 * ldhj(hJ_in, w, jb + HK) + hf2 * ldhj(hJ_in, w, jb + 2 * HK)
+          if lane < NV:
+            sV(1, V_JTF + lane, sV(0, V_JTF + lane, 0.0) + acc0)
+          if lane + 32 < NV:
+            sV(1, V_JTF + lane + 32, sV(0, V_JTF + lane + 32, 0.0) + acc1)
+          _syncwarp()
       if wp.static(CJTF):
         if ncw > 0:
           _syncwarp()
@@ -1562,6 +1652,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
   from mujoco_warp._src import constraint  # noqa: PLC0415
 
   compact = constraint.contact_compact(m, d)
+  hand = constraint.contact_hand(m, d)
   rows = [d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, d.efc.D, d.efc.aref, d.efc.frictionloss]
   flat_ok = all(a.strides[-1] == wp.types.type_size_in_bytes(a.dtype) for a in rows)
   if _FLAT1D:
@@ -1576,6 +1667,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
     compact is not None,
     d.efc.J.shape[2] if _FLAT1D else 0,
     flat_ok,
+    hand[3].shape[1] // (3 * constraint.HAND_NCS) if hand else 0,
   )
   wp.launch_tiled(
     kernel,
@@ -1601,6 +1693,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       compact[0] if compact else None,
       compact[1] if compact else None,
       compact[2] if compact else None,
+      *(hand if hand else (None, None, None, None)),
       d.qfrc_smooth,
       d.qacc_warmstart,
       d.qacc_smooth,

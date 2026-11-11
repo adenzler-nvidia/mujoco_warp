@@ -4646,7 +4646,13 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
 # experiment: contact rows in one kernel (init + sparse Jacobian + update), MJW_CONTACT_FUSED=1
 _CONTACT_FUSED = __import__("os").environ.get("MJW_CONTACT_FUSED") == "1"
 # experiment: compact contact Jacobians for the fused solver, MJW_CONTACT_COMPACT=1 (needs MJW_CONTACT_FUSED)
-_CONTACT_COMPACT = any(__import__("os").environ.get(k) == "1" for k in ("MJW_CONTACT_COMPACT", "MJW_FUSED_CJTF"))
+_CONTACT_COMPACT = any(
+  __import__("os").environ.get(k) == "1" for k in ("MJW_CONTACT_COMPACT", "MJW_FUSED_CJTF", "MJW_FUSED_HAND")
+)
+# experiment: per-world contact records for the fused solver (NablaEngine's Hand), MJW_FUSED_HAND=1
+_HAND = __import__("os").environ.get("MJW_FUSED_HAND") == "1"
+HAND_NCS = 64  # contact slots per world (more: the world's contacts use the row path)
+_HAND_BUF = {}
 _CONTACT_K = {}  # id(m.body_tree): (largest contact Jacobian support, largest condim), from put_model
 _COMPACT_BUF = {}  # id(d.contact.dist): (cJ, cmask)
 
@@ -4671,6 +4677,27 @@ def contact_compact(m: types.Model, d: types.Data):
       wp.zeros((d.naconmax, info[0]), dtype=int, device=d.contact.dist.device),
     )
   return _COMPACT_BUF[key]
+
+
+def contact_hand(m: types.Model, d: types.Data):
+  """Per-world contact records (count, meta, mask, J) for the fused solver, or None.
+
+  Slot c of world w: meta = (first row, rows below njmax, mu1, mu2); mask the support as dof bits;
+  J[w, (3 c + a) K + k] frame direction a on the k-th support dof (ascending). Contiguous per world.
+  """
+  if not _HAND or contact_compact(m, d) is None:
+    return None
+  key = id(d.contact.dist)
+  if key not in _HAND_BUF:
+    k = _CONTACT_K[id(m.body_tree)][0]
+    dev = d.contact.dist.device
+    _HAND_BUF[key] = (
+      wp.zeros(d.nworld, dtype=int, device=dev),
+      wp.zeros((d.nworld, HAND_NCS), dtype=wp.vec4, device=dev),
+      wp.zeros((d.nworld, HAND_NCS), dtype=wp.uint64, device=dev),
+      wp.zeros((d.nworld, HAND_NCS * 3 * k), dtype=float, device=dev),
+    )
+  return _HAND_BUF[key]
 
 
 @wp.func_native("return __shfl_xor_sync(0xffu << (threadIdx.x & 24), v, off, 8);")
@@ -4702,7 +4729,13 @@ def contact_fused_supported(m: types.Model, d: types.Data) -> bool:
 
 @cache_kernel
 def _efc_contact_fused(
-  cone_type: types.ConeType, nmaxdim: int, newton: bool, flg_adhesion: bool, is_discrete: bool, compact_k: int = 0
+  cone_type: types.ConeType,
+  nmaxdim: int,
+  newton: bool,
+  flg_adhesion: bool,
+  is_discrete: bool,
+  compact_k: int = 0,
+  hand: bool = False,
 ):
   """_efc_contact_init, _efc_contact_jac_sparse and _efc_contact_update in one kernel.
 
@@ -4712,7 +4745,10 @@ def _efc_contact_fused(
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   NL = _CONTACT_JAC_LANES
   vecdim = wp.types.vector(length=nmaxdim, dtype=float)
-  COMPACT = compact_k > 0
+  COMPACT = compact_k > 0 and not hand
+  HAND = hand and compact_k > 0
+  HK = compact_k
+  NCS = HAND_NCS
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -4778,6 +4814,10 @@ def _efc_contact_fused(
     cJ_out: wp.array3d[float],
     cmask_out: wp.array[wp.uint64],
     cdof_out: wp.array2d[int],
+    hcount_out: wp.array[int],
+    hmeta_out: wp.array2d[wp.vec4],
+    hmask_out: wp.array2d[wp.uint64],
+    hJ_out: wp.array2d[float],
   ):
     tid = wp.tid()
     lane = tid % NL
@@ -4837,6 +4877,13 @@ def _efc_contact_fused(
               jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
               efc_jtdaj_adr_out[worldid, jgid] = base_efcid
               efc_jtdaj_nrow_out[worldid, jgid] = wp.min(ndim, njmax_in - base_efcid)
+      hs = int(-1)  # the contact's slot in its world's records
+      if wp.static(HAND):
+        if lane == 0 and rowadr >= 0 and base_efcid < njmax_in:
+          hs = wp.atomic_add(hcount_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+          if hs >= NCS:
+            hs = -1
+        hs = _grp_shfl_i(hs, 0)
       rowadr = _grp_shfl_i(rowadr, 0)
       base_efcid = _grp_shfl_i(base_efcid, 0)
       if rowadr < 0:
@@ -4872,6 +4919,18 @@ def _efc_contact_fused(
         jacp_dif = jac2p - jac1p
         jacr_dif = jac2r - jac1r
         qvel = qvel_in[worldid, dofid]
+        if wp.static(HAND):
+          if hs >= 0 and rownnz <= HK:
+            cm = _set_bit64(cm, dofid)
+            kc = rownnz - 1 - nnz  # ascending dof order
+            jrow = hs * 3 * HK + kc
+            hJ_out[worldid, jrow] = wp.dot(frame_0, jacp_dif)
+            if condim > 1:
+              hJ_out[worldid, jrow + HK] = wp.dot(frame_in[conid, 1], jacp_dif)
+              hJ_out[worldid, jrow + 2 * HK] = wp.dot(frame_in[conid, 2], jacp_dif)
+            else:
+              hJ_out[worldid, jrow + HK] = 0.0
+              hJ_out[worldid, jrow + 2 * HK] = 0.0
         if wp.static(COMPACT):
           if rownnz <= compact_k:
             cm = _set_bit64(cm, dofid)
@@ -4908,6 +4967,21 @@ def _efc_contact_fused(
         if nnz + NL < rownnz:
           da1, da2 = _dof_chain_advance(dof_parentid, da1, da2, NL)
 
+      if wp.static(HAND):
+        if hs >= 0:
+          cm = cm | _grp_shfl_xor_u64(cm, 4)
+          cm = cm | _grp_shfl_xor_u64(cm, 2)
+          cm = cm | _grp_shfl_xor_u64(cm, 1)
+          if lane == 0:
+            mu1 = float(0.0)
+            mu2 = float(0.0)
+            if condim > 1:
+              mu1 = friction2d_in[conid, 0]
+              mu2 = friction2d_in[conid, 1]
+            if rownnz > HK:
+              cm = wp.uint64(0)  # (cannot happen: HK is the model's largest support)
+            hmask_out[worldid, hs] = cm
+            hmeta_out[worldid, hs] = wp.vec4(float(base_efcid), float(nrow), mu1, mu2)
       if wp.static(COMPACT):
         cm = cm | _grp_shfl_xor_u64(cm, 4)
         cm = cm | _grp_shfl_xor_u64(cm, 2)
@@ -5012,8 +5086,13 @@ def _contact_fused_launch(
   ncontact_per_pass = min(d.naconmax, 1024 * wp.get_device().sm_count)
   ncontact_per_pass = max((ncontact_per_pass + 3) // 4 * 4, 4)  # whole warps
   compact = contact_compact(m, d)
+  hand = contact_hand(m, d)
+  if hand:
+    hand[0].zero_()
   wp.launch(
-    _efc_contact_fused(m.opt.cone, nmaxdim, newton, m.flg_adhesion, is_discrete, compact[0].shape[2] if compact else 0),
+    _efc_contact_fused(
+      m.opt.cone, nmaxdim, newton, m.flg_adhesion, is_discrete, compact[0].shape[2] if compact else 0, hand is not None
+    ),
     dim=ncontact_per_pass * _CONTACT_JAC_LANES,
     inputs=[
       m.opt.timestep,
@@ -5075,6 +5154,7 @@ def _contact_fused_launch(
       compact[0] if compact else None,
       compact[1] if compact else None,
       compact[2] if compact else None,
+      *(hand if hand else (None, None, None, None)),
     ],
   )
 
