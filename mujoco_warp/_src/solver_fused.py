@@ -53,7 +53,10 @@ _LS_EXACT = os.environ.get("MJW_FUSED_LS", "mjw") == "exact"
 _LS_EXACT_MAX = 40
 # flat loads of the per-row arrays (contiguous, row stride njmax at compile time): Warp's runtime-strided
 # indexing makes the compiler hoist one 64-bit address per unrolled row slot and array
-_FLAT = os.environ.get("MJW_FUSED_FLAT", "1") == "1"
+_FLAT_MODE = os.environ.get("MJW_FUSED_FLAT", "1")  # 1 native flat loads, 0 2-D indexing, view a[w][r], flat1d
+_FLAT = _FLAT_MODE == "1"
+_VIEW = _FLAT_MODE == "view"
+_FLAT1D = _FLAT_MODE == "flat1d"  # 1-D arrays indexed w * njmax + r (pure Warp)
 # C (the constraint part of H) in a global scratch instead of shared memory (more worlds per SM)
 _GLOBAL_C = os.environ.get("MJW_FUSED_GLOBAL_C", "0") == "1"
 _PAD_SHARED = int(
@@ -183,7 +186,17 @@ NPROF = 12
 
 
 @cache_kernel
-def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_smooth: bool, prof: bool, compact: bool = False):
+def _solve_fused(
+  nv: int,
+  njmax: int,
+  sparse: bool,
+  warmstart: bool,
+  run_qacc_smooth: bool,
+  prof: bool,
+  compact: bool = False,
+  jnnz: int = 0,
+  flat: bool = True,
+):
   from mujoco_warp._src import solver as S  # noqa: PLC0415 (solver imports this module)
 
   ev_zero = S._compute_efc_eval_pt_alpha_zero_pyramidal
@@ -364,58 +377,117 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       return 1
     return 2
 
-  @wp.func_native(f"return ((const float*)a.data)[(long long)w * {NJ} + r];")
+  # experiment (MJW_FUSED_FLATVAR): "strides" runtime strides without the negative-index wrap,
+  # "wrap" the compile-time stride with Warp's wrap; default: compile-time stride, no wrap
+  _fv = os.environ.get("MJW_FUSED_FLATVAR", "inner")
+  if _fv == "strides":
+    _l2 = "*(const {t}*)((const char*)a.data + (long long)w * a.strides[0] + (long long)r * a.strides[1])"
+    _l3 = "*(const {t}*)((const char*)a.data + (long long)w * a.strides[0] + (long long)i * a.strides[2])"
+  elif _fv == "inner":  # contiguous: the innermost stride is sizeof(T), the outer ones runtime
+    _l2 = "*(const {t}*)((const char*)a.data + (long long)w * a.strides[0] + (long long)r * sizeof({t}))"
+    _l3 = "*(const {t}*)((const char*)a.data + (long long)w * a.strides[0] + (long long)i * sizeof({t}))"
+  elif _fv == "wrap":
+    _l2 = f"((const {{t}}*)a.data)[(long long)w * {NJ} + (r < 0 ? r + a.shape[1] : r)]"
+    _l3 = "((const {t}*)a.data)[(long long)w * a.shape[2] + (i < 0 ? i + a.shape[2] : i)]"
+  else:
+    _l2 = f"((const {{t}}*)a.data)[(long long)w * {NJ} + r]"
+    _l3 = "((const {t}*)a.data)[(long long)w * a.shape[2] + i]"
+
+  @wp.func_native("return " + _l2.format(t="float") + ";")
   def ldrf(a: wp.array2d[float], w: int, r: int) -> float: ...
 
-  @wp.func_native(f"return ((const int*)a.data)[(long long)w * {NJ} + r];")
+  @wp.func_native("return " + _l2.format(t="int") + ";")
   def ldri(a: wp.array2d[int], w: int, r: int) -> int: ...
 
-  @wp.func_native("return ((const float*)a.data)[(long long)w * a.shape[2] + i];")
+  @wp.func_native("return " + _l3.format(t="float") + ";")
   def ldjf(a: wp.array3d[float], w: int, i: int) -> float: ...
 
-  @wp.func_native("return ((const int*)a.data)[(long long)w * a.shape[2] + i];")
+  @wp.func_native("return " + _l3.format(t="int") + ";")
   def ldji(a: wp.array3d[int], w: int, i: int) -> int: ...
 
+  FLAT = _FLAT and flat  # the native contiguous loads (innermost stride sizeof(T))
+  JNNZ = jnnz  # row stride of the 1-D J (flat1d)
+  ROWF = wp.array[float] if _FLAT1D else wp.array2d[float]
+  ROWI = wp.array[int] if _FLAT1D else wp.array2d[int]
+  JF = wp.array[float] if _FLAT1D else wp.array3d[float]
+  JI = wp.array[int] if _FLAT1D else wp.array3d[int]
+
   @wp.func
-  def rowval(a: wp.array2d[float], w: int, r: int) -> float:
-    if wp.static(_FLAT):
+  def _fl_view(a: ROWF, w: int) -> wp.array[float]:
+    if wp.static(_FLAT1D):
+      return a  # (unused: flat1d needs MJW_FUSED_LS=exact)
+    return a[w]
+
+  @wp.func
+  def rowval(a: ROWF, w: int, r: int) -> float:
+    if wp.static(FLAT):
       return ldrf(a, w, r)
-    return a[w, r]
+    if wp.static(_FLAT1D):
+      return a[w * NJ + r]
+    if wp.static(_VIEW):
+      aw = a[w]
+      return aw[r]
+    if wp.static(not FLAT and not _VIEW and not _FLAT1D):
+      return a[w, r]
+    return 0.0
 
   @wp.func
-  def row_nnz(rownnz: wp.array2d[int], w: int, r: int) -> int:
-    if wp.static(SPARSE):
-      if wp.static(_FLAT):
-        return ldri(rownnz, w, r)
-      return rownnz[w, r]
-    return NV
-
-  @wp.func
-  def row_adr(rowadr: wp.array2d[int], w: int, r: int) -> int:
-    if wp.static(SPARSE):
-      if wp.static(_FLAT):
-        return ldri(rowadr, w, r)
-      return rowadr[w, r]
+  def rowint(a: ROWI, w: int, r: int) -> int:
+    if wp.static(FLAT):
+      return ldri(a, w, r)
+    if wp.static(_FLAT1D):
+      return a[w * NJ + r]
+    if wp.static(_VIEW):
+      aw = a[w]
+      return aw[r]
+    if wp.static(not FLAT and not _VIEW and not _FLAT1D):
+      return a[w, r]
     return 0
 
   @wp.func
-  def row_col(rowadr: int, colind: wp.array3d[int], w: int, k: int) -> int:
+  def row_nnz(rownnz: ROWI, w: int, r: int) -> int:
     if wp.static(SPARSE):
-      if wp.static(_FLAT):
+      return rowint(rownnz, w, r)
+    return NV
+
+  @wp.func
+  def row_adr(rowadr: ROWI, w: int, r: int) -> int:
+    if wp.static(SPARSE):
+      return rowint(rowadr, w, r)
+    return 0
+
+  @wp.func
+  def row_col(rowadr: int, colind: JI, w: int, k: int) -> int:
+    if wp.static(SPARSE):
+      if wp.static(FLAT):
         return ldji(colind, w, rowadr + k)
-      return colind[w, 0, rowadr + k]
+      if wp.static(_FLAT1D):
+        return colind[w * JNNZ + rowadr + k]
+      if wp.static(_VIEW):
+        cw = colind[w, 0]
+        return cw[rowadr + k]
+      if wp.static(not FLAT and not _VIEW and not _FLAT1D):
+        return colind[w, 0, rowadr + k]
     return k
 
   @wp.func
-  def row_val(rowadr: int, J: wp.array3d[float], w: int, r: int, k: int) -> float:
+  def row_val(rowadr: int, J: JF, w: int, r: int, k: int) -> float:
     if wp.static(SPARSE):
-      if wp.static(_FLAT):
+      if wp.static(FLAT):
         return ldjf(J, w, rowadr + k)
-      return J[w, 0, rowadr + k]
-    return J[w, r, k]
+      if wp.static(_FLAT1D):
+        return J[w * JNNZ + rowadr + k]
+      if wp.static(_VIEW):
+        jw = J[w, 0]
+        return jw[rowadr + k]
+      if wp.static(not FLAT and not _VIEW and not _FLAT1D):
+        return J[w, 0, rowadr + k]
+    if wp.static(not SPARSE):
+      return J[w, r, k]
+    return 0.0
 
   @wp.func
-  def row_dot(rowadr: int, nnz: int, colind: wp.array3d[int], J: wp.array3d[float], w: int, r: int, off: int) -> float:
+  def row_dot(rowadr: int, nnz: int, colind: JI, J: JF, w: int, r: int, off: int) -> float:
     """J_r . v for the shared dof vector at offset off."""
     s = float(0.0)
     for k in range(nnz):
@@ -493,13 +565,13 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     ne_in: wp.array[int],
     nf_in: wp.array[int],
     nefc_in: wp.array[int],
-    efc_J_rownnz_in: wp.array2d[int],
-    efc_J_rowadr_in: wp.array2d[int],
-    efc_J_colind_in: wp.array3d[int],
-    efc_J_in: wp.array3d[float],
-    efc_D_in: wp.array2d[float],
-    efc_aref_in: wp.array2d[float],
-    efc_frictionloss_in: wp.array2d[float],
+    efc_J_rownnz_in: ROWI,
+    efc_J_rowadr_in: ROWI,
+    efc_J_colind_in: JI,
+    efc_J_in: JF,
+    efc_D_in: ROWF,
+    efc_aref_in: ROWF,
+    efc_frictionloss_in: ROWF,
     efc_type_in: wp.array2d[int],
     efc_id_in: wp.array2d[int],
     contact_efc_address_in: wp.array2d[int],
@@ -1023,7 +1095,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       alpha_ls = float(0.0)
       impr_ls = float(0.0)
       for _rep_ls in range(wp.static(REP_LS)):
-        fl_w = efc_frictionloss_in[w]
+        fl_w = _fl_view(efc_frictionloss_in, w)
         lp0 = wp.vec3(0.0)
         for r in range(ne + lane, nefc, 32):
           lp0 += ev_zero(r, ne, nf, sR(0, 2 * NJ + r, 0.0), fl_w, sR(0, r, 0.0), sR(0, NJ + r, 0.0))
@@ -1295,8 +1367,20 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
   from mujoco_warp._src import constraint  # noqa: PLC0415
 
   compact = constraint.contact_compact(m, d)
+  rows = [d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, d.efc.D, d.efc.aref, d.efc.frictionloss]
+  flat_ok = all(a.strides[-1] == wp.types.type_size_in_bytes(a.dtype) for a in rows)
+  if _FLAT1D:
+    rows = [a.flatten() for a in rows]
   kernel = _solve_fused(
-    nv, njmax, bool(m.is_sparse), warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None, compact is not None
+    nv,
+    njmax,
+    bool(m.is_sparse),
+    warmstart,
+    not smooth.skip_qacc_smooth(m, d),
+    prof is not None,
+    compact is not None,
+    d.efc.J.shape[2] if _FLAT1D else 0,
+    flat_ok,
   )
   wp.launch_tiled(
     kernel,
@@ -1313,13 +1397,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       d.ne,
       d.nf,
       d.nefc,
-      d.efc.J_rownnz,
-      d.efc.J_rowadr,
-      d.efc.J_colind,
-      d.efc.J,
-      d.efc.D,
-      d.efc.aref,
-      d.efc.frictionloss,
+      *rows,
       d.efc.type,
       d.efc.id,
       d.contact.efc_address,
