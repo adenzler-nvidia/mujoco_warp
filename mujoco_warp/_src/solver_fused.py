@@ -71,9 +71,8 @@ _JTF_SEQ = os.environ.get("MJW_FUSED_JTF", "seq") == "seq"
 # J' f of the contact rows per contact from the compact contact Jacobians (NablaEngine's rows_jtf):
 # frame forces from the pyramid rows' forces, then one update over the support per contact
 _CJTF = os.environ.get("MJW_FUSED_CJTF") == "1"
-_HAND_LEAN = os.environ.get("MJW_FUSED_HAND") == "1" and os.environ.get("MJW_FUSED_HAND_LEAN") == "1"
-# with HAND_LEAN: C updated per changed contact on its support (J' dC J, dC the 5 pyramid coefficients)
-_HAND_ASM = _HAND_LEAN and os.environ.get("MJW_FUSED_HAND_ASM") == "1"
+# with lean records: C updated per changed contact on its support (J' dC J, dC the 5 pyramid coefficients)
+_HAND_ASM = os.environ.get("MJW_FUSED_HAND_ASM") == "1"
 # experiment: the factorization as a separate (not inlined) function, NablaEngine's __noinline__
 # chol_solve_bcast; slower here (MJW_FUSED_FACTOR_INLINE=0)
 _FACTOR_INLINE = False if os.environ.get("MJW_FUSED_FACTOR_INLINE") == "0" else None
@@ -262,6 +261,7 @@ def _solve_fused(
   jnnz: int = 0,
   flat: bool = True,
   hand_k: int = 0,
+  hand_lean: bool = False,
 ):
   from mujoco_warp._src import solver as S  # noqa: PLC0415 (solver imports this module)
 
@@ -301,8 +301,8 @@ def _solve_fused(
   # compact contact Jacobians (constraint.contact_compact): a world's contacts (at most NCMAX, else
   # the row path) are listed in shared memory; their frame forces use sR's [2 NJ, 2 NJ + 3 NCMAX)
   HAND = hand_k > 0 and _JTF_SEQ  # per-world contact records (constraint.contact_hand)
-  HASM = HAND and _HAND_ASM
-  HLEAN = HAND and _HAND_LEAN  # contact rows with a record have no efc.J: J v and staging from the records
+  HASM = HAND and hand_lean and _HAND_ASM
+  HLEAN = HAND and hand_lean  # contact rows with a record have no efc.J: J v and staging from the records
   HK = max(hand_k, 1)
   NCS = 64  # constraint.HAND_NCS
   CJTF = compact and _CJTF and _JTF_SEQ and not HAND
@@ -1818,6 +1818,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
     d.efc.J.shape[2] if _FLAT1D else 0,
     flat_ok,
     hand[3].shape[1] // (3 * constraint.HAND_NCS) if hand else 0,
+    hand is not None and constraint.hand_mode(m, d)[1],
   )
   wp.launch_tiled(
     kernel,

@@ -4646,16 +4646,32 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
 # experiment: contact rows in one kernel (init + sparse Jacobian + update), MJW_CONTACT_FUSED=1
 _CONTACT_FUSED = __import__("os").environ.get("MJW_CONTACT_FUSED") == "1"
 # experiment: compact contact Jacobians for the fused solver, MJW_CONTACT_COMPACT=1 (needs MJW_CONTACT_FUSED)
-_CONTACT_COMPACT = any(
-  __import__("os").environ.get(k) == "1" for k in ("MJW_CONTACT_COMPACT", "MJW_FUSED_CJTF", "MJW_FUSED_HAND")
-)
-# experiment: per-world contact records for the fused solver (NablaEngine's Hand), MJW_FUSED_HAND=1
-_HAND = __import__("os").environ.get("MJW_FUSED_HAND") == "1"
-# with HAND: contact rows that got a record skip efc.J (only the fused solver reads them; unsafe for the
-# features that read efc.J after the solve: body transmissions, sleep, flex, the discrete integrator)
-HAND_LEAN = _HAND and __import__("os").environ.get("MJW_FUSED_HAND_LEAN") == "1"
+_CONTACT_COMPACT = any(__import__("os").environ.get(k) == "1" for k in ("MJW_CONTACT_COMPACT", "MJW_FUSED_CJTF"))
+# experiment: per-world contact records for the fused solver (NablaEngine's Hand); MJW_FUSED_HAND=0 /
+# MJW_FUSED_HAND_LEAN=0 turn them / the lean contact rows off (see hand_mode)
 HAND_NCS = 64  # contact slots per world (more: the world's contacts use the row path)
 _HAND_BUF = {}
+
+
+def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
+  """(records, lean) for the fused solver; lean: contact rows with a record skip efc.J."""
+  import os  # noqa: PLC0415
+
+  from mujoco_warp._src import solver  # noqa: PLC0415
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  info = _CONTACT_K.get(id(m.body_tree))
+  if os.environ.get("MJW_FUSED_HAND") == "0" or not info:
+    return False, False
+  if not (solver._FUSED and solver_fused.supported(m, d) and contact_fused_supported(m, d)):
+    return False, False
+  if m.opt.cone != types.ConeType.PYRAMIDAL or info[1] > 3 or m.nv > 64:
+    return False, False
+  # efc.J readers after the solve: body transmissions, flex (sleep, discrete: no fused solver)
+  lean = os.environ.get("MJW_FUSED_HAND_LEAN") != "0" and not m.nacttrnbody and not m.nflex
+  return True, lean
+
+
 _CONTACT_K = {}  # id(m.body_tree): (largest contact Jacobian support, largest condim), from put_model
 _COMPACT_BUF = {}  # id(d.contact.dist): (cJ, cmask)
 
@@ -4693,7 +4709,7 @@ def contact_hand(m: types.Model, d: types.Data):
   Slot c of world w: meta = (first row, rows below njmax, mu1, mu2); mask the support as dof bits;
   J[w, (3 c + a) K + k] frame direction a on the k-th support dof (ascending). Contiguous per world.
   """
-  if not _HAND or contact_compact(m, d) is None:
+  if not hand_mode(m, d)[0]:
     return None
   key = id(d.contact.dist)
   if key not in _HAND_BUF:
@@ -5099,8 +5115,10 @@ def _contact_fused_launch(
   ncontact_per_pass = max((ncontact_per_pass + 3) // 4 * 4, 4)  # whole warps
   compact = contact_compact(m, d)
   hand = contact_hand(m, d)
+  hand_lean = hand is not None and hand_mode(m, d)[1]
   if hand:
     hand[0].zero_()
+  ck = compact[0].shape[2] if compact else (_CONTACT_K[id(m.body_tree)][0] if hand else 0)
   wp.launch(
     _efc_contact_fused(
       m.opt.cone,
@@ -5108,9 +5126,9 @@ def _contact_fused_launch(
       newton,
       m.flg_adhesion,
       is_discrete,
-      compact[0].shape[2] if compact else 0,
+      ck,
       hand is not None,
-      HAND_LEAN,
+      hand_lean,
     ),
     dim=ncontact_per_pass * _CONTACT_JAC_LANES,
     inputs=[
