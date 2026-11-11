@@ -71,6 +71,9 @@ _JTF_SEQ = os.environ.get("MJW_FUSED_JTF", "seq") == "seq"
 # J' f of the contact rows per contact from the compact contact Jacobians (NablaEngine's rows_jtf):
 # frame forces from the pyramid rows' forces, then one update over the support per contact
 _CJTF = os.environ.get("MJW_FUSED_CJTF") == "1"
+# the factorization as a separate (not inlined) function: its register allocation does not depend on
+# the rest of the kernel (NablaEngine's __noinline__ chol_solve_bcast). MJW_FUSED_FACTOR_INLINE=1 inlines
+_FACTOR_INLINE = None if os.environ.get("MJW_FUSED_FACTOR_INLINE") == "1" else False
 # experiment: phases compiled out (results wrong) to attribute register use
 STUB = set(os.environ.get("MJW_FUSED_STUB", "").split(","))
 # experiment: phases run twice (same results) to measure their in-kernel wall cost
@@ -634,6 +637,129 @@ def _solve_fused(
       return t
     return t0
 
+  @wp.func(inline=_FACTOR_INLINE)
+  def factor_solve(lane: int, nh: int) -> wp.vec4:
+    """Factorizes H (in sL) in place and solves L L' x = grad: (x0, x1, id0, id1) of the lane."""
+    id0 = float(1.0)
+    id1 = float(1.0)
+    x0 = float(0.0)
+    x1 = float(0.0)
+    if wp.static("factor" not in STUB):
+      win = vecw()
+      for m in range(wp.static(NH)):
+        if m <= lane and lane < NH:
+          win[m] = sL(0, tri(lane, m), 0.0)
+      T = vect()  # lane j: A[NH + tt][j]
+      TB = vectb()  # the tail block
+      bt = vect()  # its right-hand side
+      for tt in range(wp.static(NT)):
+        if lane < NH:
+          T[tt] = sL(0, tri(NH + tt, lane), 0.0)
+        bt[tt] = sV(0, V_GRAD + NH + tt, 0.0)
+        for tu in range(wp.static(NT)):
+          if wp.static(tu <= tt):
+            TB[wp.static(tt * (tt + 1) // 2 + tu)] = sL(0, tri(NH + tt, NH + tu), 0.0)
+      y = float(0.0)
+      if lane < NH:
+        y = sV(0, V_GRAD + lane, 0.0)
+      _syncwarp()
+      dn = win[0]  # lane k's pivot at step k
+      if wp.static("kloop" not in STUB):
+        for k in range(nh):
+          bo = (k & 1) * (HS + 32)
+          dkk = wp.max(_shfl_f(dn, k), types.MJ_MINVAL)
+          inv = 1.0 / wp.sqrt(dkk)
+          l = float(0.0)
+          if lane > k and lane < NH:
+            l = win[0] * inv
+            sL(1, tri(lane, k), l)
+            sbx(1, bo + HS + lane - k - 1, wp.vec4(l, 0.0, 0.0, 0.0))
+          if lane == k:
+            id0 = inv
+            y = y * inv
+            sbx(1, bo + NT, wp.vec4(y, 0.0, 0.0, 0.0))
+            for tt in range(wp.static(NT)):
+              lt = T[tt] * inv
+              T[tt] = lt
+              sL(1, tri(NH + tt, k), lt)
+              sbx(1, bo + tt, wp.vec4(lt, 0.0, 0.0, 0.0))
+          if wp.static(NH > 1):
+            dn = win[1] - l * l
+          _syncwarp()
+          hdr = vect1()
+          for hv in range(wp.static(HV)):
+            c4 = sbx(0, bo + 4 * hv, wp.vec4())
+            for jj in range(wp.static(4)):
+              if wp.static(4 * hv + jj <= NT):
+                hdr[wp.static(4 * hv + jj)] = c4[jj]
+          yk = hdr[NT]
+          y = y - l * yk
+          for tt in range(wp.static(NT)):
+            T[tt] = T[tt] - hdr[tt] * l
+            bt[tt] = bt[tt] - hdr[tt] * yk
+            for tu in range(wp.static(NT)):
+              if wp.static(tu <= tt):
+                TB[wp.static(tt * (tt + 1) // 2 + tu)] = TB[wp.static(tt * (tt + 1) // 2 + tu)] - hdr[tt] * hdr[tu]
+          for grp in range(wp.static((NH + 2) // 4)):
+            c = sbx(0, bo + HS + 4 * grp, wp.vec4())
+            for jj in range(wp.static(4)):
+              if wp.static(4 * grp + jj < NH - 1):
+                win[wp.static(4 * grp + jj)] = win[wp.static(4 * grp + jj + 1)] - l * c[jj]
+          win[NH - 1] = 0.0
+      # the tail block (factor, forward, backward), replicated on every lane; lane 0 stores it
+      xt = vect()
+      if wp.static("tail" not in STUB):
+        for tt in range(wp.static(NT)):
+          dtt = wp.max(TB[wp.static(tt * (tt + 1) // 2 + tt)], types.MJ_MINVAL)
+          isq = 1.0 / wp.sqrt(dtt)
+          if lane == tt:
+            id1 = isq
+          for tv_ in range(wp.static(NT)):
+            if wp.static(tv_ > tt):
+              lv = TB[wp.static(tv_ * (tv_ + 1) // 2 + tt)] * isq
+              TB[wp.static(tv_ * (tv_ + 1) // 2 + tt)] = lv
+              if lane == 0:
+                sL(1, tri(NH + tv_, NH + tt), lv)
+          for tv_ in range(wp.static(NT)):
+            for tu in range(wp.static(NT)):
+              if wp.static(tv_ > tt and tu > tt and tu <= tv_):
+                TB[wp.static(tv_ * (tv_ + 1) // 2 + tu)] = (
+                  TB[wp.static(tv_ * (tv_ + 1) // 2 + tu)]
+                  - TB[wp.static(tv_ * (tv_ + 1) // 2 + tt)] * TB[wp.static(tu * (tu + 1) // 2 + tt)]
+                )
+          yt = bt[tt]
+          for tu in range(wp.static(NT)):
+            if wp.static(tu < tt):
+              yt = yt - TB[wp.static(tt * (tt + 1) // 2 + tu)] * xt[tu]
+          xt[tt] = yt * isq
+          bt[tt] = isq
+        for ttb in range(wp.static(NT)):
+          tt = wp.static(NT - 1) - ttb
+          xv = xt[tt]
+          for tv_ in range(wp.static(NT)):
+            if tv_ > tt:
+              xv = xv - TB[tv_ * (tv_ + 1) // 2 + tt] * xt[tv_]
+          xt[tt] = xv * bt[tt]
+        for tt in range(wp.static(NT)):
+          y = y - T[tt] * xt[tt]
+      _syncwarp()
+      # backward on rows < NH, column by column
+      if wp.static("bwd" not in STUB):
+        for kk in range(nh):
+          kb = nh - 1 - kk
+          xk = _shfl_f(y * id0, kb)
+          if lane == kb:
+            y = xk
+          elif lane < kb:
+            y = y - sL(0, tri(kb, lane), 0.0) * xk
+      if lane < NH:
+        x0 = y
+      for tt in range(wp.static(NT)):
+        if lane == tt:
+          x1 = xt[tt]
+      _syncwarp()
+    return wp.vec4(x0, x1, id0, id1)
+
   @wp.kernel(
     module="unique",
     enable_backward=False,
@@ -1054,120 +1180,11 @@ def _solve_fused(
           # in. Lane r keeps row r < NH in a register window (win[m] = A[r][k + m] at step k, shifted
           # so indices stay static); step k broadcasts column k of L and y_k through a double-buffered
           # shared buffer read as float4. The tail rows NH.. are replicated on all lanes.
-          if wp.static("factor" not in STUB):
-            win = vecw()
-            for m in range(wp.static(NH)):
-              if m <= lane and lane < NH:
-                win[m] = sL(0, tri(lane, m), 0.0)
-            T = vect()  # lane j: A[NH + tt][j]
-            TB = vectb()  # the tail block
-            bt = vect()  # its right-hand side
-            for tt in range(wp.static(NT)):
-              if lane < NH:
-                T[tt] = sL(0, tri(NH + tt, lane), 0.0)
-              bt[tt] = sV(0, V_GRAD + NH + tt, 0.0)
-              for tu in range(wp.static(NT)):
-                if wp.static(tu <= tt):
-                  TB[wp.static(tt * (tt + 1) // 2 + tu)] = sL(0, tri(NH + tt, NH + tu), 0.0)
-            y = float(0.0)
-            if lane < NH:
-              y = sV(0, V_GRAD + lane, 0.0)
-            _syncwarp()
-            dn = win[0]  # lane k's pivot at step k
-            if wp.static("kloop" not in STUB):
-              for k in range(nh):
-                bo = (k & 1) * (HS + 32)
-                dkk = wp.max(_shfl_f(dn, k), types.MJ_MINVAL)
-                inv = 1.0 / wp.sqrt(dkk)
-                l = float(0.0)
-                if lane > k and lane < NH:
-                  l = win[0] * inv
-                  sL(1, tri(lane, k), l)
-                  sbx(1, bo + HS + lane - k - 1, wp.vec4(l, 0.0, 0.0, 0.0))
-                if lane == k:
-                  id0 = inv
-                  y = y * inv
-                  sbx(1, bo + NT, wp.vec4(y, 0.0, 0.0, 0.0))
-                  for tt in range(wp.static(NT)):
-                    lt = T[tt] * inv
-                    T[tt] = lt
-                    sL(1, tri(NH + tt, k), lt)
-                    sbx(1, bo + tt, wp.vec4(lt, 0.0, 0.0, 0.0))
-                if wp.static(NH > 1):
-                  dn = win[1] - l * l
-                _syncwarp()
-                hdr = vect1()
-                for hv in range(wp.static(HV)):
-                  c4 = sbx(0, bo + 4 * hv, wp.vec4())
-                  for jj in range(wp.static(4)):
-                    if wp.static(4 * hv + jj <= NT):
-                      hdr[wp.static(4 * hv + jj)] = c4[jj]
-                yk = hdr[NT]
-                y = y - l * yk
-                for tt in range(wp.static(NT)):
-                  T[tt] = T[tt] - hdr[tt] * l
-                  bt[tt] = bt[tt] - hdr[tt] * yk
-                  for tu in range(wp.static(NT)):
-                    if wp.static(tu <= tt):
-                      TB[wp.static(tt * (tt + 1) // 2 + tu)] = TB[wp.static(tt * (tt + 1) // 2 + tu)] - hdr[tt] * hdr[tu]
-                for grp in range(wp.static((NH + 2) // 4)):
-                  c = sbx(0, bo + HS + 4 * grp, wp.vec4())
-                  for jj in range(wp.static(4)):
-                    if wp.static(4 * grp + jj < NH - 1):
-                      win[wp.static(4 * grp + jj)] = win[wp.static(4 * grp + jj + 1)] - l * c[jj]
-                win[NH - 1] = 0.0
-            # the tail block (factor, forward, backward), replicated on every lane; lane 0 stores it
-            xt = vect()
-            if wp.static("tail" not in STUB):
-              for tt in range(wp.static(NT)):
-                dtt = wp.max(TB[wp.static(tt * (tt + 1) // 2 + tt)], types.MJ_MINVAL)
-                isq = 1.0 / wp.sqrt(dtt)
-                if lane == tt:
-                  id1 = isq
-                for tv_ in range(wp.static(NT)):
-                  if wp.static(tv_ > tt):
-                    lv = TB[wp.static(tv_ * (tv_ + 1) // 2 + tt)] * isq
-                    TB[wp.static(tv_ * (tv_ + 1) // 2 + tt)] = lv
-                    if lane == 0:
-                      sL(1, tri(NH + tv_, NH + tt), lv)
-                for tv_ in range(wp.static(NT)):
-                  for tu in range(wp.static(NT)):
-                    if wp.static(tv_ > tt and tu > tt and tu <= tv_):
-                      TB[wp.static(tv_ * (tv_ + 1) // 2 + tu)] = (
-                        TB[wp.static(tv_ * (tv_ + 1) // 2 + tu)]
-                        - TB[wp.static(tv_ * (tv_ + 1) // 2 + tt)] * TB[wp.static(tu * (tu + 1) // 2 + tt)]
-                      )
-                yt = bt[tt]
-                for tu in range(wp.static(NT)):
-                  if wp.static(tu < tt):
-                    yt = yt - TB[wp.static(tt * (tt + 1) // 2 + tu)] * xt[tu]
-                xt[tt] = yt * isq
-                bt[tt] = isq
-              for ttb in range(wp.static(NT)):
-                tt = wp.static(NT - 1) - ttb
-                xv = xt[tt]
-                for tv_ in range(wp.static(NT)):
-                  if tv_ > tt:
-                    xv = xv - TB[tv_ * (tv_ + 1) // 2 + tt] * xt[tv_]
-                xt[tt] = xv * bt[tt]
-              for tt in range(wp.static(NT)):
-                y = y - T[tt] * xt[tt]
-            _syncwarp()
-            # backward on rows < NH, column by column
-            if wp.static("bwd" not in STUB):
-              for kk in range(nh):
-                kb = nh - 1 - kk
-                xk = _shfl_f(y * id0, kb)
-                if lane == kb:
-                  y = xk
-                elif lane < kb:
-                  y = y - sL(0, tri(kb, lane), 0.0) * xk
-            if lane < NH:
-              x0 = y
-            for tt in range(wp.static(NT)):
-              if lane == tt:
-                x1 = xt[tt]
-            _syncwarp()
+          fs = factor_solve(lane, nh)
+          x0 = fs[0]
+          x1 = fs[1]
+          id0 = fs[2]
+          id1 = fs[3]
         t0 = mark(prof_out, w, lane, 3, t0)
       else:
         # unchanged quadratic set: reuse the factor
