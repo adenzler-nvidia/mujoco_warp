@@ -371,6 +371,22 @@ def _mesh_missing(
   return (geomtype == GeomType.MESH) and (geom_dataid[dataid_id, geom] < 0)  # kernel_analyzer: ignore
 
 
+# experiment (MJW_BP_AGG=1): one atomic per warp for the broadphase's pair list
+_BP_AGG = __import__("os").environ.get("MJW_BP_AGG") == "1"
+
+
+@wp.func_native(
+  """
+unsigned mask = __activemask();
+int lane = threadIdx.x & 31, leader = __ffs(mask) - 1;
+int base = 0;
+if (lane == leader) base = atomicAdd((int*)a.data, __popc(mask));
+return __shfl_sync(mask, base, leader) + __popc(mask & ((1u << lane) - 1u));
+"""
+)
+def _atomic_inc_warp(a: wp.array[int]) -> int: ...
+
+
 @wp.func
 def _add_geom_pair(
   # Data in:
@@ -389,7 +405,10 @@ def _add_geom_pair(
   collision_pairid_out: wp.array[wp.vec2i],
   collision_worldid_out: wp.array[int],
 ):
-  cid = wp.atomic_add(ncollision_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+  if wp.static(_BP_AGG):
+    cid = _atomic_inc_warp(ncollision_out)
+  else:
+    cid = wp.atomic_add(ncollision_out, 0, 1)  # kernel_analyzer: ignore[atomic]
 
   if cid >= naconmax_in:
     return
