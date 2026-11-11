@@ -4643,6 +4643,382 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
   return kernel
 
 
+# experiment: contact rows in one kernel (init + sparse Jacobian + update), MJW_CONTACT_FUSED=1
+_CONTACT_FUSED = __import__("os").environ.get("MJW_CONTACT_FUSED") == "1"
+
+
+@wp.func_native("return __shfl_sync(0xffu << (threadIdx.x & 24), v, src, 8);")
+def _grp_shfl_i(v: int, src: int) -> int: ...
+
+
+@wp.func_native("return __shfl_xor_sync(0xffu << (threadIdx.x & 24), v, off, 8);")
+def _grp_shfl_xor_f(v: float, off: int) -> float: ...
+
+
+def contact_fused_supported(m: types.Model, d: types.Data) -> bool:
+  return (
+    _CONTACT_FUSED
+    and m.is_sparse
+    and m.nflex == 0
+    and not m.flg_surfacevel
+    and not m.opt.deterministic
+    and d.nefc.device.is_cuda
+  )
+
+
+@cache_kernel
+def _efc_contact_fused(cone_type: types.ConeType, nmaxdim: int, newton: bool, flg_adhesion: bool, is_discrete: bool):
+  """_efc_contact_init, _efc_contact_jac_sparse and _efc_contact_update in one kernel.
+
+  A group of _CONTACT_JAC_LANES lanes (an aligned part of a warp) handles a contact; control flow
+  is uniform within a group, which shares the row reservation and J*qvel through shuffles.
+  """
+  IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
+  NL = _CONTACT_JAC_LANES
+  vecdim = wp.types.vector(length=nmaxdim, dtype=float)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    opt_disableflags: int,
+    opt_impratio_invsqrt: wp.array[float],
+    body_parentid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_invweight0: wp.array2d[wp.vec2],
+    dof_bodyid: wp.array[int],
+    dof_parentid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    body_isdofancestor: wp.array2d[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    njmax_in: int,
+    njmax_nnz_in: int,
+    naconmax_in: int,
+    nacon_in: wp.array[int],
+    # In:
+    dist_in: wp.array[float],
+    condim_in: wp.array[int],
+    includemargin_in: wp.array[float],
+    adhesion_in: wp.array[float],
+    worldid_in: wp.array[int],
+    geom_in: wp.array[wp.vec2i],
+    type_in: wp.array[int],
+    pos_in: wp.array[wp.vec3],
+    frame_in: wp.array2d[wp.vec3],
+    friction2d_in: wp.array2d[float],
+    friction_in: wp.array[vec5],
+    solref_in: wp.array[wp.vec2],
+    solreffriction_in: wp.array[wp.vec2],
+    solimp_in: wp.array[vec5],
+    ncontact_per_pass: int,
+    # Data out:
+    nefc_out: wp.array[int],
+    contact_efc_address_out: wp.array2d[int],
+    efc_jtdaj_adr_out: wp.array2d[int],
+    efc_jtdaj_nrow_out: wp.array2d[int],
+    efc_jtdaj_nblock_out: wp.array[int],
+    efc_J_rownnz_out: wp.array2d[int],
+    efc_J_rowadr_out: wp.array2d[int],
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+    efc_Jqvel_out: wp.array2d[float],
+    efc_type_out: wp.array2d[int],
+    efc_id_out: wp.array2d[int],
+    efc_pos_out: wp.array2d[float],
+    efc_margin_out: wp.array2d[float],
+    efc_D_out: wp.array2d[float],
+    efc_vel_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
+    efc_frictionloss_out: wp.array2d[float],
+    # Out:
+    efc_nnz_out: wp.array[int],
+  ):
+    tid = wp.tid()
+    lane = tid % NL
+
+    for conid in range(tid / NL, wp.min(nacon_in[0], naconmax_in), ncontact_per_pass):
+      if not (type_in[conid] & ContactType.CONSTRAINT):
+        continue
+      condim = condim_in[conid]
+      includemargin = includemargin_in[conid]
+      pos = dist_in[conid] - includemargin
+      if wp.static(flg_adhesion):
+        active = (pos < 0.0) or (adhesion_in[conid] != 0.0)
+      else:
+        active = pos < 0.0
+      if not active:
+        continue
+
+      if wp.static(IS_ELLIPTIC):
+        ndim = condim
+      else:
+        if condim == 1:
+          ndim = 1
+        else:
+          ndim = 2 * (condim - 1)
+      worldid = worldid_in[conid]
+      geom = geom_in[conid]
+      body1 = body_weldid[geom_bodyid[geom[0]]]
+      body2 = body_weldid[geom_bodyid[geom[1]]]
+
+      # walk the merged dof chains: count the nonzeros and record this lane's first one
+      da1 = int(body_dofadr[body1] + body_dofnum[body1] - 1)
+      da2 = int(body_dofadr[body2] + body_dofnum[body2] - 1)
+      s1 = int(-1)
+      s2 = int(-1)
+      rownnz = int(0)
+      while da1 >= 0 or da2 >= 0:
+        da = wp.max(da1, da2)
+        if da1 == da and da2 == da:
+          break
+        if rownnz == lane:
+          s1 = da1
+          s2 = da2
+        if da1 == da:
+          da1 = dof_parentid[da1]
+        if da2 == da:
+          da2 = dof_parentid[da2]
+        rownnz += 1
+
+      rowadr = int(0)
+      base_efcid = int(0)
+      if lane == 0:
+        rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, ndim, rownnz, efc_nnz_out)
+        if rowadr >= 0:
+          base_efcid = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
+          if wp.static(newton):
+            if base_efcid < njmax_in:
+              jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+              efc_jtdaj_adr_out[worldid, jgid] = base_efcid
+              efc_jtdaj_nrow_out[worldid, jgid] = wp.min(ndim, njmax_in - base_efcid)
+      rowadr = _grp_shfl_i(rowadr, 0)
+      base_efcid = _grp_shfl_i(base_efcid, 0)
+      if rowadr < 0:
+        for dim in range(lane, ndim, NL):
+          contact_efc_address_out[conid, dim] = -1
+        continue
+      nrow = wp.min(ndim, njmax_in - base_efcid)  # rows below njmax
+
+      for dim in range(lane, ndim, NL):
+        efcid = base_efcid + dim
+        if dim < nrow:
+          contact_efc_address_out[conid, dim] = efcid
+          efc_J_rowadr_out[worldid, efcid] = rowadr + dim * rownnz
+          efc_J_rownnz_out[worldid, efcid] = rownnz
+        else:
+          contact_efc_address_out[conid, dim] = -1
+
+      # Jacobian: lane k computes nonzeros k, k + NL, ... of every row
+      con_pos = pos_in[conid]
+      frame_0 = frame_in[conid, 0]
+      Jqvel = vecdim()
+      da1 = s1
+      da2 = s2
+      for nnz in range(lane, rownnz, NL):
+        dofid = wp.max(da1, da2)
+        jac1p, jac1r = support.jac_dof(
+          body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, body1, dofid, worldid
+        )
+        jac2p, jac2r = support.jac_dof(
+          body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, body2, dofid, worldid
+        )
+        jacp_dif = jac2p - jac1p
+        jacr_dif = jac2r - jac1r
+        qvel = qvel_in[worldid, dofid]
+        for dimid in range(nmaxdim):
+          if dimid < nrow:
+            if wp.static(IS_ELLIPTIC):
+              if dimid < 3:
+                J = wp.dot(frame_in[conid, dimid], jacp_dif)
+              else:
+                J = wp.dot(frame_in[conid, dimid - 3], jacr_dif)
+            else:
+              J = wp.dot(frame_0, jacp_dif)
+              if condim > 1:
+                dimid2 = dimid / 2 + 1
+                if dimid2 < 3:
+                  Ji = wp.dot(frame_in[conid, dimid2], jacp_dif)
+                else:
+                  Ji = wp.dot(frame_in[conid, dimid2 - 3], jacr_dif)
+                frii = friction2d_in[conid, dimid2 - 1]
+                if dimid % 2 == 0:
+                  J += Ji * frii
+                else:
+                  J -= Ji * frii
+            sparseid = rowadr + dimid * rownnz + nnz
+            efc_J_colind_out[worldid, 0, sparseid] = dofid
+            efc_J_out[worldid, 0, sparseid] = J
+            Jqvel[dimid] += J * qvel
+        if nnz + NL < rownnz:
+          da1, da2 = _dof_chain_advance(dof_parentid, da1, da2, NL)
+
+      for dimid in range(nmaxdim):
+        v = Jqvel[dimid]
+        v += _grp_shfl_xor_f(v, 4)
+        v += _grp_shfl_xor_f(v, 2)
+        v += _grp_shfl_xor_f(v, 1)
+        Jqvel[dimid] = v
+
+      # row update (see _efc_contact_update)
+      timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+      impratio_invsqrt = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
+      gbody1 = geom_bodyid[geom[0]]
+      gbody2 = geom_bodyid[geom[1]]
+      body_invweight0_id = worldid % body_invweight0.shape[0]
+      invweight0 = body_invweight0[body_invweight0_id, gbody1][0] + body_invweight0[body_invweight0_id, gbody2][0]
+      if condim == 1:
+        efc_type = ConstraintType.CONTACT_FRICTIONLESS
+      elif wp.static(IS_ELLIPTIC):
+        efc_type = ConstraintType.CONTACT_ELLIPTIC
+      else:
+        efc_type = ConstraintType.CONTACT_PYRAMIDAL
+      for dimid in range(lane, nrow, NL):
+        efcid = base_efcid + dimid
+        Jqv = Jqvel[dimid]
+        efc_Jqvel_out[worldid, efcid] = Jqv
+        invweight = invweight0
+        invweight_scale = 1.0
+        ref = solref_in[conid]
+        pos_aref = pos
+        if wp.static(IS_ELLIPTIC):
+          if dimid > 0:
+            solreffriction = solreffriction_in[conid]
+            if solreffriction[0] or solreffriction[1]:
+              ref = solreffriction
+            invweight_scale = impratio_invsqrt * impratio_invsqrt
+            friction = friction_in[conid]
+            if dimid > 1:
+              fri0 = friction[0]
+              frii = friction[dimid - 1]
+              invweight_scale *= fri0 * fri0 / (frii * frii)
+            pos_aref = 0.0
+        else:
+          if condim > 1:
+            fri0 = friction_in[conid][0]
+            invweight = invweight + fri0 * fri0 * invweight
+            invweight = invweight * 2.0 * fri0 * fri0 * impratio_invsqrt * impratio_invsqrt
+
+        _efc_row(
+          opt_disableflags,
+          worldid,
+          timestep,
+          efcid,
+          pos_aref,
+          pos,
+          invweight,
+          solref_in[conid],
+          solimp_in[conid],
+          includemargin,
+          Jqv,
+          0.0,
+          efc_type,
+          conid,
+          is_discrete,
+          0.0,
+          efc_type_out,
+          efc_id_out,
+          efc_pos_out,
+          efc_margin_out,
+          efc_D_out,
+          efc_vel_out,
+          efc_aref_out,
+          efc_frictionloss_out,
+        )
+
+        if wp.static(IS_ELLIPTIC):
+          if dimid > 0:
+            efc_D_out[worldid, efcid] /= invweight_scale
+            b_fri = _contact_kbimp(opt_disableflags, timestep, ref, solimp_in[conid], pos, is_discrete)[1]
+            f_fri = 1.0 + timestep * b_fri if is_discrete else 1.0
+            efc_aref_out[worldid, efcid] = -b_fri * Jqv / f_fri
+
+        if wp.static(flg_adhesion):
+          if adhesion_in[conid] != 0.0 and (dimid == 0 or not wp.static(IS_ELLIPTIC)):
+            efc_D = efc_D_out[worldid, efcid]
+            if efc_D > 0.0:
+              adhesion = adhesion_in[conid]
+              if not wp.static(IS_ELLIPTIC) and condim > 1:
+                adhesion = adhesion / float(2 * (condim - 1))
+              efc_aref_out[worldid, efcid] += (1.0 / efc_D) * adhesion
+
+  return kernel
+
+
+def _contact_fused_launch(
+  m: types.Model, d: types.Data, newton: bool, is_discrete: bool, nmaxdim: int, efc_nnz, frame2d, friction2d
+):
+  ncontact_per_pass = min(d.naconmax, 1024 * wp.get_device().sm_count)
+  ncontact_per_pass = max((ncontact_per_pass + 3) // 4 * 4, 4)  # whole warps
+  wp.launch(
+    _efc_contact_fused(m.opt.cone, nmaxdim, newton, m.flg_adhesion, is_discrete),
+    dim=ncontact_per_pass * _CONTACT_JAC_LANES,
+    inputs=[
+      m.opt.timestep,
+      m.opt.disableflags,
+      m.opt.impratio_invsqrt,
+      m.body_parentid,
+      m.body_rootid,
+      m.body_weldid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.body_invweight0,
+      m.dof_bodyid,
+      m.dof_parentid,
+      m.geom_bodyid,
+      m.body_isdofancestor,
+      d.qvel,
+      d.subtree_com,
+      d.cdof,
+      d.njmax,
+      d.njmax_nnz,
+      d.naconmax,
+      d.nacon,
+      d.contact.dist,
+      d.contact.dim,
+      d.contact.includemargin,
+      d.contact.adhesion,
+      d.contact.worldid,
+      d.contact.geom,
+      d.contact.type,
+      d.contact.pos,
+      frame2d,
+      friction2d,
+      d.contact.friction,
+      d.contact.solref,
+      d.contact.solreffriction,
+      d.contact.solimp,
+      ncontact_per_pass,
+    ],
+    outputs=[
+      d.nefc,
+      d.contact.efc_address,
+      d.efc.jtdaj_adr,
+      d.efc.jtdaj_nrow,
+      d.efc.jtdaj_nblock,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.Jqvel,
+      d.efc.type,
+      d.efc.id,
+      d.efc.pos,
+      d.efc.margin,
+      d.efc.D,
+      d.efc.vel,
+      d.efc.aref,
+      d.efc.frictionloss,
+      efc_nnz,
+    ],
+  )
+
+
 @cache_kernel
 def _efc_contact_update_flex(cone_type: types.ConeType, flg_adhesion: bool = False, is_discrete: bool = False):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
@@ -5655,7 +6031,10 @@ def make_constraint(m: types.Model, d: types.Data):
       )
 
       has_flex = m.nflex > 0
-      if has_flex:
+      contact_fused = contact_fused_supported(m, d)
+      if contact_fused:
+        _contact_fused_launch(m, d, newton, is_discrete, nmaxdim, efc_nnz, contact_frame_2d, contact_friction_2d)
+      elif has_flex:
         wp.launch(
           _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton, m.flg_adhesion),
           dim=d.naconmax,
@@ -5748,123 +6127,233 @@ def make_constraint(m: types.Model, d: types.Data):
           ],
         )
 
-      det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-      if m.is_sparse:
-        if has_flex:
-          wp.launch(
-            _efc_contact_jac_sparse_flex(m.opt.cone),
-            dim=(d.naconmax, nmaxdim),
-            inputs=[
-              m.body_parentid,
-              m.body_rootid,
-              m.body_weldid,
-              m.body_dofnum,
-              m.body_dofadr,
-              m.jnt_dofadr,
-              m.jnt_bodyid,
-              m.dof_bodyid,
-              m.dof_parentid,
-              m.geom_type,
-              m.geom_bodyid,
-              m.flex_dim,
-              m.flex_interp,
-              m.flex_cellnum,
-              m.flex_nodeadr,
-              m.flex_vertadr,
-              m.flex_elemadr,
-              m.flex_elemnum,
-              m.flex_elemdataadr,
-              m.flex_plasticadr,
-              m.flex_nodebodyid,
-              m.flex_vertbodyid,
-              m.flex_elem,
-              m.flex_vert0,
-              m.body_isdofancestor,
-              m.flex_rod_has_twist,
-              m.flex_rod_edgeadr,
-              m.flex_rod_edgenum,
-              m.flex_rodedge_jnt,
-              m.flex_elem_rodedge,
-              m.flex_vert_rodelem,
-              d.qvel,
-              d.plastic,
-              d.subtree_com,
-              d.cdof,
-              d.flexvert_xpos,
-              d.contact.efc_address,
-              d.efc.J_rownnz,
-              d.efc.J_rowadr,
-              d.nacon,
-              d.contact.dist,
-              d.contact.dim,
-              d.contact.geom,
-              d.contact.flex,
-              d.contact.elem,
-              d.contact.vert,
-              d.contact.pos,
-              contact_frame_2d,
-              contact_friction_2d,
-              d.contact.worldid,
-            ],
-            outputs=[
-              d.efc.J_colind,
-              d.efc.J,
-              d.efc.Jqvel,
-            ],
-          )
+      if not contact_fused:
+        det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+        if m.is_sparse:
+          if has_flex:
+            wp.launch(
+              _efc_contact_jac_sparse_flex(m.opt.cone),
+              dim=(d.naconmax, nmaxdim),
+              inputs=[
+                m.body_parentid,
+                m.body_rootid,
+                m.body_weldid,
+                m.body_dofnum,
+                m.body_dofadr,
+                m.jnt_dofadr,
+                m.jnt_bodyid,
+                m.dof_bodyid,
+                m.dof_parentid,
+                m.geom_type,
+                m.geom_bodyid,
+                m.flex_dim,
+                m.flex_interp,
+                m.flex_cellnum,
+                m.flex_nodeadr,
+                m.flex_vertadr,
+                m.flex_elemadr,
+                m.flex_elemnum,
+                m.flex_elemdataadr,
+                m.flex_plasticadr,
+                m.flex_nodebodyid,
+                m.flex_vertbodyid,
+                m.flex_elem,
+                m.flex_vert0,
+                m.body_isdofancestor,
+                m.flex_rod_has_twist,
+                m.flex_rod_edgeadr,
+                m.flex_rod_edgenum,
+                m.flex_rodedge_jnt,
+                m.flex_elem_rodedge,
+                m.flex_vert_rodelem,
+                d.qvel,
+                d.plastic,
+                d.subtree_com,
+                d.cdof,
+                d.flexvert_xpos,
+                d.contact.efc_address,
+                d.efc.J_rownnz,
+                d.efc.J_rowadr,
+                d.nacon,
+                d.contact.dist,
+                d.contact.dim,
+                d.contact.geom,
+                d.contact.flex,
+                d.contact.elem,
+                d.contact.vert,
+                d.contact.pos,
+                contact_frame_2d,
+                contact_friction_2d,
+                d.contact.worldid,
+              ],
+              outputs=[
+                d.efc.J_colind,
+                d.efc.J,
+                d.efc.Jqvel,
+              ],
+            )
+          else:
+            # Loop over the active contacts with a GPU-sized grid rather than launching naconmax
+            # threads; several waves, since longer per-thread loops over contacts are slower.
+            ncontact_per_pass = d.naconmax
+            if wp.get_device().is_cuda:
+              ncontact_per_pass = min(ncontact_per_pass, 1024 * wp.get_device().sm_count)
+            ncontact_stride = max(ncontact_per_pass, 1)
+            max_records = ((d.naconmax + ncontact_stride - 1) // ncontact_stride) * nmaxdim if det_atomics else 0
+            wp.launch(
+              _efc_contact_jac_sparse(m.opt.cone, nmaxdim, max_records, det_atomics),
+              dim=ncontact_stride * _CONTACT_JAC_LANES,
+              inputs=[
+                m.body_parentid,
+                m.body_rootid,
+                m.body_weldid,
+                m.body_dofnum,
+                m.body_dofadr,
+                m.dof_bodyid,
+                m.dof_parentid,
+                m.geom_bodyid,
+                m.body_isdofancestor,
+                d.qvel,
+                d.subtree_com,
+                d.cdof,
+                d.contact.efc_address,
+                d.efc.J_rownnz,
+                d.efc.J_rowadr,
+                d.naconmax,
+                d.nacon,
+                d.contact.dim,
+                d.contact.geom,
+                d.contact.pos,
+                contact_frame_2d,
+                contact_friction_2d,
+                d.contact.worldid,
+                ncontact_per_pass,
+              ],
+              outputs=[
+                d.efc.J_colind,
+                d.efc.J,
+                d.efc.Jqvel,
+              ],
+            )
         else:
-          # Loop over the active contacts with a GPU-sized grid rather than launching naconmax
-          # threads; several waves, since longer per-thread loops over contacts are slower.
-          ncontact_per_pass = d.naconmax
-          if wp.get_device().is_cuda:
-            ncontact_per_pass = min(ncontact_per_pass, 1024 * wp.get_device().sm_count)
-          ncontact_stride = max(ncontact_per_pass, 1)
-          max_records = ((d.naconmax + ncontact_stride - 1) // ncontact_stride) * nmaxdim if det_atomics else 0
+          if has_flex:
+            wp.launch_tiled(
+              _efc_contact_jac_dense_flex(m.nv_pad, m.opt.cone),
+              dim=d.nworld,
+              inputs=[
+                m.body_rootid,
+                m.jnt_dofadr,
+                m.jnt_bodyid,
+                m.geom_type,
+                m.geom_bodyid,
+                m.flex_dim,
+                m.flex_interp,
+                m.flex_cellnum,
+                m.flex_nodeadr,
+                m.flex_vertadr,
+                m.flex_elemadr,
+                m.flex_elemnum,
+                m.flex_elemdataadr,
+                m.flex_plasticadr,
+                m.flex_nodebodyid,
+                m.flex_vertbodyid,
+                m.flex_elem,
+                m.flex_vert0,
+                m.body_isdofancestor,
+                m.flex_rod_has_twist,
+                m.flex_rod_edgeadr,
+                m.flex_rod_edgenum,
+                m.flex_rodedge_jnt,
+                m.flex_elem_rodedge,
+                m.flex_vert_rodelem,
+                d.ne,
+                d.nf,
+                d.nl,
+                d.nefc,
+                d.qvel,
+                d.plastic,
+                d.subtree_com,
+                d.cdof,
+                d.flexvert_xpos,
+                d.contact.efc_address,
+                d.efc.id,
+                d.njmax,
+                d.contact.dist,
+                d.contact.dim,
+                d.contact.geom,
+                d.contact.flex,
+                d.contact.elem,
+                d.contact.vert,
+                d.contact.pos,
+                contact_frame_2d,
+                contact_friction_2d,
+              ],
+              outputs=[
+                d.efc.J,
+                d.efc.Jqvel,
+              ],
+              block_dim=m.block_dim.contact_jac_tiled,
+            )
+          else:
+            wp.launch_tiled(
+              _efc_contact_jac_dense(m.nv_pad, m.opt.cone),
+              dim=d.nworld,
+              inputs=[
+                m.body_rootid,
+                m.geom_bodyid,
+                m.body_isdofancestor,
+                d.ne,
+                d.nf,
+                d.nl,
+                d.nefc,
+                d.qvel,
+                d.subtree_com,
+                d.cdof,
+                d.contact.efc_address,
+                d.efc.id,
+                d.njmax,
+                d.contact.dim,
+                d.contact.geom,
+                d.contact.pos,
+                contact_frame_2d,
+                contact_friction_2d,
+              ],
+              outputs=[
+                d.efc.J,
+                d.efc.Jqvel,
+              ],
+              block_dim=m.block_dim.contact_jac_tiled,
+            )
+
+        if m.flg_surfacevel:
           wp.launch(
-            _efc_contact_jac_sparse(m.opt.cone, nmaxdim, max_records, det_atomics),
-            dim=ncontact_stride * _CONTACT_JAC_LANES,
+            _add_surface_vel(m.opt.cone == types.ConeType.PYRAMIDAL),
+            dim=d.naconmax,
             inputs=[
-              m.body_parentid,
-              m.body_rootid,
-              m.body_weldid,
-              m.body_dofnum,
-              m.body_dofadr,
-              m.dof_bodyid,
-              m.dof_parentid,
-              m.geom_bodyid,
-              m.body_isdofancestor,
-              d.qvel,
-              d.subtree_com,
-              d.cdof,
+              d.contact.friction,
+              d.contact.dim,
               d.contact.efc_address,
-              d.efc.J_rownnz,
-              d.efc.J_rowadr,
+              d.contact.worldid,
+              d.contact.type,
+              d.contact.surfacevel,
               d.naconmax,
               d.nacon,
-              d.contact.dim,
-              d.contact.geom,
-              d.contact.pos,
-              contact_frame_2d,
-              contact_friction_2d,
-              d.contact.worldid,
-              ncontact_per_pass,
             ],
             outputs=[
-              d.efc.J_colind,
-              d.efc.J,
               d.efc.Jqvel,
             ],
           )
-      else:
+
         if has_flex:
-          wp.launch_tiled(
-            _efc_contact_jac_dense_flex(m.nv_pad, m.opt.cone),
-            dim=d.nworld,
+          wp.launch(
+            _efc_contact_update_flex(m.opt.cone, m.flg_adhesion, is_discrete),
+            dim=(d.naconmax, nmaxdim),
             inputs=[
-              m.body_rootid,
-              m.jnt_dofadr,
+              m.opt.timestep,
+              m.opt.disableflags,
+              m.opt.impratio_invsqrt,
+              m.body_invweight0,
               m.jnt_bodyid,
-              m.geom_type,
               m.geom_bodyid,
               m.flex_dim,
               m.flex_interp,
@@ -5874,192 +6363,83 @@ def make_constraint(m: types.Model, d: types.Data):
               m.flex_elemadr,
               m.flex_elemnum,
               m.flex_elemdataadr,
-              m.flex_plasticadr,
               m.flex_nodebodyid,
               m.flex_vertbodyid,
               m.flex_elem,
               m.flex_vert0,
-              m.body_isdofancestor,
               m.flex_rod_has_twist,
               m.flex_rod_edgeadr,
               m.flex_rod_edgenum,
               m.flex_rodedge_jnt,
               m.flex_elem_rodedge,
               m.flex_vert_rodelem,
-              d.ne,
-              d.nf,
-              d.nl,
-              d.nefc,
-              d.qvel,
-              d.plastic,
-              d.subtree_com,
-              d.cdof,
               d.flexvert_xpos,
               d.contact.efc_address,
-              d.efc.id,
-              d.njmax,
+              d.efc.Jqvel,
+              d.nacon,
               d.contact.dist,
+              d.contact.pos,
               d.contact.dim,
+              d.contact.includemargin,
+              d.contact.worldid,
               d.contact.geom,
               d.contact.flex,
               d.contact.elem,
               d.contact.vert,
-              d.contact.pos,
-              contact_frame_2d,
-              contact_friction_2d,
+              d.contact.friction,
+              d.contact.solref,
+              d.contact.solreffriction,
+              d.contact.solimp,
+              d.contact.adhesion,
+              d.contact.type,
             ],
             outputs=[
-              d.efc.J,
-              d.efc.Jqvel,
+              d.efc.type,
+              d.efc.id,
+              d.efc.pos,
+              d.efc.margin,
+              d.efc.D,
+              d.efc.vel,
+              d.efc.aref,
+              d.efc.frictionloss,
             ],
-            block_dim=m.block_dim.contact_jac_tiled,
           )
         else:
-          wp.launch_tiled(
-            _efc_contact_jac_dense(m.nv_pad, m.opt.cone),
-            dim=d.nworld,
+          wp.launch(
+            _efc_contact_update(m.opt.cone, m.flg_adhesion, is_discrete),
+            dim=(d.naconmax, nmaxdim),
             inputs=[
-              m.body_rootid,
+              m.opt.timestep,
+              m.opt.disableflags,
+              m.opt.impratio_invsqrt,
+              m.body_invweight0,
               m.geom_bodyid,
-              m.body_isdofancestor,
-              d.ne,
-              d.nf,
-              d.nl,
-              d.nefc,
-              d.qvel,
-              d.subtree_com,
-              d.cdof,
               d.contact.efc_address,
-              d.efc.id,
-              d.njmax,
+              d.efc.Jqvel,
+              d.nacon,
+              d.contact.dist,
               d.contact.dim,
+              d.contact.includemargin,
+              d.contact.worldid,
               d.contact.geom,
-              d.contact.pos,
-              contact_frame_2d,
-              contact_friction_2d,
+              d.contact.friction,
+              d.contact.solref,
+              d.contact.solreffriction,
+              d.contact.solimp,
+              d.contact.adhesion,
+              d.contact.type,
             ],
             outputs=[
-              d.efc.J,
-              d.efc.Jqvel,
+              d.efc.type,
+              d.efc.id,
+              d.efc.pos,
+              d.efc.margin,
+              d.efc.D,
+              d.efc.vel,
+              d.efc.aref,
+              d.efc.frictionloss,
             ],
-            block_dim=m.block_dim.contact_jac_tiled,
           )
-
-      if m.flg_surfacevel:
-        wp.launch(
-          _add_surface_vel(m.opt.cone == types.ConeType.PYRAMIDAL),
-          dim=d.naconmax,
-          inputs=[
-            d.contact.friction,
-            d.contact.dim,
-            d.contact.efc_address,
-            d.contact.worldid,
-            d.contact.type,
-            d.contact.surfacevel,
-            d.naconmax,
-            d.nacon,
-          ],
-          outputs=[
-            d.efc.Jqvel,
-          ],
-        )
-
-      if has_flex:
-        wp.launch(
-          _efc_contact_update_flex(m.opt.cone, m.flg_adhesion, is_discrete),
-          dim=(d.naconmax, nmaxdim),
-          inputs=[
-            m.opt.timestep,
-            m.opt.disableflags,
-            m.opt.impratio_invsqrt,
-            m.body_invweight0,
-            m.jnt_bodyid,
-            m.geom_bodyid,
-            m.flex_dim,
-            m.flex_interp,
-            m.flex_cellnum,
-            m.flex_nodeadr,
-            m.flex_vertadr,
-            m.flex_elemadr,
-            m.flex_elemnum,
-            m.flex_elemdataadr,
-            m.flex_nodebodyid,
-            m.flex_vertbodyid,
-            m.flex_elem,
-            m.flex_vert0,
-            m.flex_rod_has_twist,
-            m.flex_rod_edgeadr,
-            m.flex_rod_edgenum,
-            m.flex_rodedge_jnt,
-            m.flex_elem_rodedge,
-            m.flex_vert_rodelem,
-            d.flexvert_xpos,
-            d.contact.efc_address,
-            d.efc.Jqvel,
-            d.nacon,
-            d.contact.dist,
-            d.contact.pos,
-            d.contact.dim,
-            d.contact.includemargin,
-            d.contact.worldid,
-            d.contact.geom,
-            d.contact.flex,
-            d.contact.elem,
-            d.contact.vert,
-            d.contact.friction,
-            d.contact.solref,
-            d.contact.solreffriction,
-            d.contact.solimp,
-            d.contact.adhesion,
-            d.contact.type,
-          ],
-          outputs=[
-            d.efc.type,
-            d.efc.id,
-            d.efc.pos,
-            d.efc.margin,
-            d.efc.D,
-            d.efc.vel,
-            d.efc.aref,
-            d.efc.frictionloss,
-          ],
-        )
-      else:
-        wp.launch(
-          _efc_contact_update(m.opt.cone, m.flg_adhesion, is_discrete),
-          dim=(d.naconmax, nmaxdim),
-          inputs=[
-            m.opt.timestep,
-            m.opt.disableflags,
-            m.opt.impratio_invsqrt,
-            m.body_invweight0,
-            m.geom_bodyid,
-            d.contact.efc_address,
-            d.efc.Jqvel,
-            d.nacon,
-            d.contact.dist,
-            d.contact.dim,
-            d.contact.includemargin,
-            d.contact.worldid,
-            d.contact.geom,
-            d.contact.friction,
-            d.contact.solref,
-            d.contact.solreffriction,
-            d.contact.solimp,
-            d.contact.adhesion,
-            d.contact.type,
-          ],
-          outputs=[
-            d.efc.type,
-            d.efc.id,
-            d.efc.pos,
-            d.efc.margin,
-            d.efc.D,
-            d.efc.vel,
-            d.efc.aref,
-            d.efc.frictionloss,
-          ],
-        )
 
   if m.is_sparse:
     wp.launch(
