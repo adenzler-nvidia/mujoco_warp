@@ -50,6 +50,7 @@ STUB = set(os.environ.get("MJW_FUSED_STUB", "").split(","))
 # experiment: phases run twice (same results) to measure their in-kernel wall cost
 _DBL = set(os.environ.get("MJW_FUSED_DOUBLE", "").split(","))
 REP_FACTOR, REP_LSSETUP, REP_LS = (2 if k in _DBL else 0 if k in STUB else 1 for k in ("factor", "lssetup", "ls"))
+REP_JTF, REP_JV, REP_STAGE = (2 if k in _DBL else 1 for k in ("jtf", "jv", "stage"))
 
 
 @wp.func_native(
@@ -425,12 +426,17 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
               # staggered start: rows share leading columns (e.g. a floating base)
               nnz = row_nnz(efc_J_rownnz_in, w, r)
               adr = row_adr(efc_J_rowadr_in, w, r)
-              k = lane % wp.max(nnz, 1)
-              for _kq in range(nnz):
-                sV(2, V_JTF + row_col(adr, efc_J_colind_in, w, k), row_val(adr, efc_J_in, w, r, k) * force)
-                k += 1
-                if k == nnz:
-                  k = 0
+              for _rj in range(wp.static(REP_JTF)):
+                k = lane % wp.max(nnz, 1)
+                for _kq in range(nnz):
+                  sV(
+                    2,
+                    V_JTF + row_col(adr, efc_J_colind_in, w, k),
+                    row_val(adr, efc_J_in, w, r, k) * force * wp.static(1.0 / REP_JTF),
+                  )
+                  k += 1
+                  if k == nnz:
+                    k = 0
       changed = _warp_any(chg)
       _syncwarp()
 
@@ -484,8 +490,9 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
                     sb(1, slot, float(rdel[t]))
                     adr = row_adr(efc_J_rowadr_in, w, r)
                     sD = wp.sqrt(efc_D_in[w, r])
-                    for k in range(row_nnz(efc_J_rownnz_in, w, r)):
-                      sL(1, slot * NVP + row_col(adr, efc_J_colind_in, w, k), sD * row_val(adr, efc_J_in, w, r, k))
+                    for _rs in range(wp.static(REP_STAGE)):
+                      for k in range(row_nnz(efc_J_rownnz_in, w, r)):
+                        sL(1, slot * NVP + row_col(adr, efc_J_colind_in, w, k), sD * row_val(adr, efc_J_in, w, r, k))
                 _syncwarp()
                 for b in range(wp.static(TPL)):
                   tile = lane + 32 * b
@@ -716,7 +723,10 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           r = lane + 32 * t
           if r < nefc:
             adr = row_adr(efc_J_rowadr_in, w, r)
-            jv = row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_P)
+            jv = float(0.0)
+            for _rv in range(wp.static(REP_JV)):
+              jv += row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_P)
+            jv = jv * wp.static(1.0 / REP_JV)
             rj[t] = jv
             if r < ne:  # equality rows: always quadratic, part of the Gauss term
               jvD = jv * efc_D_in[w, r]
