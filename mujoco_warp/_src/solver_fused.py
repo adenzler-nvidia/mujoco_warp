@@ -72,6 +72,8 @@ _JTF_SEQ = os.environ.get("MJW_FUSED_JTF", "seq") == "seq"
 # frame forces from the pyramid rows' forces, then one update over the support per contact
 _CJTF = os.environ.get("MJW_FUSED_CJTF") == "1"
 _HAND_LEAN = os.environ.get("MJW_FUSED_HAND") == "1" and os.environ.get("MJW_FUSED_HAND_LEAN") == "1"
+# with HAND_LEAN: C updated per changed contact on its support (J' dC J, dC the 5 pyramid coefficients)
+_HAND_ASM = _HAND_LEAN and os.environ.get("MJW_FUSED_HAND_ASM") == "1"
 # experiment: the factorization as a separate (not inlined) function, NablaEngine's __noinline__
 # chol_solve_bcast; slower here (MJW_FUSED_FACTOR_INLINE=0)
 _FACTOR_INLINE = False if os.environ.get("MJW_FUSED_FACTOR_INLINE") == "0" else None
@@ -164,6 +166,13 @@ def _popc(x: wp.uint32) -> int: ...
 
 @wp.func_native("return __shfl_sync(0xffffffffu, x, src);")
 def _shfl_u(x: wp.uint32, src: int) -> wp.uint32: ...
+
+
+@wp.func_native(
+  "unsigned lo = (unsigned)m, hi = (unsigned)(m >> 32); int c = __popc(lo);\n"
+  "return k < c ? (int)__fns(lo, 0, k + 1) : 32 + (int)__fns(hi, 0, k - c + 1);"
+)
+def _nth_bit64(m: wp.uint64, k: int) -> int: ...
 
 
 @wp.func_native("return (unsigned)m;")
@@ -292,6 +301,7 @@ def _solve_fused(
   # compact contact Jacobians (constraint.contact_compact): a world's contacts (at most NCMAX, else
   # the row path) are listed in shared memory; their frame forces use sR's [2 NJ, 2 NJ + 3 NCMAX)
   HAND = hand_k > 0 and _JTF_SEQ  # per-world contact records (constraint.contact_hand)
+  HASM = HAND and _HAND_ASM
   HLEAN = HAND and _HAND_LEAN  # contact rows with a record have no efc.J: J v and staging from the records
   HK = max(hand_k, 1)
   NCS = 64  # constraint.HAND_NCS
@@ -1264,6 +1274,65 @@ def _solve_fused(
         # C += the rows that entered (+) / left (-) the quadratic set, staged in chunks of CH as
         # dense rows scaled by sqrt(D) in the (free) factor buffer; lane l owns the 4 x 4 tiles
         # l + 32 b of the lower triangle and accumulates them in registers during the assembly.
+        if wp.static("assembly" not in STUB and HASM):
+          # contact rows: curvature changes (+-D) to O_D, the contacts with one get J' dC J on their
+          # support's lower triangle; they leave the dense staging below
+          for t in range(wp.static(RT)):
+            r = lane + 32 * t
+            if r < nefc:
+              if sMap(0, r, 0) >= 0:
+                sR(1, O_D + r, float(rdel[t]) * rowval(efc_D_in, w, r))
+                rdel[t] = 0
+          _syncwarp()
+          for hc0 in range(0, ncw, 32):
+            hc = hc0 + lane
+            hch = int(0)
+            if hc < ncw:
+              meta = hmeta_in[w, hc]
+              for i in range(int(meta[1])):
+                if sR(0, O_D + int(meta[0]) + i, 0.0) != 0.0:
+                  hch = 1
+            hbits = _ballot(hch)
+            while hbits != wp.uint32(0):
+              ci = hc0 + _ffs(hbits)
+              hbits = _clear_low32(hbits)
+              meta = hmeta_in[w, ci]
+              r0 = int(meta[0])
+              nr = int(meta[1])
+              d0 = sR(0, O_D + r0, 0.0)
+              d1 = float(0.0)
+              d2 = float(0.0)
+              d3 = float(0.0)
+              if nr > 1:
+                d1 = sR(0, O_D + r0 + 1, 0.0)
+              if nr > 2:
+                d2 = sR(0, O_D + r0 + 2, 0.0)
+              if nr > 3:
+                d3 = sR(0, O_D + r0 + 3, 0.0)
+              k0 = d0 + d1 + d2 + d3
+              k1 = meta[2] * (d0 - d1)
+              k2 = meta[2] * meta[2] * (d0 + d1)
+              k3 = meta[3] * (d2 - d3)
+              k4 = meta[3] * meta[3] * (d2 + d3)
+              mk = hmask_in[w, ci]
+              nsup = _popc64(mk)
+              jb = 3 * ci * HK
+              for pq in range(lane, nsup * (nsup + 1) // 2, 32):
+                pa = int((wp.sqrt(float(8 * pq + 1)) - 1.0) * 0.5)
+                if (pa + 1) * (pa + 2) // 2 <= pq:
+                  pa += 1
+                pb = pq - pa * (pa + 1) // 2
+                jnb = ldhj(hJ_in, w, jb + pb)
+                j1b = ldhj(hJ_in, w, jb + HK + pb)
+                j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
+                hv = (
+                  ldhj(hJ_in, w, jb + pa) * (k0 * jnb + k1 * j1b + k3 * j2b)
+                  + ldhj(hJ_in, w, jb + HK + pa) * (k1 * jnb + k2 * j1b)
+                  + ldhj(hJ_in, w, jb + 2 * HK + pa) * (k3 * jnb + k4 * j2b)
+                )
+                he = tri(_nth_bit64(mk, pa), _nth_bit64(mk, pb))
+                cset(Cg, w, he, cget(Cg, w, he) + hv)
+              _syncwarp()
         if wp.static("assembly" not in STUB):
           acc = veca()
           for t in range(wp.static(RT)):
