@@ -71,9 +71,9 @@ _JTF_SEQ = os.environ.get("MJW_FUSED_JTF", "seq") == "seq"
 # J' f of the contact rows per contact from the compact contact Jacobians (NablaEngine's rows_jtf):
 # frame forces from the pyramid rows' forces, then one update over the support per contact
 _CJTF = os.environ.get("MJW_FUSED_CJTF") == "1"
-# the factorization as a separate (not inlined) function: its register allocation does not depend on
-# the rest of the kernel (NablaEngine's __noinline__ chol_solve_bcast). MJW_FUSED_FACTOR_INLINE=1 inlines
-_FACTOR_INLINE = None if os.environ.get("MJW_FUSED_FACTOR_INLINE") == "1" else False
+# experiment: the factorization as a separate (not inlined) function, NablaEngine's __noinline__
+# chol_solve_bcast; slower here (MJW_FUSED_FACTOR_INLINE=0)
+_FACTOR_INLINE = False if os.environ.get("MJW_FUSED_FACTOR_INLINE") == "0" else None
 # experiment: phases compiled out (results wrong) to attribute register use
 STUB = set(os.environ.get("MJW_FUSED_STUB", "").split(","))
 # experiment: phases run twice (same results) to measure their in-kernel wall cost
