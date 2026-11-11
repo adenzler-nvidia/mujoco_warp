@@ -282,62 +282,6 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     return wp.vec2(float(_QUADRATIC), D * x)
 
   @wp.func
-  def chol_step(
-    k: int,
-    bo: int,
-    lane: int,
-    rowbase: int,
-    win: vecw,
-    T: vect,
-    TB: vectb,
-    bt: vect,
-    y: float,
-    dn: float,
-    id0: float,
-  ):
-    """Step k of the Cholesky with the fused forward substitution (see the kernel); bo: buffer half."""
-    dkk = wp.max(_shfl_f(dn, k), types.MJ_MINVAL)
-    inv = 1.0 / wp.sqrt(dkk)
-    l = float(0.0)
-    if lane > k and lane < NH:
-      l = win[0] * inv
-      sL(1, rowbase + k, l)
-      sbx(1, bo + HS + lane - k - 1, wp.vec4(l, 0.0, 0.0, 0.0))
-    if lane == k:
-      id0 = inv
-      y = y * inv
-      sbx(1, bo + NT, wp.vec4(y, 0.0, 0.0, 0.0))
-      for tt in range(wp.static(NT)):
-        lt = T[tt] * inv
-        T[tt] = lt
-        sL(1, tri(NH + tt, k), lt)
-        sbx(1, bo + tt, wp.vec4(lt, 0.0, 0.0, 0.0))
-    if wp.static(NH > 1):
-      dn = win[1] - l * l
-    _syncwarp()
-    hdr = vect1()
-    for hv in range(wp.static(HV)):
-      c4 = sbx(0, bo + 4 * hv, wp.vec4())
-      for jj in range(wp.static(4)):
-        if wp.static(4 * hv + jj <= NT):
-          hdr[wp.static(4 * hv + jj)] = c4[jj]
-    yk = hdr[NT]
-    y = y - l * yk
-    for tt in range(wp.static(NT)):
-      T[tt] = T[tt] - hdr[tt] * l
-      bt[tt] = bt[tt] - hdr[tt] * yk
-      for tu in range(wp.static(NT)):
-        if wp.static(tu <= tt):
-          TB[wp.static(tt * (tt + 1) // 2 + tu)] = TB[wp.static(tt * (tt + 1) // 2 + tu)] - hdr[tt] * hdr[tu]
-    for grp in range(wp.static((NH + 2) // 4)):
-      c = sbx(0, bo + HS + 4 * grp, wp.vec4())
-      for jj in range(wp.static(4)):
-        if wp.static(4 * grp + jj < NH - 1):
-          win[wp.static(4 * grp + jj)] = win[wp.static(4 * grp + jj + 1)] - l * c[jj]
-    win[NH - 1] = 0.0
-    return win, T, TB, bt, y, dn, id0
-
-  @wp.func
   def mark(prof_out: wp.array2d[wp.int64], w: int, lane: int, phase: int, t0: wp.int64) -> wp.int64:
     if wp.static(PROF):
       _syncwarp()
@@ -606,13 +550,47 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             _syncwarp()
             dn = win[0]  # lane k's pivot at step k
             if wp.static("kloop" not in STUB):
-              rowbase = lane * (lane + 1) // 2
-              for k2 in range(0, nh, 2):  # unrolled by 2: the buffer half is static in each step
-                win, T, TB, bt, y, dn, id0 = chol_step(k2, 0, lane, rowbase, win, T, TB, bt, y, dn, id0)
-                if wp.static(NH % 2 == 0):
-                  win, T, TB, bt, y, dn, id0 = chol_step(k2 + 1, HS + 32, lane, rowbase, win, T, TB, bt, y, dn, id0)
-                elif k2 + 1 < nh:
-                  win, T, TB, bt, y, dn, id0 = chol_step(k2 + 1, HS + 32, lane, rowbase, win, T, TB, bt, y, dn, id0)
+              for k in range(nh):
+                bo = (k & 1) * (HS + 32)
+                dkk = wp.max(_shfl_f(dn, k), types.MJ_MINVAL)
+                inv = 1.0 / wp.sqrt(dkk)
+                l = float(0.0)
+                if lane > k and lane < NH:
+                  l = win[0] * inv
+                  sL(1, tri(lane, k), l)
+                  sbx(1, bo + HS + lane - k - 1, wp.vec4(l, 0.0, 0.0, 0.0))
+                if lane == k:
+                  id0 = inv
+                  y = y * inv
+                  sbx(1, bo + NT, wp.vec4(y, 0.0, 0.0, 0.0))
+                  for tt in range(wp.static(NT)):
+                    lt = T[tt] * inv
+                    T[tt] = lt
+                    sL(1, tri(NH + tt, k), lt)
+                    sbx(1, bo + tt, wp.vec4(lt, 0.0, 0.0, 0.0))
+                if wp.static(NH > 1):
+                  dn = win[1] - l * l
+                _syncwarp()
+                hdr = vect1()
+                for hv in range(wp.static(HV)):
+                  c4 = sbx(0, bo + 4 * hv, wp.vec4())
+                  for jj in range(wp.static(4)):
+                    if wp.static(4 * hv + jj <= NT):
+                      hdr[wp.static(4 * hv + jj)] = c4[jj]
+                yk = hdr[NT]
+                y = y - l * yk
+                for tt in range(wp.static(NT)):
+                  T[tt] = T[tt] - hdr[tt] * l
+                  bt[tt] = bt[tt] - hdr[tt] * yk
+                  for tu in range(wp.static(NT)):
+                    if wp.static(tu <= tt):
+                      TB[wp.static(tt * (tt + 1) // 2 + tu)] = TB[wp.static(tt * (tt + 1) // 2 + tu)] - hdr[tt] * hdr[tu]
+                for grp in range(wp.static((NH + 2) // 4)):
+                  c = sbx(0, bo + HS + 4 * grp, wp.vec4())
+                  for jj in range(wp.static(4)):
+                    if wp.static(4 * grp + jj < NH - 1):
+                      win[wp.static(4 * grp + jj)] = win[wp.static(4 * grp + jj + 1)] - l * c[jj]
+                win[NH - 1] = 0.0
             # the tail block (factor, forward, backward), replicated on every lane; lane 0 stores it
             xt = vect()
             if wp.static("tail" not in STUB):
