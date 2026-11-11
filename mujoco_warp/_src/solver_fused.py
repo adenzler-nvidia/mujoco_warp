@@ -297,7 +297,10 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     ls_tol = opt_ls_tolerance[w % opt_ls_tolerance.shape[0]]
     i0 = lane
     i1 = lane + 32
-    nh = wp.min(M_elemid.shape[0], NH)  # runtime bound: keeps the elimination loop rolled
+    # runtime loop bounds (= NV, NH): constant trip counts get fully unrolled, and the unrolled
+    # elimination loop alone spills on sm_89
+    nv = M_elemid.shape[0]
+    nh = wp.min(nv, NH)
 
     # M (packed) in shared memory, C = 0, and the inverse trace that scales the termination tests
     tr = float(0.0)
@@ -327,7 +330,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     _syncwarp()
     for i in range(lane, NV, 32):
       s = float(0.0)
-      for j in range(NV):
+      for j in range(nv):
         s += sM(0, trim(i, j), 0.0) * sV(0, V_QACC + j, 0.0)
       sV(1, V_MA + i, s)
 
@@ -539,7 +542,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
                   if wp.static(4 * grp + jj < NH - 1):
                     win[wp.static(4 * grp + jj)] = win[wp.static(4 * grp + jj + 1)] - l * c[jj]
               win[NH - 1] = 0.0
-          # the tail block (factor, forward and backward), replicated on every lane; lane 0 stores it
+          # the tail block (factor, forward, backward), replicated on every lane; lane 0 stores it
           xt = vect()
           if wp.static("tail" not in STUB):
             for tt in range(wp.static(NT)):
@@ -578,8 +581,8 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           _syncwarp()
           # backward on rows < NH, column by column
           if wp.static("bwd" not in STUB):
-            for kk in range(NH):
-              kb = NH - 1 - kk
+            for kk in range(nh):
+              kb = nh - 1 - kk
               xk = _shfl_f(y * id0, kb)
               if lane == kb:
                 y = xk
@@ -599,7 +602,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             x0 = sV(0, V_GRAD + i0, 0.0)
           if i1 < NV:
             x1 = sV(0, V_GRAD + i1, 0.0)
-          for k in range(NV):
+          for k in range(nv):
             xk = float(0.0)
             if k < 32:
               xk = _shfl_f(x0 * id0, k)
@@ -613,8 +616,8 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
               x0 = xk
             if i1 == k:
               x1 = xk
-          for kk in range(NV):
-            kb = NV - 1 - kk
+          for kk in range(nv):
+            kb = nv - 1 - kk
             xk = float(0.0)
             if kb < 32:
               xk = _shfl_f(x0 * id0, kb)
@@ -654,7 +657,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         lg2 = float(0.0)
         for i in range(lane, NV, 32):
           mp = float(0.0)
-          for j in range(NV):
+          for j in range(nv):
             mp += sM(0, trim(i, j), 0.0) * sV(0, V_P + j, 0.0)
           sV(1, V_MP + i, mp)
           p = sV(0, V_P + i, 0.0)
