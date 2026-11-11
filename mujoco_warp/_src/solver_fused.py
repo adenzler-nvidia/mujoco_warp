@@ -44,6 +44,7 @@ NV_MAX = 40
 _ORDER = os.environ.get("MJW_FUSED_ORDER", "1") == "1"
 _LINEINFO = os.environ.get("MJW_FUSED_LINEINFO") == "1"
 _MAXREG = int(os.environ.get("MJW_FUSED_MAXREG", "0"))
+_GLOBAL_M = os.environ.get("MJW_FUSED_GLOBAL_M") == "1"  # M in a global scratch (smaller shared)
 # experiment: phases compiled out (results wrong) to attribute register use
 STUB = set(os.environ.get("MJW_FUSED_STUB", "").split(","))
 # experiment: phases run twice (same results) to measure their in-kernel wall cost
@@ -151,7 +152,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
   def sC(op: int, i: int, v: float) -> float: ...  # C, the constraint part of H
 
-  @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
+  @wp.func_native(f"__shared__ float buf[{1 if _GLOBAL_M else NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
   def sM(op: int, i: int, v: float) -> float: ...
 
   @wp.func_native(
@@ -180,6 +181,12 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   @wp.func
   def tri(i: int, j: int) -> int:
     return i * (i + 1) // 2 + j
+
+  @wp.func
+  def mget(Mg: wp.array2d[float], w: int, e: int) -> float:
+    if wp.static(_GLOBAL_M):
+      return Mg[w, e]
+    return sM(0, e, 0.0)
 
   @wp.func
   def trim(i: int, j: int) -> int:
@@ -263,6 +270,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     opt_iterations: int,
     opt_ls_iterations: int,
     M_elemid: wp.array2d[int],
+    Mg: wp.array2d[float],
     # Data in:
     M_in: wp.array2d[float],
     ne_in: wp.array[int],
@@ -314,7 +322,10 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       v = float(0.0)
       if adr >= 0:
         v = M_in[w, adr]
-      sM(1, e, v)
+      if wp.static(_GLOBAL_M):
+        Mg[w, e] = v
+      else:
+        sM(1, e, v)
       sC(1, e, 0.0)
       if i == j:
         tr += v
@@ -334,7 +345,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     for i in range(lane, NV, 32):
       s = float(0.0)
       for j in range(nv):
-        s += sM(0, trim(i, j), 0.0) * sV(0, V_QACC + j, 0.0)
+        s += mget(Mg, w, trim(i, j)) * sV(0, V_QACC + j, 0.0)
       sV(1, V_MA + i, s)
 
     rx = rowf()  # J qacc - aref
@@ -476,7 +487,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         for _rep_fac in range(wp.static(REP_FACTOR)):  # (ablation: H rebuilt with the factor)
           # H = M + C into the factor buffer
           for e in range(lane, NTRI, 32):
-            sL(1, e, sM(0, e, 0.0) + sC(0, e, 0.0))
+            sL(1, e, mget(Mg, w, e) + sC(0, e, 0.0))
           _syncwarp()
 
           t0 = mark(prof_out, w, lane, 2, t0)
@@ -662,7 +673,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         for i in range(lane, NV, 32):
           mp = float(0.0)
           for j in range(nv):
-            mp += sM(0, trim(i, j), 0.0) * sV(0, V_P + j, 0.0)
+            mp += mget(Mg, w, trim(i, j)) * sV(0, V_P + j, 0.0)
           sV(1, V_MP + i, mp)
           p = sV(0, V_P + i, 0.0)
           lg1 += p * (sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0))
@@ -891,6 +902,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       m.opt.iterations,
       m.opt.ls_iterations,
       m.M_elemid,
+      wp.empty((nworld, nv * (nv + 1) // 2), dtype=float) if _GLOBAL_M else None,
       d.M,
       d.ne,
       d.nf,
