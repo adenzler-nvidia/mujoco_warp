@@ -294,7 +294,7 @@ def _solve_fused(
   HK = max(hand_k, 1)
   NCS = 64  # constraint.HAND_NCS
   CJTF = compact and _CJTF and _JTF_SEQ and not HAND
-  COMPACT = compact and not CJTF  # (the per-dof gather variant)
+  COMPACT = compact and not CJTF and not HAND  # (the per-dof gather variant)
   COMPACT_JV = compact and _COMPACT_JV  # J v of the contact rows from the compact Jacobians too
   NCMAX = min(64, NJ // 3)
   T_PYR = int(types.ConstraintType.CONTACT_PYRAMIDAL.value)
