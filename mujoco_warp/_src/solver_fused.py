@@ -59,6 +59,8 @@ _VIEW = _FLAT_MODE == "view"
 _FLAT1D = _FLAT_MODE == "flat1d"  # 1-D arrays indexed w * njmax + r (pure Warp)
 # C (the constraint part of H) in a global scratch instead of shared memory (more worlds per SM)
 _GLOBAL_C = os.environ.get("MJW_FUSED_GLOBAL_C", "0") == "1"
+# row state (J qacc - aref, zone) in shared memory between phases instead of register slots
+_ROWSH = os.environ.get("MJW_FUSED_ROWSH", "0") == "1"
 _PAD_SHARED = int(
   os.environ.get("MJW_FUSED_PAD_SHARED", "0")
 )  # experiment: bytes of unused shared memory  # M in a global scratch (smaller shared)
@@ -357,6 +359,42 @@ def _solve_fused(
       cg(1, Cg, w, e, v)
     else:
       sC(1, e, v)
+
+  @wp.func_native(f"__shared__ float buf[{NJ if _ROWSH else 1}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sX(op: int, i: int, v: float) -> float: ...
+
+  @wp.func_native(f"__shared__ signed char buf[{NJ if _ROWSH else 1}]; if (op == 1) buf[i] = (signed char)v; return buf[i];")
+  def sS(op: int, i: int, v: int) -> int: ...
+
+  @wp.func
+  def xget(rx: rowf, t: int, lane: int) -> float:
+    if wp.static(_ROWSH):
+      return sX(0, lane + 32 * t, 0.0)
+    return rx[t]
+
+  @wp.func
+  def xset(rx: rowf, t: int, lane: int, v: float) -> rowf:
+    if wp.static(_ROWSH):
+      sX(1, lane + 32 * t, v)
+      return rx
+    out = rx
+    out[t] = v
+    return out
+
+  @wp.func
+  def sget(rs: rowi, t: int, lane: int) -> int:
+    if wp.static(_ROWSH):
+      return sS(0, lane + 32 * t, 0)
+    return rs[t]
+
+  @wp.func
+  def sset(rs: rowi, t: int, lane: int, v: int) -> rowi:
+    if wp.static(_ROWSH):
+      sS(1, lane + 32 * t, v)
+      return rs
+    out = rs
+    out[t] = v
+    return out
 
   @wp.func
   def mget(Mg: wp.array2d[float], w: int, e: int) -> float:
@@ -684,14 +722,17 @@ def _solve_fused(
     rs = rowi()  # state; -1: not yet set
     for t in range(wp.static(RT)):
       r = lane + 32 * t
-      rs[t] = -1
+      rs = sset(rs, t, lane, -1)
       if r < nefc:
         if wp.static(COMPACT_JV) and (crow >> t) & 1:
-          rx[t] = sR(0, NJ + r, 0.0) - rowval(efc_aref_in, w, r)
+          rx = xset(rx, t, lane, sR(0, NJ + r, 0.0) - rowval(efc_aref_in, w, r))
         else:
           adr = row_adr(efc_J_rowadr_in, w, r)
-          rx[t] = row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_QACC) - rowval(
-            efc_aref_in, w, r
+          rx = xset(
+            rx,
+            t,
+            lane,
+            row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_QACC) - rowval(efc_aref_in, w, r),
           )
     _syncwarp()
 
@@ -713,15 +754,15 @@ def _solve_fused(
         r = lane + 32 * t
         if r < nefc:
           kind = row_kind(r, ne, nf)
-          pc = row_piece(rx[t], rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), kind)
+          pc = row_piece(xget(rx, t, lane), rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), kind)
           state = int(pc[0])
-          if state == _QUADRATIC and rs[t] != _QUADRATIC:
+          if state == _QUADRATIC and sget(rs, t, lane) != _QUADRATIC:
             rdel[t] = 1
             chg = 1
-          elif state != _QUADRATIC and rs[t] == _QUADRATIC:
+          elif state != _QUADRATIC and sget(rs, t, lane) == _QUADRATIC:
             rdel[t] = -1
             chg = 1
-          rs[t] = state
+          rs = sset(rs, t, lane, state)
           force = -pc[1]
           if (crow >> t) & 1:
             sR(1, NJ + r, force)
@@ -1080,10 +1121,10 @@ def _solve_fused(
             rj[t] = jv
             if r < ne:  # equality rows: always quadratic, part of the Gauss term
               jvD = jv * rowval(efc_D_in, w, r)
-              lg1 += jvD * rx[t]
+              lg1 += jvD * xget(rx, t, lane)
               lg2 += 0.5 * jv * jvD
             elif wp.static(not _LS_EXACT):  # (the exact search keeps its rows in registers)
-              sR(1, r, rx[t])
+              sR(1, r, xget(rx, t, lane))
               sR(1, NJ + r, jv)
               sR(1, 2 * NJ + r, rowval(efc_D_in, w, r))
       gtol = wp.max(tol * ls_tol * snorm / scale, 1.0e-6)
@@ -1227,7 +1268,10 @@ def _solve_fused(
             if r >= ne and r < nefc:
               jv = rj[t]
               lpc = ls_piece(
-                rx[t] + alpha_ls * jv, rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), row_kind(r, ne, nf)
+                xget(rx, t, lane) + alpha_ls * jv,
+                rowval(efc_D_in, w, r),
+                rowval(efc_frictionloss_in, w, r),
+                row_kind(r, ne, nf),
               )
               z = z | (int(lpc[0]) << (2 * t))
               fd += lpc[1] * jv
@@ -1267,7 +1311,7 @@ def _solve_fused(
               Dr = rowval(efc_D_in, w, r)
               fr = rowval(efc_frictionloss_in, w, r)
               kr = row_kind(r, ne, nf)
-              dc += ls_cost(rx[t] + alpha_ls * rj[t], Dr, fr, kr) - ls_cost(rx[t], Dr, fr, kr)
+              dc += ls_cost(xget(rx, t, lane) + alpha_ls * rj[t], Dr, fr, kr) - ls_cost(xget(rx, t, lane), Dr, fr, kr)
           impr_ls = -(_warp_sum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls)
 
       t0 = mark(prof_out, w, lane, 6, t0)
@@ -1280,7 +1324,7 @@ def _solve_fused(
         sV(1, V_QACC + i, sV(0, V_QACC + i, 0.0) + alpha * sV(0, V_P + i, 0.0))
         sV(1, V_MA + i, sV(0, V_MA + i, 0.0) + alpha * sV(0, V_MP + i, 0.0))
       for t in range(wp.static(RT)):
-        rx[t] = rx[t] + alpha * rj[t]
+        rx = xset(rx, t, lane, xget(rx, t, lane) + alpha * rj[t])
       _syncwarp()
       t0 = mark(prof_out, w, lane, 7, t0)
 
@@ -1292,7 +1336,7 @@ def _solve_fused(
     for t in range(wp.static(RT)):
       r = lane + 32 * t
       if r < nefc:
-        pc = row_piece(rx[t], rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), row_kind(r, ne, nf))
+        pc = row_piece(xget(rx, t, lane), rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), row_kind(r, ne, nf))
         efc_state_out[w, r] = int(pc[0])
         efc_force_out[w, r] = -pc[1]
     if lane == 0:
