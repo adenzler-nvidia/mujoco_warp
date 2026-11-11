@@ -66,6 +66,40 @@ return v;
 def _warp_sum(x: float) -> float: ...
 
 
+_vec8 = wp.types.vector(length=8, dtype=float)
+
+
+@wp.func_native(
+  """
+const unsigned full = 0xffffffffu;
+const int lane = threadIdx.x & 31;
+float v[8];
+for (int i = 0; i < 8; i++) v[i] = x[i];
+// halving butterfly: each step keeps half the values and adds the partner's other half
+bool hi = lane & 16;
+for (int i = 0; i < 4; i++) { float s = hi ? v[i] : v[i + 4]; float k = hi ? v[i + 4] : v[i]; v[i] = k + __shfl_xor_sync(full, s, 16); }
+hi = lane & 8;
+for (int i = 0; i < 2; i++) { float s = hi ? v[i] : v[i + 2]; float k = hi ? v[i + 2] : v[i]; v[i] = k + __shfl_xor_sync(full, s, 8); }
+hi = lane & 4;
+{ float s = hi ? v[0] : v[1]; float k = hi ? v[1] : v[0]; v[0] = k + __shfl_xor_sync(full, s, 4); }
+v[0] += __shfl_xor_sync(full, v[0], 2);
+v[0] += __shfl_xor_sync(full, v[0], 1);
+// sum j sits on the lanes with bits (16, 8, 4) = j's bits (4, 2, 1)
+wp::vec_t<8, wp::float32> r;
+for (int j = 0; j < 8; j++) r[j] = __shfl_sync(full, v[0], ((j & 4) << 2) | ((j & 2) << 2) | ((j & 1) << 2));
+return r;
+"""
+)
+def _warp_sum8(x: _vec8) -> _vec8: ...
+
+
+@wp.func
+def _warp_sum333(a: wp.vec3, b: wp.vec3, c: wp.vec3) -> wp.mat33:
+  """Rows: the warp sums of a, b and c (17 + 5 shuffles instead of 45)."""
+  s = _warp_sum8(_vec8(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1]))
+  return wp.mat33(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], _warp_sum(c[2]))
+
+
 @wp.func
 def _warp_sum3(v: wp.vec3) -> wp.vec3:
   return wp.vec3(_warp_sum(v[0]), _warp_sum(v[1]), _warp_sum(v[2]))
@@ -163,8 +197,8 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   @wp.func_native("__shared__ float buf[32]; if (op == 1) buf[i] = v; return buf[i];")
   def sb(op: int, i: int, v: float) -> float: ...  # signs of the staged rows
 
-  @wp.func_native(f"__shared__ float buf[{2 * NJ}]; if (op == 1) buf[i] = v; return buf[i];")
-  def sR(op: int, i: int, v: float) -> float: ...  # line search rows: jaref at r, jv at NJ + r
+  @wp.func_native(f"__shared__ float buf[{3 * NJ}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sR(op: int, i: int, v: float) -> float: ...  # line search rows: jaref at r, jv at NJ + r, D at 2 NJ + r
 
   # Cholesky broadcast, two halves of HS + 32: [0, NT) the tail rows' L[NH + t][k], NT y_k,
   # HS + (j - k - 1) L[j][k]; op 1 writes v[0] at i, 0 reads 4 at i (16-byte aligned)
@@ -691,6 +725,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             else:
               sR(1, r, rx[t])
               sR(1, NJ + r, jv)
+              sR(1, 2 * NJ + r, efc_D_in[w, r])
       gtol = wp.max(tol * ls_tol * snorm / scale, 1.0e-6)
       _syncwarp()
 
@@ -701,10 +736,9 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       impr_ls = float(0.0)
       for _rep_ls in range(wp.static(REP_LS)):
         fl_w = efc_frictionloss_in[w]
-        D_w = efc_D_in[w]
         lp0 = wp.vec3(0.0)
         for r in range(ne + lane, nefc, 32):
-          lp0 += ev_zero(r, ne, nf, D_w[r], fl_w, sR(0, r, 0.0), sR(0, NJ + r, 0.0))
+          lp0 += ev_zero(r, ne, nf, sR(0, 2 * NJ + r, 0.0), fl_w, sR(0, r, 0.0), sR(0, NJ + r, 0.0))
         qg = wp.vec3(0.0, _warp_sum(lg1), _warp_sum(lg2))
         p0s = _warp_sum3(lp0)
         p0 = wp.vec3(qg[0], qg[1], 2.0 * qg[2]) + p0s
@@ -717,7 +751,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         if not ls_converged:
           l1 = wp.vec3(0.0)
           for r in range(ne + lane, nefc, 32):
-            l1 += ev_one(r, lo_alpha_in, ne, nf, D_w[r], fl_w, sR(0, r, 0.0), sR(0, NJ + r, 0.0))
+            l1 += ev_one(r, lo_alpha_in, ne, nf, sR(0, 2 * NJ + r, 0.0), fl_w, sR(0, r, 0.0), sR(0, NJ + r, 0.0))
           lo_in = ev_quad(qg, lo_alpha_in) + _warp_sum3(l1)
           if wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0:
             ls_converged = True
@@ -738,15 +772,25 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             a_mid = wp.vec3(0.0)
             for r in range(ne + lane, nefc, 32):
               r_lo, r_hi, r_mid = ev_three(
-                r, lo_next_alpha, hi_next_alpha, mid_alpha, ne, nf, D_w[r], fl_w, sR(0, r, 0.0), sR(0, NJ + r, 0.0)
+                r,
+                lo_next_alpha,
+                hi_next_alpha,
+                mid_alpha,
+                ne,
+                nf,
+                sR(0, 2 * NJ + r, 0.0),
+                fl_w,
+                sR(0, r, 0.0),
+                sR(0, NJ + r, 0.0),
               )
               a_lo += r_lo
               a_hi += r_hi
               a_mid += r_mid
             g_lo, g_hi, g_mid = ev_quad3(qg, lo_next_alpha, hi_next_alpha, mid_alpha)
-            lo_next = g_lo + _warp_sum3(a_lo)
-            hi_next = g_hi + _warp_sum3(a_hi)
-            mid = g_mid + _warp_sum3(a_mid)
+            sums = _warp_sum333(a_lo, a_hi, a_mid)
+            lo_next = g_lo + sums[0]
+            hi_next = g_hi + sums[1]
+            mid = g_mid + sums[2]
             conv_lo = wp.abs(lo_next[1]) < gtol_accept and lo_next[0] < 0.0
             conv_hi = wp.abs(hi_next[1]) < gtol_accept and hi_next[0] < 0.0
             conv_mid = wp.abs(mid[1]) < gtol_accept and mid[0] < 0.0
