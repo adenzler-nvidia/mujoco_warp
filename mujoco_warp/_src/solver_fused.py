@@ -60,7 +60,7 @@ _FLAT1D = _FLAT_MODE == "flat1d"  # 1-D arrays indexed w * njmax + r (pure Warp)
 # C (the constraint part of H) in a global scratch instead of shared memory (more worlds per SM)
 _GLOBAL_C = os.environ.get("MJW_FUSED_GLOBAL_C", "0") == "1"
 # row state (J qacc - aref, zone) in shared memory between phases instead of register slots
-_ROWSH = os.environ.get("MJW_FUSED_ROWSH", "0") == "1"
+_ROWSH = os.environ.get("MJW_FUSED_ROWSH", "1") == "1"
 _PAD_SHARED = int(
   os.environ.get("MJW_FUSED_PAD_SHARED", "0")
 )  # experiment: bytes of unused shared memory  # M in a global scratch (smaller shared)
