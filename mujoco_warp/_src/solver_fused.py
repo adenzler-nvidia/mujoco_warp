@@ -46,6 +46,16 @@ _LINEINFO = os.environ.get("MJW_FUSED_LINEINFO") == "1"
 _MAXREG = int(os.environ.get("MJW_FUSED_MAXREG", "0"))
 _GLOBAL_M = os.environ.get("MJW_FUSED_GLOBAL_M") == "1"
 _COMPACT_JV = os.environ.get("MJW_COMPACT_JV") == "1"
+_LANE_MASK = os.environ.get("MJW_FUSED_LANE_MASK", "1") == "1"
+# line search: "mjw" MuJoCo Warp's iterative search; "exact" NablaEngine's 1-D Newton on the piecewise
+# quadratic cost (exact minimizer along p, two warp sums per step, little state)
+_LS_EXACT = os.environ.get("MJW_FUSED_LS", "mjw") == "exact"
+_LS_EXACT_MAX = 40
+# flat loads of the per-row arrays (contiguous, row stride njmax at compile time): Warp's runtime-strided
+# indexing makes the compiler hoist one 64-bit address per unrolled row slot and array
+_FLAT = os.environ.get("MJW_FUSED_FLAT", "1") == "1"
+# C (the constraint part of H) in a global scratch instead of shared memory (more worlds per SM)
+_GLOBAL_C = os.environ.get("MJW_FUSED_GLOBAL_C", "0") == "1"
 _PAD_SHARED = int(
   os.environ.get("MJW_FUSED_PAD_SHARED", "0")
 )  # experiment: bytes of unused shared memory  # M in a global scratch (smaller shared)
@@ -54,6 +64,8 @@ STUB = set(os.environ.get("MJW_FUSED_STUB", "").split(","))
 # experiment: phases run twice (same results) to measure their in-kernel wall cost
 _DBL = set(os.environ.get("MJW_FUSED_DOUBLE", "").split(","))
 REP_FACTOR, REP_LSSETUP, REP_LS = (2 if k in _DBL else 0 if k in STUB else 1 for k in ("factor", "lssetup", "ls"))
+REP_LS_EXACT = REP_LS if _LS_EXACT else 0
+REP_LS = 0 if _LS_EXACT else REP_LS
 REP_JTF, REP_JV, REP_STAGE = (2 if k in _DBL else 1 for k in ("jtf", "jv", "stage"))
 
 
@@ -114,6 +126,10 @@ def _warp_sum3(v: wp.vec3) -> wp.vec3:
 def _warp_any(p: int) -> int: ...
 
 
+@wp.func_native("return __all_sync(0xffffffffu, p);")
+def _warp_all(p: int) -> int: ...
+
+
 @wp.func_native("return __shfl_sync(0xffffffffu, x, src);")
 def _shfl_f(x: float, src: int) -> float: ...
 
@@ -132,6 +148,10 @@ def _popc(x: wp.uint32) -> int: ...
 
 @wp.func_native("__syncwarp();")
 def _syncwarp(): ...
+
+
+@wp.func_native("return threadIdx.x & 31;")
+def _lane_id() -> int: ...
 
 
 @wp.func_native("return ((m >> i) & 1ull) ? __popcll(m & ((1ull << i) - 1ull)) : -1;")
@@ -309,6 +329,22 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   def tri(i: int, j: int) -> int:
     return i * (i + 1) // 2 + j
 
+  @wp.func_native(f"float* c = ((float*)a.data) + (long long)w * {NTRI} + e; if (op == 1) *c = v; return *c;")
+  def cg(op: int, a: wp.array2d[float], w: int, e: int, v: float) -> float: ...
+
+  @wp.func
+  def cget(Cg: wp.array2d[float], w: int, e: int) -> float:
+    if wp.static(_GLOBAL_C):
+      return cg(0, Cg, w, e, 0.0)
+    return sC(0, e, 0.0)
+
+  @wp.func
+  def cset(Cg: wp.array2d[float], w: int, e: int, v: float):
+    if wp.static(_GLOBAL_C):
+      cg(1, Cg, w, e, v)
+    else:
+      sC(1, e, v)
+
   @wp.func
   def mget(Mg: wp.array2d[float], w: int, e: int) -> float:
     if wp.static(_GLOBAL_M):
@@ -328,27 +364,53 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       return 1
     return 2
 
+  @wp.func_native(f"return ((const float*)a.data)[(long long)w * {NJ} + r];")
+  def ldrf(a: wp.array2d[float], w: int, r: int) -> float: ...
+
+  @wp.func_native(f"return ((const int*)a.data)[(long long)w * {NJ} + r];")
+  def ldri(a: wp.array2d[int], w: int, r: int) -> int: ...
+
+  @wp.func_native("return ((const float*)a.data)[(long long)w * a.shape[2] + i];")
+  def ldjf(a: wp.array3d[float], w: int, i: int) -> float: ...
+
+  @wp.func_native("return ((const int*)a.data)[(long long)w * a.shape[2] + i];")
+  def ldji(a: wp.array3d[int], w: int, i: int) -> int: ...
+
+  @wp.func
+  def rowval(a: wp.array2d[float], w: int, r: int) -> float:
+    if wp.static(_FLAT):
+      return ldrf(a, w, r)
+    return a[w, r]
+
   @wp.func
   def row_nnz(rownnz: wp.array2d[int], w: int, r: int) -> int:
     if wp.static(SPARSE):
+      if wp.static(_FLAT):
+        return ldri(rownnz, w, r)
       return rownnz[w, r]
     return NV
 
   @wp.func
   def row_adr(rowadr: wp.array2d[int], w: int, r: int) -> int:
     if wp.static(SPARSE):
+      if wp.static(_FLAT):
+        return ldri(rowadr, w, r)
       return rowadr[w, r]
     return 0
 
   @wp.func
   def row_col(rowadr: int, colind: wp.array3d[int], w: int, k: int) -> int:
     if wp.static(SPARSE):
+      if wp.static(_FLAT):
+        return ldji(colind, w, rowadr + k)
       return colind[w, 0, rowadr + k]
     return k
 
   @wp.func
   def row_val(rowadr: int, J: wp.array3d[float], w: int, r: int, k: int) -> float:
     if wp.static(SPARSE):
+      if wp.static(_FLAT):
+        return ldjf(J, w, rowadr + k)
       return J[w, 0, rowadr + k]
     return J[w, r, k]
 
@@ -375,6 +437,33 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     return wp.vec2(float(_QUADRATIC), D * x)
 
   @wp.func
+  def ls_piece(x: float, D: float, f: float, kind: int) -> wp.vec3:
+    """(zone, cost derivative, curvature) of a row at x: zone 0 inactive, 1 quadratic, 2 / 3 linear friction."""
+    if kind == 1:
+      rf = f / wp.max(D, types.MJ_MINVAL)
+      if x <= -rf:
+        return wp.vec3(2.0, -f, 0.0)
+      if x >= rf:
+        return wp.vec3(3.0, f, 0.0)
+    elif kind == 2:
+      if x >= 0.0:
+        return wp.vec3(0.0, 0.0, 0.0)
+    return wp.vec3(1.0, D * x, D)
+
+  @wp.func
+  def ls_cost(x: float, D: float, f: float, kind: int) -> float:
+    if kind == 1:
+      rf = f / wp.max(D, types.MJ_MINVAL)
+      if x <= -rf:
+        return -f * x - 0.5 * rf * f
+      if x >= rf:
+        return f * x - 0.5 * rf * f
+    elif kind == 2:
+      if x >= 0.0:
+        return 0.0
+    return 0.5 * D * x * x
+
+  @wp.func
   def mark(prof_out: wp.array2d[wp.int64], w: int, lane: int, phase: int, t0: wp.int64) -> wp.int64:
     if wp.static(PROF):
       _syncwarp()
@@ -398,6 +487,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     opt_ls_iterations: int,
     M_elemid: wp.array2d[int],
     Mg: wp.array2d[float],
+    Cg: wp.array2d[float],
     # Data in:
     M_in: wp.array2d[float],
     ne_in: wp.array[int],
@@ -431,6 +521,8 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     order_in: wp.array[int],
   ):
     w, lane = wp.tid()
+    if wp.static(_LANE_MASK):
+      lane = _lane_id()  # bounded by 32: lane-strided loops stay short instead of unrolled with a remainder
     if order_in:
       w = order_in[w]
     t_start = _clock()
@@ -460,7 +552,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         Mg[w, e] = v
       else:
         sM(1, e, v)
-      sC(1, e, 0.0)
+      cset(Cg, w, e, 0.0)
       if i == j:
         tr += v
     scale = 1.0 / wp.max(types.MJ_MINVAL, _warp_sum(tr))
@@ -523,10 +615,12 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       rs[t] = -1
       if r < nefc:
         if wp.static(COMPACT_JV) and (crow >> t) & 1:
-          rx[t] = sR(0, NJ + r, 0.0) - efc_aref_in[w, r]
+          rx[t] = sR(0, NJ + r, 0.0) - rowval(efc_aref_in, w, r)
         else:
           adr = row_adr(efc_J_rowadr_in, w, r)
-          rx[t] = row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_QACC) - efc_aref_in[w, r]
+          rx[t] = row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_QACC) - rowval(
+            efc_aref_in, w, r
+          )
     _syncwarp()
 
     t0 = mark(prof_out, w, lane, 0, t0)
@@ -547,7 +641,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         r = lane + 32 * t
         if r < nefc:
           kind = row_kind(r, ne, nf)
-          pc = row_piece(rx[t], efc_D_in[w, r], efc_frictionloss_in[w, r], kind)
+          pc = row_piece(rx[t], rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), kind)
           state = int(pc[0])
           if state == _QUADRATIC and rs[t] != _QUADRATIC:
             rdel[t] = 1
@@ -667,7 +761,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
                     r = lane + 32 * t
                     sb(1, slot, float(rdel[t]))
                     adr = row_adr(efc_J_rowadr_in, w, r)
-                    sD = wp.sqrt(efc_D_in[w, r])
+                    sD = wp.sqrt(rowval(efc_D_in, w, r))
                     for _rs in range(wp.static(REP_STAGE)):
                       for k in range(row_nnz(efc_J_rownnz_in, w, r)):
                         sL(1, slot * NVP + row_col(adr, efc_J_colind_in, w, k), sD * row_val(adr, efc_J_in, w, r, k))
@@ -701,12 +795,12 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
                   i = oi + ii
                   j = oj + jj
                   if i < NV and j <= i:
-                    sC(1, tri(i, j), sC(0, tri(i, j), 0.0) + acc[16 * b + 4 * ii + jj])
+                    cset(Cg, w, tri(i, j), cget(Cg, w, tri(i, j)) + acc[16 * b + 4 * ii + jj])
           _syncwarp()
         for _rep_fac in range(wp.static(REP_FACTOR)):  # (ablation: H rebuilt with the factor)
           # H = M + C into the factor buffer
           for e in range(lane, NTRI, 32):
-            sL(1, e, mget(Mg, w, e) + sC(0, e, 0.0))
+            sL(1, e, mget(Mg, w, e) + cget(Cg, w, e))
           _syncwarp()
 
           t0 = mark(prof_out, w, lane, 2, t0)
@@ -913,13 +1007,13 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
               jv = jv * wp.static(1.0 / REP_JV)
             rj[t] = jv
             if r < ne:  # equality rows: always quadratic, part of the Gauss term
-              jvD = jv * efc_D_in[w, r]
+              jvD = jv * rowval(efc_D_in, w, r)
               lg1 += jvD * rx[t]
               lg2 += 0.5 * jv * jvD
-            else:
+            elif wp.static(not _LS_EXACT):  # (the exact search keeps its rows in registers)
               sR(1, r, rx[t])
               sR(1, NJ + r, jv)
-              sR(1, 2 * NJ + r, efc_D_in[w, r])
+              sR(1, 2 * NJ + r, rowval(efc_D_in, w, r))
       gtol = wp.max(tol * ls_tol * snorm / scale, 1.0e-6)
       _syncwarp()
 
@@ -1041,6 +1135,69 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
             if ls_done:
               break
 
+      for _rep_lx in range(wp.static(REP_LS_EXACT)):
+        # NablaEngine's exact line search: 1-D Newton with bisection fallback on the bracket, stopping when a
+        # Newton step kept every row on its piece (then it is the exact minimizer)
+        qa1 = _warp_sum(lg1)  # cost(alpha) - cost(0) = qa1 alpha + qa2 alpha^2 + rows (r >= ne)
+        qa2 = _warp_sum(lg2)
+        alpha_ls = float(0.0)
+        lo = float(0.0)
+        hi = float(1.0e30)
+        d0 = float(0.0)
+        zprev = int(0)
+        newton = int(0)
+        for k in range(_LS_EXACT_MAX + 1):
+          fd = float(0.0)
+          fdd = float(0.0)
+          z = int(0)
+          for t in range(wp.static(RT)):
+            r = lane + 32 * t
+            if r >= ne and r < nefc:
+              jv = rj[t]
+              lpc = ls_piece(
+                rx[t] + alpha_ls * jv, rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), row_kind(r, ne, nf)
+              )
+              z = z | (int(lpc[0]) << (2 * t))
+              fd += lpc[1] * jv
+              fdd += lpc[2] * jv * jv
+          if _warp_all(int(newton != 0 and z == zprev)) != 0:
+            break
+          if k == _LS_EXACT_MAX:
+            break
+          lsum = _warp_sum3(wp.vec3(fd, fdd, 0.0))
+          fd = lsum[0] + qa1 + 2.0 * qa2 * alpha_ls
+          fdd = lsum[1] + 2.0 * qa2
+          if k == 0:
+            d0 = fd
+            if d0 >= 0.0:
+              break
+          if wp.abs(fd) <= 1.0e-7 * wp.abs(d0):
+            break
+          if fd < 0.0:
+            lo = alpha_ls
+          else:
+            hi = alpha_ls
+          nx = alpha_ls - fd / wp.max(fdd, types.MJ_MINVAL)
+          newton = int(nx > lo and nx < hi)
+          if newton == 0:
+            if hi < 1.0e29:
+              nx = 0.5 * (lo + hi)
+            else:
+              nx = 2.0 * wp.max(alpha_ls, 1.0e-6)
+          zprev = z
+          alpha_ls = nx
+        # the cost decrease of the step (MuJoCo Warp's improvement)
+        dc = float(0.0)
+        if alpha_ls > 0.0:
+          for t in range(wp.static(RT)):
+            r = lane + 32 * t
+            if r >= ne and r < nefc:
+              Dr = rowval(efc_D_in, w, r)
+              fr = rowval(efc_frictionloss_in, w, r)
+              kr = row_kind(r, ne, nf)
+              dc += ls_cost(rx[t] + alpha_ls * rj[t], Dr, fr, kr) - ls_cost(rx[t], Dr, fr, kr)
+          impr_ls = -(_warp_sum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls)
+
       t0 = mark(prof_out, w, lane, 6, t0)
       improvement = impr_ls
       alpha = alpha_ls
@@ -1063,7 +1220,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     for t in range(wp.static(RT)):
       r = lane + 32 * t
       if r < nefc:
-        pc = row_piece(rx[t], efc_D_in[w, r], efc_frictionloss_in[w, r], row_kind(r, ne, nf))
+        pc = row_piece(rx[t], rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), row_kind(r, ne, nf))
         efc_state_out[w, r] = int(pc[0])
         efc_force_out[w, r] = -pc[1]
     if lane == 0:
@@ -1151,6 +1308,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       m.opt.ls_iterations,
       m.M_elemid,
       wp.empty((nworld, nv * (nv + 1) // 2), dtype=float) if _GLOBAL_M else None,
+      wp.empty((nworld, nv * (nv + 1) // 2), dtype=float) if _GLOBAL_C else None,
       d.M,
       d.ne,
       d.nf,
