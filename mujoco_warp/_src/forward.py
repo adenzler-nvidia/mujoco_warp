@@ -2652,7 +2652,8 @@ def fwd_kinematics(m: Model, d: Data):
   else:
     smooth.kinematics(m, d)
     smooth.com_pos(m, d)
-  smooth.camlight(m, d)
+  if not smooth._LEAN:
+    smooth.camlight(m, d)
   smooth.flex(m, d)
   smooth.tendon(m, d)
 

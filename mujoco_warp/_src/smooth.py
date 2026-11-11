@@ -459,6 +459,8 @@ def _flex_edges(
 # experiment: kinematics, inertial / geom / site frames in one kernel, one 32-lane block per world,
 # tree levels in order with the parent poses in shared memory (MJW_KIN_FUSED=1)
 _KIN_FUSED = __import__("os").environ.get("MJW_KIN_FUSED") == "1"
+# experiment: skip Data outputs nothing downstream reads in the fused pipeline (sensors off)
+_LEAN = __import__("os").environ.get("MJW_LEAN") == "1"
 _KIN_FUSED_MAX_BODY = 256
 _KIN_LEVELS = {}
 
@@ -480,8 +482,9 @@ def _kin_levels(m: Model):
 
 
 @cache_kernel
-def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = False):
+def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = False, lean: bool = False):
   NBODY = nbody
+  LEAN = lean  # skip outputs nothing reads in the fused pipeline (experiment)
   WITH_COM = with_com
   NJNT = max(njnt, 1)
   NV = max(nv, 1)
@@ -723,8 +726,10 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
           if o_kind[kk] == 1:
             xpos = wp.vec3(o_qp[3 * kk], o_qp[3 * kk + 1], o_qp[3 * kk + 2])
             xquat = wp.normalize(wp.quat(o_q[4 * kk], o_q[4 * kk + 1], o_q[4 * kk + 2], o_q[4 * kk + 3]))
-            xanchor_out[worldid, jntadr] = xpos
-            xaxis_out[worldid, jntadr] = wp.vec3(o_jaxis[3 * kk], o_jaxis[3 * kk + 1], o_jaxis[3 * kk + 2])
+            if wp.static(not LEAN):
+              xanchor_out[worldid, jntadr] = xpos
+            if wp.static(not LEAN):
+              xaxis_out[worldid, jntadr] = wp.vec3(o_jaxis[3 * kk], o_jaxis[3 * kk + 1], o_jaxis[3 * kk + 2])
             if wp.static(WITH_COM):
               sh3w(O_XANC + 3 * jntadr, xpos)
               sh3w(O_XAX + 3 * jntadr, wp.vec3(o_jaxis[3 * kk], o_jaxis[3 * kk + 1], o_jaxis[3 * kk + 2]))
@@ -760,8 +765,10 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
               elif jt == JointType.HINGE:
                 xquat = math.mul_quat(xquat, math.axis_angle_to_quat(jaxis, q[0]))
                 xpos = xanchor - math.rot_vec_quat(jpos, xquat)
-              xanchor_out[worldid, jntadr + j] = xanchor
-              xaxis_out[worldid, jntadr + j] = xaxis
+              if wp.static(not LEAN):
+                xanchor_out[worldid, jntadr + j] = xanchor
+              if wp.static(not LEAN):
+                xaxis_out[worldid, jntadr + j] = xaxis
               if wp.static(WITH_COM):
                 sh3w(O_XANC + 3 * (jntadr + j), xanchor)
                 sh3w(O_XAX + 3 * (jntadr + j), xaxis)
@@ -778,7 +785,8 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
       xipos = xpos + math.rot_vec_quat(body_ipos[worldid % body_ipos.shape[0], bodyid], xquat)
       xiquat = math.mul_quat(xquat, body_iquat[worldid % body_iquat.shape[0], bodyid])
       xipos_out[worldid, bodyid] = xipos
-      xiquat_out[worldid, bodyid] = xiquat
+      if wp.static(not LEAN):
+        xiquat_out[worldid, bodyid] = xiquat
       if wp.static(WITH_COM):
         sh3w(O_XIPOS + 3 * bodyid, xipos)
         sh(1, O_XIQUAT + 4 * bodyid, xiquat[0])
@@ -916,15 +924,17 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
       bodyid = site_bodyid[siteid]
       xpos = spos(0, bodyid, wp.vec3())
       xquat = squat(0, bodyid, wp.quat())
-      site_xpos_out[worldid, siteid] = xpos + math.rot_vec_quat(site_pos[worldid % site_pos.shape[0], siteid], xquat)
-      site_xquat_out[worldid, siteid] = math.mul_quat(xquat, site_quat[worldid % site_quat.shape[0], siteid])
+      if wp.static(not LEAN):
+        site_xpos_out[worldid, siteid] = xpos + math.rot_vec_quat(site_pos[worldid % site_pos.shape[0], siteid], xquat)
+      if wp.static(not LEAN):
+        site_xquat_out[worldid, siteid] = math.mul_quat(xquat, site_quat[worldid % site_quat.shape[0], siteid])
 
   return kernel
 
 
 def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   _, _, nlevel, body_depth = _kin_levels(m)
-  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com)
+  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, _LEAN)
   com_outputs = [d.subtree_com, d.cinert, d.cdof, d.crb, d.M] if with_com else [None, None, None, None, None]
   wp.launch_tiled(
     kernel,
@@ -1013,7 +1023,8 @@ def kinematics_com_crb(m: Model, d: Data):
 
 
 @cache_kernel
-def _velocity_fused(nbody: int, nv: int, gravity: bool):
+def _velocity_fused(nbody: int, nv: int, gravity: bool, write_all: bool = True):
+  WRITE_ALL = write_all  # cvel, cdof_dot, cacc, cfrc_int; otherwise only qfrc_bias (experiment)
   """com_vel and rne (bias forces, no accelerations) in one kernel, one 32-lane block per world."""
   NBODY = nbody
   NV = nv
@@ -1088,12 +1099,14 @@ def _velocity_fused(nbody: int, nv: int, gravity: bool):
     if lane == 0:
       zero = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
       sh6w(O_CVEL, zero)
-      cvel_out[worldid, 0] = zero
+      if wp.static(WRITE_ALL):
+        cvel_out[worldid, 0] = zero
       cacc0 = zero
       if wp.static(gravity):
         cacc0 = wp.spatial_vector(wp.vec3(0.0), -opt_gravity[worldid % opt_gravity.shape[0]])
       sh6w(O_CACC, cacc0)
-      cacc_out[worldid, 0] = cacc0
+      if wp.static(WRITE_ALL):
+        cacc_out[worldid, 0] = cacc0
     syncwarp()
 
     # velocities and accelerations down the tree (as _comvel_branch and _cacc_branch)
@@ -1109,11 +1122,13 @@ def _velocity_fused(nbody: int, nv: int, gravity: bool):
             jt = jnt_type[j]
             if jt == JointType.FREE:
               for k in range(3):
-                cdof_dot_out[worldid, dofid + k] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                if wp.static(WRITE_ALL):
+                  cdof_dot_out[worldid, dofid + k] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 cvel += cdof[dofid + k] * qvel[dofid + k]
               for k in range(3, 6):
                 cd = math.motion_cross(cvel, cdof[dofid + k])
-                cdof_dot_out[worldid, dofid + k] = cd
+                if wp.static(WRITE_ALL):
+                  cdof_dot_out[worldid, dofid + k] = cd
                 cacc += cd * qvel[dofid + k]
               for k in range(3, 6):
                 cvel += cdof[dofid + k] * qvel[dofid + k]
@@ -1121,21 +1136,25 @@ def _velocity_fused(nbody: int, nv: int, gravity: bool):
             elif jt == JointType.BALL:
               for k in range(3):
                 cd = math.motion_cross(cvel, cdof[dofid + k])
-                cdof_dot_out[worldid, dofid + k] = cd
+                if wp.static(WRITE_ALL):
+                  cdof_dot_out[worldid, dofid + k] = cd
                 cacc += cd * qvel[dofid + k]
               for k in range(3):
                 cvel += cdof[dofid + k] * qvel[dofid + k]
               dofid += 3
             else:
               cd = math.motion_cross(cvel, cdof[dofid])
-              cdof_dot_out[worldid, dofid] = cd
+              if wp.static(WRITE_ALL):
+                cdof_dot_out[worldid, dofid] = cd
               cacc += cd * qvel[dofid]
               cvel += cdof[dofid] * qvel[dofid]
               dofid += 1
           sh6w(O_CVEL + 6 * bodyid, cvel)
           sh6w(O_CACC + 6 * bodyid, cacc)
-          cvel_out[worldid, bodyid] = cvel
-          cacc_out[worldid, bodyid] = cacc
+          if wp.static(WRITE_ALL):
+            cvel_out[worldid, bodyid] = cvel
+          if wp.static(WRITE_ALL):
+            cacc_out[worldid, bodyid] = cacc
       syncwarp()
 
     # body forces (as _cfrc), their subtree sums (as _cfrc_subtree, _cfrc_world), qfrc_bias
@@ -1153,7 +1172,8 @@ def _velocity_fused(nbody: int, nv: int, gravity: bool):
       for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
         frc += sh6(O_CFRC + 6 * j)
       sh6w(O_CINT + 6 * bodyid, frc)
-      cfrc_int_out[worldid, bodyid] = frc
+      if wp.static(WRITE_ALL):
+        cfrc_int_out[worldid, bodyid] = frc
     syncwarp()
     if lane == 0:
       frc = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -1162,7 +1182,8 @@ def _velocity_fused(nbody: int, nv: int, gravity: bool):
         frc += sh6(O_CINT + 6 * rootid)
         rootid += body_subtreenum[rootid]
       sh6w(O_CINT, frc)
-      cfrc_int_out[worldid, 0] = frc
+      if wp.static(WRITE_ALL):
+        cfrc_int_out[worldid, 0] = frc
     syncwarp()
     for dofid in range(lane, NV, 32):
       qfrc_bias_out[worldid, dofid] = wp.dot(cdof[dofid], sh6(O_CINT + 6 * dof_bodyid[dofid]))
@@ -1182,7 +1203,7 @@ def com_vel_rne(m: Model, d: Data):
   _, _, nlevel, body_depth = _kin_levels(m)
   gravity = not (m.opt.disableflags & DisableBit.GRAVITY)
   wp.launch_tiled(
-    _velocity_fused(m.nbody, m.nv, gravity),
+    _velocity_fused(m.nbody, m.nv, gravity, not _LEAN or m.neq > 0 or bool(m.has_fluid)),
     dim=d.nworld,
     inputs=[
       m.opt.gravity,
