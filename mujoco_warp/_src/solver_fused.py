@@ -228,9 +228,6 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
   @wp.func_native(f"__shared__ int buf[{NCMAX}]; if (op == 1) buf[i] = v; return buf[i];")
   def sCi(op: int, i: int, v: int) -> int: ...  # the world's contacts (conid)
 
-  @wp.func_native(f"__shared__ unsigned long long buf[{NCMAX}]; if (op == 1) buf[i] = v; return buf[i];")
-  def sCm(op: int, i: int, v: wp.uint64) -> wp.uint64: ...  # their support masks
-
   @wp.func
   def contact_rows(
     c: int,
@@ -258,6 +255,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
     contact_dim_in: wp.array[int],
     contact_friction_in: wp.array2d[float],
     cJ_in: wp.array3d[float],
+    cmask_in: wp.array[wp.uint64],
   ):
     """J v of the contact rows into sR[NJ + r], v the shared dof vector at off."""
     for c in range(lane, ncw, 32):
@@ -265,7 +263,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
       cid = int(info[0])
       r0 = int(info[1])
       nr = int(info[2])
-      mk = sCm(0, c, wp.uint64(0))
+      mk = cmask_in[cid]
       u0 = float(0.0)
       u1 = float(0.0)
       u2 = float(0.0)
@@ -501,14 +499,13 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
         idx = ncw + _rank_below(bal, lane)
         if first != 0 and idx < NCMAX:
           sCi(1, idx, cid)
-          sCm(1, idx, cmask_in[cid])
         ncw += _popc(bal)
       if _warp_any(bad) != 0 or ncw > NCMAX:
         ncw = 0
         crow = 0
       _syncwarp()
       if wp.static(COMPACT_JV):
-        contact_jv(lane, ncw, nefc, V_QACC, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in)
+        contact_jv(lane, ncw, nefc, V_QACC, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in, cmask_in)
         _syncwarp()
 
     rx = rowf()  # J qacc - aref
@@ -602,9 +599,9 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           for i in range(lane, NV, 32):
             jtf_c = float(0.0)
             for cc in range(ncw):
-              k = _bit_rank(sCm(0, cc, wp.uint64(0)), i)
+              cid = sCi(0, cc, 0)
+              k = _bit_rank(cmask_in[cid], i)
               if k >= 0:
-                cid = sCi(0, cc, 0)
                 jtf_c += sR(0, 2 * NJ + 3 * cc, 0.0) * cJ_in[cid, 0, k]
                 ft1 = sR(0, 2 * NJ + 3 * cc + 1, 0.0)
                 ft2 = sR(0, 2 * NJ + 3 * cc + 2, 0.0)
@@ -893,7 +890,7 @@ def _solve_fused(nv: int, njmax: int, sparse: bool, warmstart: bool, run_qacc_sm
           lg1 += p * (sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0))
           lg2 += 0.5 * p * mp
         if wp.static(COMPACT_JV):
-          contact_jv(lane, ncw, nefc, V_P, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in)
+          contact_jv(lane, ncw, nefc, V_P, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in, cmask_in)
           _syncwarp()
         for t in range(wp.static(RT)):
           r = lane + 32 * t
