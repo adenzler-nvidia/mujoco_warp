@@ -274,6 +274,9 @@ def _solve_fused(
   flat: bool = True,
   hand_k: int = 0,
   hand_lean: bool = False,
+  impl_tail: bool = False,
+  impl_act: bool = False,
+  impl_damper: bool = False,
 ):
   from mujoco_warp._src import solver as S  # noqa: PLC0415 (solver imports this module)
 
@@ -312,6 +315,14 @@ def _solve_fused(
   V_QACC, V_MA, V_QSM, V_GRAD, V_P, V_MP, V_JTF = (k * NV for k in range(7))
   # compact contact Jacobians (constraint.contact_compact): a world's contacts (at most NCMAX, else
   # the row path) are listed in shared memory; their frame forces use sR's [2 NJ, 2 NJ + 3 NCMAX)
+  IMPL_TAIL = impl_tail  # implicitfast integration after the solve (step only; see forward.step)
+  if impl_tail:
+    from mujoco_warp._src import forward as F  # noqa: PLC0415
+    from mujoco_warp._src import util_misc  # noqa: PLC0415
+
+    next_position_jnt = F._next_position_jnt
+    dof_damping_total = util_misc.dof_damping_total
+    poly_force_deriv = util_misc._poly_force_deriv
   HAND = hand_k > 0 and _JTF_SEQ  # per-world contact records (constraint.contact_hand)
   HASM = HAND and hand_lean and _HAND_ASM and not _HAND_FULL
   HFULL = HAND and hand_lean and _HAND_FULL
@@ -332,8 +343,10 @@ def _solve_fused(
   @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
   def sL(op: int, i: int, v: float) -> float: ...  # H, then its factor; assembly staging
 
-  @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
-  def sC(op: int, i: int, v: float) -> float: ...  # C, the constraint part of H
+  @wp.func_native(
+    f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; else if (op == 2) atomicAdd(&buf[i], v); return buf[i];"
+  )
+  def sC(op: int, i: int, v: float) -> float: ...  # C, the constraint part of H (the tail: qDeriv)
 
   @wp.func_native(f"__shared__ float buf[{1 if _GLOBAL_M else NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
   def sM(op: int, i: int, v: float) -> float: ...
@@ -887,6 +900,28 @@ def _solve_fused(
     hmask_in: wp.array2d[wp.uint64],
     hJ_in: wp.array2d[float],
     hncs: int,
+    opt_timestep: wp.array[float],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    moment_rownnz_in: wp.array2d[int],
+    moment_rowadr_in: wp.array2d[int],
+    moment_colind_in: wp.array2d[int],
+    actuator_moment_in: wp.array2d[float],
+    impl_vel_in: wp.array2d[float],
+    qvel_in: wp.array2d[float],
+    qpos_in: wp.array2d[float],
+    qvel_next_out: wp.array2d[float],
+    qpos_next_out: wp.array2d[float],
     qfrc_smooth_in: wp.array2d[float],
     qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
@@ -1843,6 +1878,67 @@ def _solve_fused(
         prof_out[w, _P_NEFC] = wp.int64(nefc)
         prof_out[w, _P_NITER] = wp.int64(niter)
 
+    if wp.static(IMPL_TAIL):
+      # implicitfast (NablaEngine's k_post): A = M - h qDeriv, A x = M qacc, then the next qvel, qpos
+      # (to scratch arrays: forward's later stages still read the current state)
+      dt = opt_timestep[w % opt_timestep.shape[0]]
+      _syncwarp()
+      for e in range(lane, NTRI, 32):
+        sC(1, e, 0.0)
+      _syncwarp()
+      if wp.static(impl_act):
+        for a in range(lane, impl_vel_in.shape[1], 32):
+          vel = impl_vel_in[w, a]
+          if vel != 0.0:
+            mrn = moment_rownnz_in[w, a]
+            mra = moment_rowadr_in[w, a]
+            for i in range(mrn):
+              mi = actuator_moment_in[w, mra + i]
+              dofi = moment_colind_in[w, mra + i]
+              for j in range(i + 1):
+                mj = actuator_moment_in[w, mra + j]
+                dofj = moment_colind_in[w, mra + j]
+                if mi != 0.0 and mj != 0.0 and M_elemid[dofi, dofj] >= 0:
+                  sC(2, tri(wp.max(dofi, dofj), wp.min(dofi, dofj)), mi * mj * vel)
+        _syncwarp()
+      for e in range(lane, NTRI, 32):
+        i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
+        if (i + 1) * (i + 2) // 2 <= e:
+          i += 1
+        j = e - i * (i + 1) // 2
+        q = sC(0, e, 0.0)
+        if wp.static(impl_damper):
+          if i == j:
+            damping, dpoly = dof_damping_total(
+              jnt_actuatorid,
+              dof_jntid,
+              dof_damping,
+              dof_dampingpoly,
+              actuator_trntype,
+              actuator_trnid,
+              actuator_damping,
+              actuator_dampingpoly,
+              actuator_gear,
+              w,
+              i,
+            )
+            q -= poly_force_deriv(damping, dpoly, qvel_in[w, i], 1)
+        sL(1, e, mget(Mg, w, e) - dt * q)
+      for i in range(lane, NV, 32):
+        sV(1, V_GRAD + i, sV(0, V_MA + i, 0.0))
+      _syncwarp()
+      fsi = factor_solve(lane, nh)
+      if lane < NH:
+        qvel_next_out[w, lane] = qvel_in[w, lane] + dt * fsi[0]
+      if wp.static(NT > 0):
+        if lane < NT:
+          qvel_next_out[w, NH + lane] = qvel_in[w, NH + lane] + dt * fsi[1]
+      _syncwarp()
+      for jn in range(lane, jnt_type.shape[0], 32):
+        next_position_jnt(
+          dt, jnt_type[jn], jnt_qposadr[jn], jnt_dofadr[jn], qpos_in[w], qvel_next_out[w], 1.0, qpos_next_out[w]
+        )
+
   return kernel
 
 
@@ -1896,6 +1992,27 @@ def _friction2d(d: types.Data) -> wp.array2d[float]:
   return wp.array(ptr=f.ptr, dtype=float, shape=(f.shape[0], 5), device=f.device, copy=False)
 
 
+# set by forward.step around its forward pass: the solve may then also integrate (implicitfast)
+_STEP = False
+_TAIL_RESULT = None  # (qvel_next, qpos_next) of the last solve that integrated
+_TAIL_BUF = {}
+_IMPL_TAIL = os.environ.get("MJW_IMPL_TAIL") == "1"
+
+
+def _impl_tail(m: types.Model, d: types.Data) -> bool:
+  from mujoco_warp._src import forward  # noqa: PLC0415
+
+  dis = m.opt.disableflags & (types.DisableBit.ACTUATION | types.DisableBit.SPRING | types.DisableBit.DAMPER)
+  return (
+    _IMPL_TAIL
+    and _STEP
+    and not _GLOBAL_C
+    and not _GLOBAL_M
+    and dis != (types.DisableBit.ACTUATION | types.DisableBit.SPRING | types.DisableBit.DAMPER)
+    and forward.implicitfast_supported(m, d)
+  )
+
+
 def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
   """Newton solve, one warp per world for the whole solve (see module docstring)."""
   if not supported(m, d):
@@ -1913,6 +2030,21 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
   flat_ok = all(a.strides[-1] == wp.types.type_size_in_bytes(a.dtype) for a in rows)
   if _FLAT1D:
     rows = [a.flatten() for a in rows]
+  global _TAIL_RESULT
+  tail = _impl_tail(m, d)
+  impl_act = tail and m.nactuator > 0 and not (m.opt.disableflags & types.DisableBit.ACTUATION)
+  impl_damper = tail and not (m.opt.disableflags & types.DisableBit.DAMPER)
+  impl_vel = None
+  qnext = (None, None)
+  if tail:
+    from mujoco_warp._src import derivative  # noqa: PLC0415
+
+    impl_vel = derivative.actuator_vel_deriv(m, d) if impl_act else None
+    key = id(d.qvel)
+    if key not in _TAIL_BUF:
+      _TAIL_BUF[key] = (wp.empty_like(d.qvel), wp.empty_like(d.qpos))
+    qnext = _TAIL_BUF[key]
+  _TAIL_RESULT = qnext if tail else None
   kernel = _solve_fused(
     nv,
     njmax,
@@ -1925,6 +2057,9 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
     flat_ok,
     hand[3].shape[1] // (3 * constraint.HAND_NCS) if hand else 0,
     hand is not None and constraint.hand_mode(m, d)[1],
+    tail,
+    impl_act,
+    impl_damper,
   )
   wp.launch_tiled(
     kernel,
@@ -1952,6 +2087,28 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       compact[2] if compact else None,
       *(hand if hand else (None, None, None, None)),
       constraint.hand_slots(d),
+      m.opt.timestep,
+      m.jnt_type,
+      m.jnt_qposadr,
+      m.jnt_dofadr,
+      m.jnt_actuatorid,
+      m.dof_jntid,
+      m.dof_damping,
+      m.dof_dampingpoly,
+      m.actuator_trntype,
+      m.actuator_trnid,
+      m.actuator_damping,
+      m.actuator_dampingpoly,
+      m.actuator_gear,
+      d.moment_rownnz,
+      d.moment_rowadr,
+      d.moment_colind,
+      d.actuator_moment,
+      impl_vel,
+      d.qvel,
+      d.qpos,
+      qnext[0],
+      qnext[1],
       d.qfrc_smooth,
       d.qacc_warmstart,
       d.qacc_smooth,

@@ -2630,9 +2630,13 @@ _IMPL_FUSED = __import__("os").environ.get("MJW_IMPL_FUSED") == "1"
 
 
 def implicitfast_fused_supported(m: Model, d: Data) -> bool:
+  return _IMPL_FUSED and implicitfast_supported(m, d)
+
+
+def implicitfast_supported(m: Model, d: Data) -> bool:
+  """Whether implicitfast fits one warp per world (the fused kernel or the fused solver's tail)."""
   return (
-    _IMPL_FUSED
-    and m.opt.integrator == IntegratorType.IMPLICITFAST
+    m.opt.integrator == IntegratorType.IMPLICITFAST
     and d.qvel.device.is_cuda
     and m.nv <= solver_fused.NV_MAX
     and not (m.ntendon and not (m.opt.disableflags & DisableBit.DAMPER))
@@ -2802,6 +2806,13 @@ def implicit(m: Model, d: Data):
   elif (m.opt.disableflags & (DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER)) != (
     DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER
   ):
+    if solver_fused._TAIL_RESULT is not None:  # the fused solve integrated already
+      qvel_next, qpos_next = solver_fused._TAIL_RESULT
+      solver_fused._TAIL_RESULT = None
+      wp.copy(d.qvel, qvel_next)
+      wp.copy(d.qpos, qpos_next)
+      _advance(m, d, None, state_done=True)
+      return
     if implicitfast_fused_supported(m, d):
       _implicitfast_fused_launch(m, d)
       return
@@ -3752,7 +3763,12 @@ def discrete(m: Model, d: Data):
 @event_scope
 def step(m: Model, d: Data):
   """Advance simulation."""
-  forward(m, d)
+  solver_fused._STEP = True
+  solver_fused._TAIL_RESULT = None
+  try:
+    forward(m, d)
+  finally:
+    solver_fused._STEP = False
 
   if m.opt.integrator == IntegratorType.EULER:
     euler(m, d)
