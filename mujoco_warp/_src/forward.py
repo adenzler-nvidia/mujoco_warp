@@ -3002,6 +3002,7 @@ def _tendon_velocity(
 # experiment (MJW_PRE_FUSED=1): actuator velocity, passive forces, actuation and qfrc_smooth in one
 # kernel per world (generated from the stage kernels' bodies by /tmp/agent/gen_pre.py)
 _PRE_FUSED = __import__("os").environ.get("MJW_PRE_FUSED") == "1"
+_PRE_MAXREG = int(__import__("os").environ.get("MJW_PRE_MAXREG", "0"))  # register cap (experiment)
 _PRE_ABL = set(__import__("os").environ.get("MJW_PRE_ABL", "").split(","))  # stages compiled out (experiment)
 
 
@@ -3038,7 +3039,7 @@ def _pre_fused(nu: int, njnt: int, nv: int, nbody: int, gravity_enabled: bool):
   stage7 = _qfrc_smooth(False).body
   stage8 = support._apply_ft_scatter(0, False).body
 
-  @wp.kernel(module="unique", enable_backward=False)
+  @wp.kernel(module="unique", enable_backward=False, cuda_max_registers=_PRE_MAXREG or None)
   def kernel(
     qvel_in: wp.array2d[float],
     moment_rownnz_in: wp.array2d[int],
