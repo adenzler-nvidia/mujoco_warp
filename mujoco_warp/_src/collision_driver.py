@@ -1129,10 +1129,11 @@ def _nxn_broadphase_world(
 
     rbound_id = worldid % ngeom_rbound if wp.static(ngeom_rbound > 1) else 0
     ncand = int(0)
-    for k in range(0, wp.static(npair), 32):
+    npair_dyn = nxn_geom_pair.shape[0]  # (a runtime bound: no unrolling)
+    for k in range(0, npair_dyn, 32):
       e = k + lane
       keep = int(0)
-      if e < wp.static(npair):
+      if e < npair_dyn:
         keep = 1
         if wp.static(SPHERE):
           pid = nxn_pairid[e]
