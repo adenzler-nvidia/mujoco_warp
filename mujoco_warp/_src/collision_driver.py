@@ -1097,8 +1097,45 @@ def _nxn_broadphase_world(
   )
   def shx(op: int, i: int, v: wp.vec3) -> wp.vec3: ...
 
+  @wp.func_native(f"__shared__ float buf[{ngeom}]; if (op == 1) buf[i] = v; return buf[i];")
+  def shr(op: int, i: int, v: float) -> float: ...
+
   @wp.func_native(f"__shared__ int buf[{npair}]; if (op == 1) buf[i] = v; return buf[i];")
   def shc(op: int, i: int, v: int) -> int: ...
+
+  @wp.func
+  def pretest(
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    worldid: int,
+    pid: wp.vec2i,
+    geom: wp.vec2i,
+    valid: bool,
+  ) -> int:
+    if not valid:
+      return 0
+    if wp.static(not SPHERE):
+      return 1
+    r1 = shr(0, geom[0], 0.0)
+    r2 = shr(0, geom[1], 0.0)
+    if pid[1] >= 0 or r1 == 0.0 or r2 == 0.0:
+      return 1
+    em1 = float(0.0)
+    em2 = float(0.0)
+    if pid[0] >= 0:
+      pair_margin_id = worldid % npair_margin if wp.static(npair_margin > 1) else 0
+      pair_gap_id = worldid % npair_gap if wp.static(npair_gap > 1) else 0
+      em1 = pair_margin[pair_margin_id, pid[0]] + pair_gap[pair_gap_id, pid[0]]
+    else:
+      margin_id = worldid % ngeom_margin if wp.static(ngeom_margin > 1) else 0
+      gap_id = worldid % ngeom_gap if wp.static(ngeom_gap > 1) else 0
+      em1 = geom_margin[margin_id, geom[0]] + geom_gap[gap_id, geom[0]]
+      em2 = geom_margin[margin_id, geom[1]] + geom_gap[gap_id, geom[1]]
+    if _sphere_filter(r1, r2, em1, em2, shx(0, geom[0], wp.vec3(0.0)), shx(0, geom[1], wp.vec3(0.0))):
+      return 1
+    return 0
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -1128,47 +1165,37 @@ def _nxn_broadphase_world(
     worldid = t // wp.static(TPB)
     tl = t - wp.static(TPB) * worldid
     lane = tl & 31
+    rbound_id = worldid % ngeom_rbound if wp.static(ngeom_rbound > 1) else 0
     for g in range(tl, wp.static(ngeom), wp.static(TPB)):
       shx(1, g, geom_xpos_in[worldid, g])
+      shr(1, g, geom_rbound[rbound_id, g])
     if tl == 0:
       _bp_count(0, 0)
     _bp_syncthreads()
 
-    rbound_id = worldid % ngeom_rbound if wp.static(ngeom_rbound > 1) else 0
     npair_dyn = nxn_geom_pair.shape[0]  # (a runtime bound: no unrolling)
-    for k in range(0, npair_dyn, wp.static(TPB)):
-      e = k + tl
-      keep = int(0)
-      if e < npair_dyn:
-        keep = 1
-        if wp.static(SPHERE):
-          pid = nxn_pairid[e]
-          geom = nxn_geom_pair[e]
-          r1 = geom_rbound[rbound_id, geom[0]]
-          r2 = geom_rbound[rbound_id, geom[1]]
-          if pid[1] < 0 and r1 != 0.0 and r2 != 0.0:
-            em1 = float(0.0)
-            em2 = float(0.0)
-            if pid[0] >= 0:
-              pair_margin_id = worldid % npair_margin if wp.static(npair_margin > 1) else 0
-              pair_gap_id = worldid % npair_gap if wp.static(npair_gap > 1) else 0
-              em1 = pair_margin[pair_margin_id, pid[0]] + pair_gap[pair_gap_id, pid[0]]
-            else:
-              margin_id = worldid % ngeom_margin if wp.static(ngeom_margin > 1) else 0
-              gap_id = worldid % ngeom_gap if wp.static(ngeom_gap > 1) else 0
-              em1 = geom_margin[margin_id, geom[0]] + geom_gap[gap_id, geom[0]]
-              em2 = geom_margin[margin_id, geom[1]] + geom_gap[gap_id, geom[1]]
-            p1 = shx(0, geom[0], wp.vec3(0.0))
-            p2 = shx(0, geom[1], wp.vec3(0.0))
-            if not _sphere_filter(r1, r2, em1, em2, p1, p2):
-              keep = 0
-      bal = _bp_ballot(keep)
+    # two pairs per iteration: their load chains overlap
+    for k in range(0, npair_dyn, wp.static(2 * TPB)):
+      e0 = k + tl
+      e1 = e0 + wp.static(TPB)
+      i0 = wp.min(e0, npair_dyn - 1)
+      i1 = wp.min(e1, npair_dyn - 1)
+      pid0 = nxn_pairid[i0]
+      pid1 = nxn_pairid[i1]
+      geom0 = nxn_geom_pair[i0]
+      geom1_ = nxn_geom_pair[i1]
+      keep0 = pretest(geom_margin, geom_gap, pair_margin, pair_gap, worldid, pid0, geom0, e0 < npair_dyn)
+      keep1 = pretest(geom_margin, geom_gap, pair_margin, pair_gap, worldid, pid1, geom1_, e1 < npair_dyn)
+      bal0 = _bp_ballot(keep0)
+      bal1 = _bp_ballot(keep1)
       base = int(0)
-      if lane == 0 and bal != wp.uint32(0):
-        base = _bp_count(1, _bp_popc(bal))
+      if lane == 0 and (bal0 | bal1) != wp.uint32(0):
+        base = _bp_count(1, _bp_popc(bal0) + _bp_popc(bal1))
       base = _bp_shfl0(base)
-      if keep != 0:
-        shc(1, base + _bp_rank_below(bal, lane), e)
+      if keep0 != 0:
+        shc(1, base + _bp_rank_below(bal0, lane), e0)
+      if keep1 != 0:
+        shc(1, base + _bp_popc(bal0) + _bp_rank_below(bal1, lane), e1)
     _bp_syncthreads()
 
     ncand = _bp_count(2, 0)
