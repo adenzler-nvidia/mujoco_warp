@@ -2076,7 +2076,9 @@ def _impl_tail(m: types.Model, d: types.Data) -> bool:
   )
 
 
-def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None, worlds: wp.array | None = None):
+def solve_fused(
+  m: types.Model, d: types.Data, prof: wp.array | None = None, worlds: wp.array | None = None, order: bool = True
+):
   """Newton solve, one warp per world for the whole solve (see module docstring)."""
   if not supported(m, d):
     raise NotImplementedError("solve_fused: unsupported model or options")
@@ -2084,7 +2086,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None, wor
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   # heaviest worlds first only pays when the worlds take several waves of blocks
   waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
-  order = _order(d) if _ORDER and waves > 2.0 else None
+  order = _order(d) if order and _ORDER and waves > 2.0 else None
   from mujoco_warp._src import constraint  # noqa: PLC0415
 
   compact = constraint.contact_compact(m, d)

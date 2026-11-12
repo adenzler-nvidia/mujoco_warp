@@ -992,4 +992,5 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
     block_dim=32,
   )
   # the worlds it could not take (a conditional graph node: no launch when there are none)
-  wp.capture_if(any_fallback, on_true=lambda: solver_fused.solve_fused(m, d, worlds=fallback))
+  # (no world ordering there: a conditional body cannot allocate)
+  wp.capture_if(any_fallback, on_true=lambda: solver_fused.solve_fused(m, d, worlds=fallback, order=False))
