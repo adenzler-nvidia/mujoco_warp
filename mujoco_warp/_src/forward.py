@@ -3001,16 +3001,19 @@ def _tendon_velocity(
 
 # experiment (MJW_PRE_FUSED=1): actuator velocity, passive forces, actuation and qfrc_smooth in one
 # kernel per world (generated from the stage kernels' bodies by /tmp/agent/gen_pre.py)
-_PRE_FUSED = __import__("os").environ.get("MJW_PRE_FUSED") == "1"
-_PRE_MAXREG = int(__import__("os").environ.get("MJW_PRE_MAXREG", "0"))  # register cap (experiment)
+_PRE_FUSED = __import__("os").environ.get("MJW_PRE_FUSED", "1") == "1"
+_PRE_MAXREG = int(__import__("os").environ.get("MJW_PRE_MAXREG", "96"))  # register cap (experiment)
 _PRE_ABL = set(__import__("os").environ.get("MJW_PRE_ABL", "").split(","))  # stages compiled out (experiment)
 
 
 def pre_fused_supported(m: Model, d: Data) -> bool:
   dis = m.opt.disableflags
+  # one warp per world pays only when all worlds fit one wave (about 20 per SM at <= 96 registers):
+  # beyond that the separate per-element kernels hide latency better
   return (
     _PRE_FUSED
     and d.qvel.device.is_cuda
+    and d.nworld <= 20 * d.qvel.device.sm_count
     and m.nactuator > 0
     and not (dis & DisableBit.ACTUATION)
     and not ((dis & DisableBit.SPRING) and (dis & DisableBit.DAMPER))
