@@ -3957,8 +3957,8 @@ def _transmission(deterministic: bool = False):
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
 
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
+  @wp.func
+  def body(
     # Model:
     nv: int,
     body_parentid: wp.array[int],
@@ -3998,8 +3998,10 @@ def _transmission(deterministic: bool = False):
     moment_rowadr_out: wp.array2d[int],
     moment_colind_out: wp.array2d[int],
     actuator_moment_out: wp.array2d[float],
+    # In:
+    worldid: int,
+    actid: int,
   ):
-    worldid, actid = wp.tid()
     trntype = actuator_trntype[actid]
     actuator_gear_id = worldid % actuator_gear.shape[0]
     gear = actuator_gear[actuator_gear_id, actid]
@@ -4399,6 +4401,91 @@ def _transmission(deterministic: bool = False):
             da2 = dof_parentid[da2]
     else:
       wp.printf("unhandled transmission type %d\n", trntype)
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    nv: int,
+    body_parentid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    dof_bodyid: wp.array[int],
+    dof_parentid: wp.array[int],
+    site_bodyid: wp.array[int],
+    site_quat: wp.array2d[wp.quat],
+    ten_J_rownnz: wp.array[int],
+    ten_J_rowadr: wp.array[int],
+    ten_J_colind: wp.array[int],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_cranklength: wp.array2d[float],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    body_isdofancestor: wp.array2d[int],
+    # Data in:
+    qpos_in: wp.array2d[float],
+    xquat_in: wp.array2d[wp.quat],
+    site_xpos_in: wp.array2d[wp.vec3],
+    site_xquat_in: wp.array2d[wp.quat],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    ten_J_in: wp.array2d[float],
+    ten_length_in: wp.array2d[float],
+    # In:
+    moment_nnz: wp.array[int],
+    # Data out:
+    actuator_length_out: wp.array2d[float],
+    moment_rownnz_out: wp.array2d[int],
+    moment_rowadr_out: wp.array2d[int],
+    moment_colind_out: wp.array2d[int],
+    actuator_moment_out: wp.array2d[float],
+  ):
+    worldid, actid = wp.tid()
+    body(
+      nv,
+      body_parentid,
+      body_rootid,
+      body_weldid,
+      body_dofnum,
+      body_dofadr,
+      jnt_type,
+      jnt_qposadr,
+      jnt_dofadr,
+      dof_bodyid,
+      dof_parentid,
+      site_bodyid,
+      site_quat,
+      ten_J_rownnz,
+      ten_J_rowadr,
+      ten_J_colind,
+      actuator_trntype,
+      actuator_trnid,
+      actuator_cranklength,
+      actuator_gear,
+      body_isdofancestor,
+      qpos_in,
+      xquat_in,
+      site_xpos_in,
+      site_xquat_in,
+      subtree_com_in,
+      cdof_in,
+      ten_J_in,
+      ten_length_in,
+      moment_nnz,
+      actuator_length_out,
+      moment_rownnz_out,
+      moment_rowadr_out,
+      moment_colind_out,
+      actuator_moment_out,
+      worldid,
+      actid,
+    )
+
+  kernel.body = body
 
   return kernel
 

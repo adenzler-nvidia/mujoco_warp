@@ -5275,8 +5275,12 @@ def _eff_contact_force(max_dof: int, deterministic: bool = False):
 
 
 @event_scope
-def passive(m: Model, d: Data):
-  """Adds all passive forces."""
+def passive(m: Model, d: Data, skip_sum: bool = False):
+  """Adds all passive forces.
+
+  skip_sum: the gravity compensation and the sum into qfrc_passive are left to the caller (one merged
+  kernel, forward._merged_passive_launch).
+  """
   dsbl_spring = m.opt.disableflags & DisableBit.SPRING
   dsbl_damper = m.opt.disableflags & DisableBit.DAMPER
 
@@ -5519,7 +5523,7 @@ def passive(m: Model, d: Data):
     )
 
   gravity_enabled = not (m.opt.disableflags & DisableBit.GRAVITY)
-  if gravity_enabled:
+  if gravity_enabled and not skip_sum:
     wp.launch(
       _gravity_force,
       dim=(d.nworld, m.nv),
@@ -5646,22 +5650,23 @@ def passive(m: Model, d: Data):
       ],
     )
 
-  wp.launch(
-    _qfrc_passive_kernel(m.has_fluid, m.flg_adhesion, gravity_enabled),
-    dim=(d.nworld, m.nv),
-    inputs=[
-      m.jnt_actgravcomp,
-      m.dof_jntid,
-      d.qfrc_spring,
-      d.qfrc_damper,
-      d.qfrc_gravcomp,
-      d.qfrc_fluid,
-      d.qfrc_adhesion,
-    ],
-    outputs=[
-      d.qfrc_passive,
-    ],
-  )
+  if not skip_sum:
+    wp.launch(
+      _qfrc_passive_kernel(m.has_fluid, m.flg_adhesion, gravity_enabled),
+      dim=(d.nworld, m.nv),
+      inputs=[
+        m.jnt_actgravcomp,
+        m.dof_jntid,
+        d.qfrc_spring,
+        d.qfrc_damper,
+        d.qfrc_gravcomp,
+        d.qfrc_fluid,
+        d.qfrc_adhesion,
+      ],
+      outputs=[
+        d.qfrc_passive,
+      ],
+    )
 
   if m.callback.passive:
     m.callback.passive(m, d)

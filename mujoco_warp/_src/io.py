@@ -1727,6 +1727,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
   m._tri_madr = wp.array(m._tri_madr_host, dtype=int)  # (experiment, see above)
+  # experiment: whether a position-stage sensor reads actuator lengths (forward's merged transmission)
+  m._sensor_actpos = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_ACTUATORPOS))
   warp_util.mark_batched(m)
   return m
 
