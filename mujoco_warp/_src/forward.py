@@ -2626,7 +2626,7 @@ def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None):
 
 # experiment: implicitfast (qDeriv, M - h qDeriv, Cholesky solve, velocity and position update) in one
 # kernel per world, MJW_IMPL_FUSED=1
-_IMPL_FUSED = __import__("os").environ.get("MJW_IMPL_FUSED") == "1"
+_IMPL_FUSED = __import__("os").environ.get("MJW_IMPL_FUSED") != "0"
 
 
 def implicitfast_fused_supported(m: Model, d: Data) -> bool:
