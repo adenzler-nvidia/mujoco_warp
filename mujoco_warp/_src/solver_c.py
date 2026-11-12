@@ -27,6 +27,7 @@ import warp as wp
 
 from mujoco_warp._src import types
 from mujoco_warp._src.solver_fused import _ballot
+from mujoco_warp._src.solver_fused import _bit_rank
 from mujoco_warp._src.solver_fused import _clear_low
 from mujoco_warp._src.solver_fused import _clear_low32
 from mujoco_warp._src.solver_fused import _clock
@@ -72,6 +73,7 @@ _COPY_UNROLL = os.environ.get("MJW_C_COPY_UNROLL", "1") == "1"
 # the Hessian assembly inlined (MJW_C_HESS_INLINE=0: a separate function)
 _LINEINFO = os.environ.get("MJW_C_LINEINFO") == "1"
 _NCSH = int(os.environ.get("MJW_C_NCSH", "0"))  # contact records cached in shared memory per world
+_FACTOR_INLINE = False if os.environ.get("MJW_C_FACTOR_INLINE") == "0" else None
 _HESS_INLINE = False if os.environ.get("MJW_C_HESS_INLINE") == "0" else None
 
 PHASES = ["init", "constraint+grad", "assembly", "factor", "trisolve", "ls setup", "ls loop", "update"]
@@ -305,7 +307,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
         s += mget(Mg, w, trim(i, j)) * sV(0, off + j, 0.0)
       sV(1, out + i, s)
 
-  @wp.func
+  @wp.func(inline=_FACTOR_INLINE)
   def factor_solve(lane: int, nh: int) -> wp.vec4:
     """Factorizes H (in sL) in place and solves L L' x = grad: (x0, x1, id0, id1) of the lane."""
     id0 = float(1.0)
@@ -528,8 +530,10 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
           hpb[jj] = pq - pa * (pa + 1) // 2
         if wp.static(_HSTAGE):
           # the support's dofs once per group
-          for k in range(lane, nsup, 32):
-            sGd(1, k, _nth_bit64(mk, k))
+          for dd in range(lane, NV, 32):  # dof dd at its rank among the support's set bits
+            rk = _bit_rank(mk, dd)
+            if rk >= 0:
+              sGd(1, rk, dd)
         if wp.static(_HCHUNK > 1):
           # up to HCHUNK members at a time: their J and C J staged together (one load latency, one sync)
           while gm != wp.uint32(0):
