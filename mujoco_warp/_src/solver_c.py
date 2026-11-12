@@ -69,6 +69,7 @@ _MGLOBAL = os.environ.get("MJW_C_MGLOBAL") == "1"
 # assembly: the member's J and C J staged in shared memory (coalesced loads, no dof search per pair)
 _HSTAGE = os.environ.get("MJW_C_HSTAGE", "1") == "1"
 _HCHUNK = int(os.environ.get("MJW_C_HCHUNK", "4"))  # group members staged together (1: one at a time)
+_COPY_UNROLL = os.environ.get("MJW_C_COPY_UNROLL", "1") == "1"
 _HESS_INLINE = None if os.environ.get("MJW_C_HESS_INLINE") == "1" else False  # experiment: phases compiled out (results wrong)
 
 PHASES = ["init", "constraint+grad", "assembly", "factor", "trisolve", "ls setup", "ls loop", "update"]
@@ -99,6 +100,8 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
   vect1 = wp.types.vector(length=NT + 1, dtype=float)
   rowf = wp.types.vector(length=RT, dtype=float)
   HPAIRS = (HK * (HK + 1) // 2 + 31) // 32
+  NCOPY = (NTRI + 31) // 32
+  veccp = wp.types.vector(length=NCOPY, dtype=float)
   vecp = wp.types.vector(length=max(HPAIRS, 1), dtype=float)
   vecpi = wp.types.vector(length=max(HPAIRS, 1), dtype=int)
   # dof vectors: the Mp (line search, update) and J'f (forces .. gradient, outputs) never live together
@@ -418,8 +421,20 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
   ):
     # H = M + the quadratic rows: single-entry rows on the diagonal, contacts per support group
     t0 = _clock()
-    for e in range(lane, wp.static(0 if "hcopy" in STUB else NTRI), 32):
-      sL(1, e, mget(Mg, w, e))
+    if wp.static(_COPY_UNROLL):
+      # all loads first, then the stores (NablaEngine's L = M)
+      mv = veccp()
+      for k in range(wp.static(NCOPY)):
+        if wp.static(32 * k < NTRI):
+          if lane + 32 * k < NTRI:
+            mv[k] = mget(Mg, w, lane + 32 * k)
+      for k in range(wp.static(NCOPY)):
+        if wp.static(32 * k < NTRI):
+          if lane + 32 * k < NTRI:
+            sL(1, lane + 32 * k, mv[k])
+    else:
+      for e in range(lane, wp.static(0 if "hcopy" in STUB else NTRI), 32):
+        sL(1, e, mget(Mg, w, e))
     t0 = mark(prof_out, w, lane, 12, t0)
     for t in range(wp.static(0 if "hsing" in STUB else RT)):
       if 32 * t < nefc:
