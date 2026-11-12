@@ -2670,6 +2670,7 @@ def _implicitfast_fused(nv: int, actuation: bool, damper: bool):
     actuator_dampingpoly: wp.array2d[wp.vec2],
     actuator_gear: wp.array2d[wp.spatial_vector],
     M_elemid: wp.array2d[int],
+    tri_madr: wp.array[int],
     # Data in:
     M_in: wp.array2d[float],
     efc_Ma_in: wp.array2d[float],
@@ -2710,16 +2711,18 @@ def _implicitfast_fused(nv: int, actuation: bool, damper: bool):
 
     # A = M - h (qDeriv - damping derivative) on the sparsity of M
     for e in range(lane, NTRI, 32):
-      i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
-      if (i + 1) * (i + 2) // 2 <= e:
-        i += 1
-      j = e - i * (i + 1) // 2
-      madr = M_elemid[i, j]
+      madr = tri_madr[e]  # M address of packed entry e, -1: none; diagonal entries are flagged by -2 - madr
       av = float(0.0)
-      if madr >= 0:
+      if madr != -1:
+        diag = madr < -1
+        if diag:
+          madr = -2 - madr
         q = sL(0, e, 0.0)
         if wp.static(damper):
-          if i == j:
+          if diag:
+            i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
+            if (i + 1) * (i + 2) // 2 <= e:
+              i += 1
             damping, dpoly = util_misc.dof_damping_total(
               jnt_actuatorid,
               dof_jntid,
@@ -2751,6 +2754,11 @@ def _implicitfast_fused(nv: int, actuation: bool, damper: bool):
   return kernel
 
 
+def _tri_madr(m: Model) -> wp.array:
+  """M address of each packed lower-triangle entry (-1: none; diagonal: -2 - address), from put_model."""
+  return m._tri_madr
+
+
 def _implicitfast_fused_launch(m: Model, d: Data):
   actuation = m.nactuator > 0 and not (m.opt.disableflags & DisableBit.ACTUATION)
   damper = not (m.opt.disableflags & DisableBit.DAMPER)
@@ -2773,6 +2781,7 @@ def _implicitfast_fused_launch(m: Model, d: Data):
       m.actuator_dampingpoly,
       m.actuator_gear,
       m.M_elemid,
+      _tri_madr(m),
       d.M,
       d.efc.Ma,
       d.moment_rownnz,

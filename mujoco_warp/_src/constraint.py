@@ -4689,13 +4689,14 @@ def contact_compact(m: types.Model, d: types.Data):
   if m.opt.cone != types.ConeType.PYRAMIDAL or info[1] > 3 or m.nv > 64:
     return None
   key = id(d.contact.dist)
-  if key not in _COMPACT_BUF:
+  if key not in _COMPACT_BUF or _COMPACT_BUF[key][0] is not d.contact.dist:  # (ids of freed arrays are reused)
     _COMPACT_BUF[key] = (
+      d.contact.dist,
       wp.zeros((d.naconmax, 3, info[0]), dtype=float, device=d.contact.dist.device),
       wp.zeros(d.naconmax, dtype=wp.uint64, device=d.contact.dist.device),
       wp.zeros((d.naconmax, info[0]), dtype=int, device=d.contact.dist.device),
     )
-  return _COMPACT_BUF[key]
+  return _COMPACT_BUF[key][1:]
 
 
 def hand_slots(d: types.Data) -> int:
@@ -4712,16 +4713,17 @@ def contact_hand(m: types.Model, d: types.Data):
   if not hand_mode(m, d)[0]:
     return None
   key = id(d.contact.dist)
-  if key not in _HAND_BUF:
+  if key not in _HAND_BUF or _HAND_BUF[key][0] is not d.contact.dist:
     k = _CONTACT_K[id(m.body_tree)][0]
     dev = d.contact.dist.device
     _HAND_BUF[key] = (
+      d.contact.dist,
       wp.zeros(d.nworld, dtype=int, device=dev),
       wp.zeros((d.nworld, HAND_NCS), dtype=wp.vec4, device=dev),
       wp.zeros((d.nworld, HAND_NCS), dtype=wp.uint64, device=dev),
       wp.zeros((d.nworld, HAND_NCS * 3 * k), dtype=float, device=dev),
     )
-  return _HAND_BUF[key]
+  return _HAND_BUF[key][1:]
 
 
 @wp.func_native("return __shfl_xor_sync(0xffu << (threadIdx.x & 24), v, off, 8);")

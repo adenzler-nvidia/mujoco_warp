@@ -2100,9 +2100,9 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
 
     impl_vel = derivative.actuator_vel_deriv(m, d) if impl_act else None
     key = id(d.qvel)
-    if key not in _TAIL_BUF:
-      _TAIL_BUF[key] = (wp.empty_like(d.qvel), wp.empty_like(d.qpos))
-    qnext = _TAIL_BUF[key]
+    if key not in _TAIL_BUF or _TAIL_BUF[key][0] is not d.qvel:  # (ids of freed arrays are reused)
+      _TAIL_BUF[key] = (d.qvel, wp.empty_like(d.qvel), wp.empty_like(d.qpos))
+    qnext = _TAIL_BUF[key][1:]
   _TAIL_RESULT = qnext if tail else None
   kernel = _solve_fused(
     nv,

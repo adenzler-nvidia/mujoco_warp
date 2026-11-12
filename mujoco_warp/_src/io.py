@@ -1364,6 +1364,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       M_elemid[i, col] = madr
       M_hinit_i[madr] = i
   m.M_elemid = M_elemid
+  # experiment: M address per packed lower-triangle entry for the fused implicitfast (-1: none;
+  # diagonal: -2 - address); keyed by the device M_elemid in forward._TRI_MADR at put time
+  _tri = [
+    (-1 if M_elemid[i, j] < 0 else (-2 - int(M_elemid[i, j]) if i == j else int(M_elemid[i, j])))
+    for i in range(mjm.nv)
+    for j in range(i + 1)
+  ]
+  m._tri_madr_host = np.array(_tri or [-1], dtype=np.int32)
   m.M_hinit_i = M_hinit_i
 
   # Precompute per-block gather indices for the dense-block densify (tile_load_indexed). For each
@@ -1718,6 +1726,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       batch_size = batch_sizes.get(f.name, 1)
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
+  m._tri_madr = wp.array(m._tri_madr_host, dtype=int)  # (experiment, see above)
   warp_util.mark_batched(m)
   return m
 
