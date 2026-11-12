@@ -70,7 +70,8 @@ _HSTAGE = os.environ.get("MJW_C_HSTAGE", "1") == "1"
 _HCHUNK = int(os.environ.get("MJW_C_HCHUNK", "1"))  # group members staged together (1: one at a time)
 _COPY_UNROLL = os.environ.get("MJW_C_COPY_UNROLL", "1") == "1"
 # the Hessian assembly inlined (MJW_C_HESS_INLINE=0: a separate function)
-_NCSH = int(os.environ.get("MJW_C_NCSH", "10"))  # contact records cached in shared memory per world
+_LINEINFO = os.environ.get("MJW_C_LINEINFO") == "1"
+_NCSH = int(os.environ.get("MJW_C_NCSH", "0"))  # contact records cached in shared memory per world
 _HESS_INLINE = False if os.environ.get("MJW_C_HESS_INLINE") == "0" else None
 
 PHASES = ["init", "constraint+grad", "assembly", "factor", "trisolve", "ls setup", "ls loop", "update"]
@@ -635,7 +636,12 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
         _syncwarp()
     t0 = mark(prof_out, w, lane, 15, t0)
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=_MAXREG or None)
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"fast_math": True, "lineinfo": _LINEINFO},
+    cuda_max_registers=_MAXREG or None,
+  )
   def kernel(
     # Model:
     opt_tolerance: wp.array[float],
