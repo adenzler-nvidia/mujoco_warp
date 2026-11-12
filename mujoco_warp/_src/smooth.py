@@ -499,7 +499,9 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
   O_CDOF = O_CRB + 10 * nbody
   O_XANC = O_CDOF + 6 * NV
   O_XAX = O_XANC + 3 * NJNT
-  NSH = O_XAX + 3 * NJNT if with_com else 1
+  # F_i = crb cdof_i for M: in the (then dead) cinert scratch if it fits
+  O_F = O_CIN if 6 * NV <= 10 * nbody else O_XAX + 3 * NJNT
+  NSH = (max(O_XAX + 3 * NJNT, O_F + 6 * NV) if _M_ELEM else O_XAX + 3 * NJNT) if with_com else 1
 
   @wp.func_native(f"__shared__ float buf[{NSH}]; if (op == 1) buf[i] = v; return buf[i];")
   def sh(op: int, i: int, v: float) -> float: ...
@@ -894,12 +896,12 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
       syncwarp()
       # M (as _M)
       if wp.static(_M_ELEM):
-        # F_i = crb cdof_i per dof (into the dead cinert scratch) and the diagonal, then the other
+        # F_i = crb cdof_i per dof and the diagonal, then the other
         # entries one per lane: M_ij = cdof_j . F_i (balanced, coalesced stores)
         for dofid in range(lane, wp.static(nv), 32):
           cdof = sh6(O_CDOF + 6 * dofid)
           buf = math.inert_vec(sh10(O_CRB + 10 * dof_bodyid[dofid]), cdof)
-          sh6w(O_CIN + 6 * dofid, buf)
+          sh6w(O_F + 6 * dofid, buf)
           M_out[worldid, M_rowadr[dofid] + M_rownnz[dofid] - 1] = util_misc.dof_armature_total(
             jnt_actuatorid,
             dof_jntid,
@@ -916,7 +918,7 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
           mi = M_hinit_i[madr]
           mj = M_colind[madr]
           if mj != mi:
-            M_out[worldid, madr] = wp.dot(sh6(O_CDOF + 6 * mj), sh6(O_CIN + 6 * mi))
+            M_out[worldid, madr] = wp.dot(sh6(O_CDOF + 6 * mj), sh6(O_F + 6 * mi))
       for dofid in range(lane, wp.static(0 if _M_ELEM else nv), 32):
         rowadr = M_rowadr[dofid]
         madr_ij = rowadr + M_rownnz[dofid] - 1
