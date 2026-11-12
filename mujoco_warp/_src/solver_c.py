@@ -60,6 +60,7 @@ _LINEARPOS = int(types.ConstraintState.LINEARPOS.value)
 _C = os.environ.get("MJW_SOLVER_C") == "1"
 NR_MAX = int(os.environ.get("MJW_C_NR", "128"))  # rows in shared memory
 _MAXREG = int(os.environ.get("MJW_C_MAXREG", "0"))
+_ORDER = os.environ.get("MJW_C_ORDER", "1") == "1"
 _LS_MAX = 40
 STUB = set(os.environ.get("MJW_C_STUB", "").split(","))
 # the Hessian assembly not inlined: its registers stay out of the Newton loop's allocation
@@ -544,9 +545,12 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     fallback_out: wp.array[int],
     any_fallback_out: wp.array[int],
     prof_out: wp.array2d[wp.int64],
+    order_in: wp.array[int],
   ):
     w, lane = wp.tid()
     lane = _lane_id()
+    if order_in:
+      w = order_in[w]
     t_start = _clock()
     t0 = t_start
     nefc = _uni_int(wp.min(nefc_in[w], NJ), wp.static(NJ.bit_length()))
@@ -960,6 +964,9 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   nr = min(NR_MAX, (njmax + 31) // 32 * 32)
   hk = hand[3].shape[1] // (3 * constraint.HAND_NCS)
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
+  # heaviest worlds first when they take several waves (solver_fused._order)
+  waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
+  order = solver_fused._order(d) if _ORDER and waves > 2.0 else None
   kernel = _solve_c(m.nv, njmax, nr, hk, constraint.HAND_NCS, warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None)
   wp.launch_tiled(
     kernel,
@@ -988,7 +995,18 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       d.qacc_warmstart,
       d.qacc_smooth,
     ],
-    outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, fallback, any_fallback, prof],
+    outputs=[
+      d.qacc,
+      d.efc.Ma,
+      d.efc.force,
+      d.efc.state,
+      d.qfrc_constraint,
+      d.solver_niter,
+      fallback,
+      any_fallback,
+      prof,
+      order,
+    ],
     block_dim=32,
   )
   # the worlds it could not take (a conditional graph node: no launch when there are none)
