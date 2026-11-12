@@ -68,6 +68,7 @@ STUB = set(os.environ.get("MJW_C_STUB", "").split(","))
 _MGLOBAL = os.environ.get("MJW_C_MGLOBAL") == "1"
 # assembly: the member's J and C J staged in shared memory (coalesced loads, no dof search per pair)
 _HSTAGE = os.environ.get("MJW_C_HSTAGE", "1") == "1"
+_HCHUNK = int(os.environ.get("MJW_C_HCHUNK", "4"))  # group members staged together (1: one at a time)
 _HESS_INLINE = None if os.environ.get("MJW_C_HESS_INLINE") == "1" else False  # experiment: phases compiled out (results wrong)
 
 PHASES = ["init", "constraint+grad", "assembly", "factor", "trisolve", "ls setup", "ls loop", "update"]
@@ -147,7 +148,9 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
   @wp.func_native(f"__shared__ unsigned char buf[{NR}]; if (op == 1) buf[i] = (unsigned char)v; return buf[i];")
   def sDof(op: int, i: int, v: int) -> int: ...  # single-entry rows: the dof
 
-  @wp.func_native(f"__shared__ float buf[{6 * HK if _HSTAGE else 1}]; if (op == 1) buf[i] = v; return buf[i];")
+  @wp.func_native(
+    f"__shared__ float buf[{6 * HK * max(_HCHUNK, 1) if _HSTAGE else 1}]; if (op == 1) buf[i] = v; return buf[i];"
+  )
   def sGJ(op: int, i: int, v: float) -> float: ...  # assembly: a contact's frame rows J and G = C J
 
   @wp.func_native(
@@ -496,51 +499,102 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
           # the support's dofs once per group
           for k in range(lane, nsup, 32):
             sGd(1, k, _nth_bit64(mk, k))
-        while gm != wp.uint32(0):
-          ci = _ffs(gm)
-          gm = _clear_low32(gm)
-          q0 = _shfl_f(k0, ci)
-          q1 = _shfl_f(k1, ci)
-          q2 = _shfl_f(k2, ci)
-          q3 = _shfl_f(k3, ci)
-          q4 = _shfl_f(k4, ci)
-          jb = 3 * (hc0 + ci) * HK
-          if wp.static(_HSTAGE):
-            # the member's frame rows J (coalesced) and G = C J into shared memory, then the pairs
+        if wp.static(_HCHUNK > 1):
+          # up to HCHUNK members at a time: their J and C J staged together (one load latency, one sync)
+          while gm != wp.uint32(0):
+            # the next chunk: lane k < 32 of the chunk's lanes; members by their lane in the contact block
+            chunk = wp.uint32(0)
+            for _cj in range(wp.static(_HCHUNK)):
+              if gm != wp.uint32(0):
+                chunk = chunk | (gm & (~gm + wp.uint32(1)))
+                gm = _clear_low32(gm)
+            nmem = _popc(chunk)
             _syncwarp()
-            for k in range(lane, nsup, 32):
-              jn = ldhj(hJ_in, w, jb + k)
-              j1 = ldhj(hJ_in, w, jb + HK + k)
-              j2 = ldhj(hJ_in, w, jb + 2 * HK + k)
-              sGJ(1, k, jn)
-              sGJ(1, HK + k, j1)
-              sGJ(1, 2 * HK + k, j2)
-              sGJ(1, 3 * HK + k, q0 * jn + q1 * j1 + q3 * j2)
-              sGJ(1, 4 * HK + k, q1 * jn + q2 * j1)
-              sGJ(1, 5 * HK + k, q3 * jn + q4 * j2)
+            # one pass: lane q -> (member, support position); the member's coefficients by shuffle (every
+            # lane takes part in each shuffle: uniform trip count)
+            for qb in range(0, nmem * nsup, 32):
+              q = qb + lane
+              mi = q // wp.max(nsup, 1)
+              k = q - mi * nsup
+              cm = chunk
+              for _sk in range(wp.min(mi, wp.static(_HCHUNK))):
+                cm = _clear_low32(cm)
+              ci = _ffs(cm) & 31
+              q0 = _shfl_f(k0, ci)
+              q1 = _shfl_f(k1, ci)
+              q2 = _shfl_f(k2, ci)
+              q3 = _shfl_f(k3, ci)
+              q4 = _shfl_f(k4, ci)
+              if q < nmem * nsup:
+                jb = 3 * (hc0 + ci) * HK
+                jn = ldhj(hJ_in, w, jb + k)
+                j1 = ldhj(hJ_in, w, jb + HK + k)
+                j2 = ldhj(hJ_in, w, jb + 2 * HK + k)
+                ob = mi * 6 * HK
+                sGJ(1, ob + k, jn)
+                sGJ(1, ob + HK + k, j1)
+                sGJ(1, ob + 2 * HK + k, j2)
+                sGJ(1, ob + 3 * HK + k, q0 * jn + q1 * j1 + q3 * j2)
+                sGJ(1, ob + 4 * HK + k, q1 * jn + q2 * j1)
+                sGJ(1, ob + 5 * HK + k, q3 * jn + q4 * j2)
             _syncwarp()
-            for jj in range(wp.static(HPAIRS)):
-              if lane + 32 * jj < npairs:
-                pa = hpa[jj]
-                pb = hpb[jj]
-                hv[jj] = hv[jj] + (
-                  sGJ(0, pa, 0.0) * sGJ(0, 3 * HK + pb, 0.0)
-                  + sGJ(0, HK + pa, 0.0) * sGJ(0, 4 * HK + pb, 0.0)
-                  + sGJ(0, 2 * HK + pa, 0.0) * sGJ(0, 5 * HK + pb, 0.0)
-                )
-          else:
-            for jj in range(wp.static(HPAIRS)):
-              if lane + 32 * jj < npairs:
-                pa = hpa[jj]
-                pb = hpb[jj]
-                jnb = ldhj(hJ_in, w, jb + pb)
-                j1b = ldhj(hJ_in, w, jb + HK + pb)
-                j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
-                hv[jj] = hv[jj] + (
-                  ldhj(hJ_in, w, jb + pa) * (q0 * jnb + q1 * j1b + q3 * j2b)
-                  + ldhj(hJ_in, w, jb + HK + pa) * (q1 * jnb + q2 * j1b)
-                  + ldhj(hJ_in, w, jb + 2 * HK + pa) * (q3 * jnb + q4 * j2b)
-                )
+            for mi in range(nmem):
+              ob = mi * 6 * HK
+              for jj in range(wp.static(HPAIRS)):
+                if lane + 32 * jj < npairs:
+                  pa = hpa[jj]
+                  pb = hpb[jj]
+                  hv[jj] = hv[jj] + (
+                    sGJ(0, ob + pa, 0.0) * sGJ(0, ob + 3 * HK + pb, 0.0)
+                    + sGJ(0, ob + HK + pa, 0.0) * sGJ(0, ob + 4 * HK + pb, 0.0)
+                    + sGJ(0, ob + 2 * HK + pa, 0.0) * sGJ(0, ob + 5 * HK + pb, 0.0)
+                  )
+        else:
+          while gm != wp.uint32(0):
+            ci = _ffs(gm)
+            gm = _clear_low32(gm)
+            q0 = _shfl_f(k0, ci)
+            q1 = _shfl_f(k1, ci)
+            q2 = _shfl_f(k2, ci)
+            q3 = _shfl_f(k3, ci)
+            q4 = _shfl_f(k4, ci)
+            jb = 3 * (hc0 + ci) * HK
+            if wp.static(_HSTAGE):
+              # the member's frame rows J (coalesced) and G = C J into shared memory, then the pairs
+              _syncwarp()
+              for k in range(lane, nsup, 32):
+                jn = ldhj(hJ_in, w, jb + k)
+                j1 = ldhj(hJ_in, w, jb + HK + k)
+                j2 = ldhj(hJ_in, w, jb + 2 * HK + k)
+                sGJ(1, k, jn)
+                sGJ(1, HK + k, j1)
+                sGJ(1, 2 * HK + k, j2)
+                sGJ(1, 3 * HK + k, q0 * jn + q1 * j1 + q3 * j2)
+                sGJ(1, 4 * HK + k, q1 * jn + q2 * j1)
+                sGJ(1, 5 * HK + k, q3 * jn + q4 * j2)
+              _syncwarp()
+              for jj in range(wp.static(HPAIRS)):
+                if lane + 32 * jj < npairs:
+                  pa = hpa[jj]
+                  pb = hpb[jj]
+                  hv[jj] = hv[jj] + (
+                    sGJ(0, pa, 0.0) * sGJ(0, 3 * HK + pb, 0.0)
+                    + sGJ(0, HK + pa, 0.0) * sGJ(0, 4 * HK + pb, 0.0)
+                    + sGJ(0, 2 * HK + pa, 0.0) * sGJ(0, 5 * HK + pb, 0.0)
+                  )
+            else:
+              for jj in range(wp.static(HPAIRS)):
+                if lane + 32 * jj < npairs:
+                  pa = hpa[jj]
+                  pb = hpb[jj]
+                  jnb = ldhj(hJ_in, w, jb + pb)
+                  j1b = ldhj(hJ_in, w, jb + HK + pb)
+                  j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
+                  hv[jj] = hv[jj] + (
+                    ldhj(hJ_in, w, jb + pa) * (q0 * jnb + q1 * j1b + q3 * j2b)
+                    + ldhj(hJ_in, w, jb + HK + pa) * (q1 * jnb + q2 * j1b)
+                    + ldhj(hJ_in, w, jb + 2 * HK + pa) * (q3 * jnb + q4 * j2b)
+                  )
         for jj in range(wp.static(HPAIRS)):
           if lane + 32 * jj < npairs:
             if wp.static(_HSTAGE):
