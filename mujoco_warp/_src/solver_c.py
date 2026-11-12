@@ -70,6 +70,7 @@ _HSTAGE = os.environ.get("MJW_C_HSTAGE", "1") == "1"
 _HCHUNK = int(os.environ.get("MJW_C_HCHUNK", "1"))  # group members staged together (1: one at a time)
 _COPY_UNROLL = os.environ.get("MJW_C_COPY_UNROLL", "1") == "1"
 # the Hessian assembly inlined (MJW_C_HESS_INLINE=0: a separate function)
+_NCSH = int(os.environ.get("MJW_C_NCSH", "10"))  # contact records cached in shared memory per world
 _HESS_INLINE = False if os.environ.get("MJW_C_HESS_INLINE") == "0" else None
 
 PHASES = ["init", "constraint+grad", "assembly", "factor", "trisolve", "ls setup", "ls loop", "update"]
@@ -88,6 +89,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
   RT = NR // 32
   HK = hk
   NCS = ncs
+  NCSH = _NCSH
   PROF = prof
   NTRI = NV * (NV + 1) // 2
   NH = min(NV, 32)
@@ -186,6 +188,19 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
   @wp.func_native(f"return ((const float*)a.data)[(long long)w * {NCS * 3 * HK} + i];")
   def ldhj(a: wp.array2d[float], w: int, i: int) -> float: ...
 
+  # the world's first NCSH contact records in shared memory (staged at init), the others from global
+  NSH = NCSH * 3 * HK
+
+  @wp.func_native(f"__shared__ float buf[{max(NSH, 1)}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sHJ(op: int, i: int, v: float) -> float: ...
+
+  @wp.func
+  def hj(a: wp.array2d[float], w: int, i: int) -> float:
+    if wp.static(NSH > 0):
+      if i < NSH:
+        return sHJ(0, i, 0.0)
+    return ldhj(a, w, i)
+
   @wp.func
   def tri(i: int, j: int) -> int:
     return i * (i + 1) // 2 + j
@@ -262,9 +277,9 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
       for k in range(_popc64(mk)):
         v = sV(0, off + _low_bit(mk), 0.0)
         mk = _clear_low(mk)
-        un += ldhj(hJ_in, w, jb + k) * v
-        u1 += ldhj(hJ_in, w, jb + HK + k) * v
-        u2 += ldhj(hJ_in, w, jb + 2 * HK + k) * v
+        un += hj(hJ_in, w, jb + k) * v
+        u1 += hj(hJ_in, w, jb + HK + k) * v
+        u2 += hj(hJ_in, w, jb + 2 * HK + k) * v
       r0 = int(meta[0])
       nr = int(meta[1])
       u1 *= meta[2]
@@ -542,9 +557,9 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
               q4 = _shfl_f(k4, ci)
               if q < nmem * nsup:
                 jb = 3 * (hc0 + ci) * HK
-                jn = ldhj(hJ_in, w, jb + k)
-                j1 = ldhj(hJ_in, w, jb + HK + k)
-                j2 = ldhj(hJ_in, w, jb + 2 * HK + k)
+                jn = hj(hJ_in, w, jb + k)
+                j1 = hj(hJ_in, w, jb + HK + k)
+                j2 = hj(hJ_in, w, jb + 2 * HK + k)
                 ob = mi * 6 * HK
                 sGJ(1, ob + k, jn)
                 sGJ(1, ob + HK + k, j1)
@@ -578,9 +593,9 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
               # the member's frame rows J (coalesced) and G = C J into shared memory, then the pairs
               _syncwarp()
               for k in range(lane, wp.static(0 if "gstage" in STUB else 1) * nsup, 32):
-                jn = ldhj(hJ_in, w, jb + k)
-                j1 = ldhj(hJ_in, w, jb + HK + k)
-                j2 = ldhj(hJ_in, w, jb + 2 * HK + k)
+                jn = hj(hJ_in, w, jb + k)
+                j1 = hj(hJ_in, w, jb + HK + k)
+                j2 = hj(hJ_in, w, jb + 2 * HK + k)
                 sGJ(1, k, jn)
                 sGJ(1, HK + k, j1)
                 sGJ(1, 2 * HK + k, j2)
@@ -602,13 +617,13 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
                 if lane + 32 * jj < npairs:
                   pa = hpa[jj]
                   pb = hpb[jj]
-                  jnb = ldhj(hJ_in, w, jb + pb)
-                  j1b = ldhj(hJ_in, w, jb + HK + pb)
-                  j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
+                  jnb = hj(hJ_in, w, jb + pb)
+                  j1b = hj(hJ_in, w, jb + HK + pb)
+                  j2b = hj(hJ_in, w, jb + 2 * HK + pb)
                   hv[jj] = hv[jj] + (
-                    ldhj(hJ_in, w, jb + pa) * (q0 * jnb + q1 * j1b + q3 * j2b)
-                    + ldhj(hJ_in, w, jb + HK + pa) * (q1 * jnb + q2 * j1b)
-                    + ldhj(hJ_in, w, jb + 2 * HK + pa) * (q3 * jnb + q4 * j2b)
+                    hj(hJ_in, w, jb + pa) * (q0 * jnb + q1 * j1b + q3 * j2b)
+                    + hj(hJ_in, w, jb + HK + pa) * (q1 * jnb + q2 * j1b)
+                    + hj(hJ_in, w, jb + 2 * HK + pa) * (q3 * jnb + q4 * j2b)
                   )
         for jj in range(wp.static(0 if "grmw" in STUB else HPAIRS)):
           if lane + 32 * jj < npairs:
@@ -727,6 +742,8 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
           q = qacc_smooth_in[w, i]
       sV(1, V_QACC + i, q)
       sV(1, V_QSM + i, qfrc_smooth_in[w, i])
+    for i in range(lane, wp.min(ncw, wp.static(NCSH)) * 3 * HK, 32):
+      sHJ(1, i, ldhj(hJ_in, w, i))
     _syncwarp()
     matvec(Mg, w, lane, nv, V_QACC, V_MA)
     rows_jv(lane, w, nefc, ncw, V_QACC, hmeta_in, hmask_in, hJ_in)
@@ -814,7 +831,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
           if (lo >> wp.uint32(lane)) & wp.uint32(1):
             kk = _rank_below(lo, lane)
             jb = (c0 + i) * 3 * HK + kk
-            acc0 += h0 * ldhj(hJ_in, w, jb) + h1 * ldhj(hJ_in, w, jb + HK) + h2 * ldhj(hJ_in, w, jb + 2 * HK)
+            acc0 += h0 * hj(hJ_in, w, jb) + h1 * hj(hJ_in, w, jb + HK) + h2 * hj(hJ_in, w, jb + 2 * HK)
         if wp.static(NV > 32):
           hb = _ballot(int(ghi != wp.uint32(0)))
           while hb != wp.uint32(0):
@@ -828,7 +845,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
             if (hi >> wp.uint32(lane)) & wp.uint32(1):
               kk = _popc(lo) + _rank_below(hi, lane)
               jb = (c0 + i) * 3 * HK + kk
-              acc1 += h0 * ldhj(hJ_in, w, jb) + h1 * ldhj(hJ_in, w, jb + HK) + h2 * ldhj(hJ_in, w, jb + 2 * HK)
+              acc1 += h0 * hj(hJ_in, w, jb) + h1 * hj(hJ_in, w, jb + HK) + h2 * hj(hJ_in, w, jb + 2 * HK)
       gd = float(0.0)
       if i0 < NV:
         jtf = sV(0, V_JTF + i0, 0.0) + acc0
