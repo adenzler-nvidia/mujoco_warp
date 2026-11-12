@@ -2719,31 +2719,29 @@ def _implicitfast_fused(nv: int, actuation: bool, damper: bool):
       madr = tri_madr[e]  # M address of packed entry e, -1: none; diagonal entries are flagged by -2 - madr
       av = float(0.0)
       if madr != -1:
-        diag = madr < -1
-        if diag:
+        if madr < -1:
           madr = -2 - madr
-        q = sL(0, e, 0.0)
-        if wp.static(damper):
-          if diag:
-            i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
-            if (i + 1) * (i + 2) // 2 <= e:
-              i += 1
-            damping, dpoly = util_misc.dof_damping_total(
-              jnt_actuatorid,
-              dof_jntid,
-              dof_damping,
-              dof_dampingpoly,
-              actuator_trntype,
-              actuator_trnid,
-              actuator_damping,
-              actuator_dampingpoly,
-              actuator_gear,
-              w,
-              i,
-            )
-            q -= util_misc._poly_force_deriv(damping, dpoly, qvel[w, i], 1)
-        av = M_in[w, madr] - dt * q
+        av = M_in[w, madr] - dt * sL(0, e, 0.0)
       sL(1, e, av)
+    if wp.static(damper):
+      # the damping derivative on the diagonal, one dof per lane (a dependent chain of loads each)
+      solver_fused._syncwarp()
+      for i in range(lane, NV, 32):
+        damping, dpoly = util_misc.dof_damping_total(
+          jnt_actuatorid,
+          dof_jntid,
+          dof_damping,
+          dof_dampingpoly,
+          actuator_trntype,
+          actuator_trnid,
+          actuator_damping,
+          actuator_dampingpoly,
+          actuator_gear,
+          w,
+          i,
+        )
+        e = tri(i, i)
+        sL(1, e, sL(0, e, 0.0) + dt * util_misc._poly_force_deriv(damping, dpoly, qvel[w, i], 1))
     for i in range(lane, NV, 32):
       sy(1, i, efc_Ma_in[w, i])
     solver_fused._syncwarp()
