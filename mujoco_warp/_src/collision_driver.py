@@ -1022,6 +1022,193 @@ def _nxn_broadphase(
   return kernel
 
 
+# experiment: per-world nxn broadphase (MJW_BP_WORLD=0: one thread per (world, pair))
+_BP_WORLD = __import__("os").environ.get("MJW_BP_WORLD", "1") == "1"
+_BP_WORLD_WARPS = 4  # worlds (warps) per block
+_BP_WORLD_MAXGEOM = 256
+
+
+@wp.func_native("return __ballot_sync(0xffffffffu, p);")
+def _bp_ballot(p: int) -> wp.uint32: ...
+
+
+@wp.func_native("return __popc(x & ((1u << lane) - 1u));")
+def _bp_rank_below(x: wp.uint32, lane: int) -> int: ...
+
+
+@wp.func_native("return __popc(x);")
+def _bp_popc(x: wp.uint32) -> int: ...
+
+
+@wp.func_native("__syncwarp();")
+def _bp_syncwarp(): ...
+
+
+@wp.func_native("return threadIdx.x >> 5;")
+def _bp_warp_in_block() -> int: ...
+
+
+def nxn_broadphase_world_supported(m: Model, d: Data, enable_sleep: bool) -> bool:
+  return (
+    _BP_WORLD
+    and d.geom_xpos.device.is_cuda
+    and not enable_sleep
+    and m.ngeom <= _BP_WORLD_MAXGEOM
+    and m.nxn_geom_pair_filtered.shape[0] > 0
+  )
+
+
+@cache_kernel
+def _nxn_broadphase_world(
+  opt_broadphase_filter: int,
+  ngeom_aabb: int,
+  ngeom_rbound: int,
+  ngeom_margin: int,
+  ngeom_gap: int,
+  npair_margin: int,
+  npair_gap: int,
+  ngeom_dataid: int,
+  ngeom: int,
+  npair: int,
+):
+  """One warp per world: the sphere test (as _broadphase_filter's) from shared memory, then the full filter.
+
+  Every pair gets the sphere test with the geom positions in shared memory; the survivors are compacted and
+  get the full filter one per lane.
+  """
+  NW = _BP_WORLD_WARPS
+  # (outside the kernel: wp.static(...)(...) in a dynamic loop fails to parse in Warp 1.18)
+  bp_filter = _broadphase_filter(
+    opt_broadphase_filter, ngeom_aabb, ngeom_rbound, ngeom_margin, ngeom_gap, npair_margin, npair_gap
+  )
+  SPHERE = bool(opt_broadphase_filter & BroadphaseFilter.SPHERE)
+
+  @wp.func_native(
+    f"__shared__ float buf[{NW * 3 * ngeom}]; int o = 3 * i; if (op == 1) {{ buf[o] = v[0]; buf[o + 1] = v[1]; "
+    "buf[o + 2] = v[2]; } return wp::vec3(buf[o], buf[o + 1], buf[o + 2]);"
+  )
+  def shx(op: int, i: int, v: wp.vec3) -> wp.vec3: ...
+
+  @wp.func_native(f"__shared__ int buf[{NW * npair}]; if (op == 1) buf[i] = v; return buf[i];")
+  def shc(op: int, i: int, v: int) -> int: ...
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    geom_type: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_aabb: wp.array3d[wp.vec3],
+    geom_rbound: wp.array2d[float],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    nxn_geom_pair: wp.array[wp.vec2i],
+    nxn_pairid: wp.array[wp.vec2i],
+    # Data in:
+    nworld_in: int,
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    naconmax_in: int,
+    # Data out:
+    ncollision_out: wp.array[int],
+    # Out:
+    collision_pair_out: wp.array[wp.vec2i],
+    collision_pairid_out: wp.array[wp.vec2i],
+    collision_worldid_out: wp.array[int],
+  ):
+    t = wp.tid()
+    worldid = t // 32
+    lane = t - 32 * worldid
+    if worldid >= nworld_in:
+      return
+    wb = _bp_warp_in_block()
+    for g in range(lane, wp.static(ngeom), 32):
+      shx(1, wb * wp.static(ngeom) + g, geom_xpos_in[worldid, g])
+    _bp_syncwarp()
+
+    rbound_id = worldid % ngeom_rbound if wp.static(ngeom_rbound > 1) else 0
+    ncand = int(0)
+    for k in range(0, wp.static(npair), 32):
+      e = k + lane
+      keep = int(0)
+      if e < wp.static(npair):
+        keep = 1
+        if wp.static(SPHERE):
+          pid = nxn_pairid[e]
+          geom = nxn_geom_pair[e]
+          r1 = geom_rbound[rbound_id, geom[0]]
+          r2 = geom_rbound[rbound_id, geom[1]]
+          if pid[1] < 0 and r1 != 0.0 and r2 != 0.0:
+            em1 = float(0.0)
+            em2 = float(0.0)
+            if pid[0] >= 0:
+              pair_margin_id = worldid % npair_margin if wp.static(npair_margin > 1) else 0
+              pair_gap_id = worldid % npair_gap if wp.static(npair_gap > 1) else 0
+              em1 = pair_margin[pair_margin_id, pid[0]] + pair_gap[pair_gap_id, pid[0]]
+            else:
+              margin_id = worldid % ngeom_margin if wp.static(ngeom_margin > 1) else 0
+              gap_id = worldid % ngeom_gap if wp.static(ngeom_gap > 1) else 0
+              em1 = geom_margin[margin_id, geom[0]] + geom_gap[gap_id, geom[0]]
+              em2 = geom_margin[margin_id, geom[1]] + geom_gap[gap_id, geom[1]]
+            p1 = shx(0, wb * wp.static(ngeom) + geom[0], wp.vec3(0.0))
+            p2 = shx(0, wb * wp.static(ngeom) + geom[1], wp.vec3(0.0))
+            if not _sphere_filter(r1, r2, em1, em2, p1, p2):
+              keep = 0
+      bal = _bp_ballot(keep)
+      if keep != 0:
+        shc(1, wb * wp.static(npair) + ncand + _bp_rank_below(bal, lane), e)
+      ncand += _bp_popc(bal)
+    _bp_syncwarp()
+
+    for c in range(lane, ncand, 32):
+      elementid = shc(0, wb * wp.static(npair) + c, 0)
+      geom = nxn_geom_pair[elementid]
+      geom1 = geom[0]
+      geom2 = geom[1]
+      type1 = geom_type[geom1]
+      type2 = geom_type[geom2]
+
+      if wp.static(ngeom_dataid > 1):
+        dataid_id = worldid % ngeom_dataid
+        if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
+          continue
+
+      pairid = nxn_pairid[elementid]
+      if (
+        bp_filter(
+          geom_aabb,
+          geom_rbound,
+          geom_margin,
+          geom_gap,
+          pair_margin,
+          pair_gap,
+          geom_xpos_in,
+          geom_xquat_in,
+          geom1,
+          geom2,
+          pairid[0],
+          worldid,
+        )
+        or pairid[1] >= 0
+      ):
+        _add_geom_pair(
+          naconmax_in,
+          geom1,
+          geom2,
+          type1,
+          type2,
+          worldid,
+          pairid,
+          ncollision_out,
+          collision_pair_out,
+          collision_pairid_out,
+          collision_worldid_out,
+        )
+
+  return kernel
+
+
 @wp.kernel
 def _any_awake_changed(
   # Data in:
@@ -1145,7 +1332,51 @@ def nxn_broadphase(
     cond = wp.zeros(1, dtype=int)
     wp.launch(_any_awake_changed, dim=(d.nworld, m.nbody), inputs=[d.body_awake, awake_prev], outputs=[cond])
 
+  def _launch_world():
+    nw = _BP_WORLD_WARPS
+    wp.launch(
+      _nxn_broadphase_world(
+        m.opt.broadphase_filter,
+        m.geom_aabb.shape[0],
+        m.geom_rbound.shape[0],
+        m.geom_margin.shape[0],
+        m.geom_gap.shape[0],
+        m.pair_margin.shape[0],
+        m.pair_gap.shape[0],
+        m.geom_dataid.shape[0],
+        m.ngeom,
+        m.nxn_geom_pair_filtered.shape[0],
+      ),
+      dim=32 * nw * ((d.nworld + nw - 1) // nw),
+      block_dim=32 * nw,
+      inputs=[
+        m.geom_type,
+        m.geom_dataid,
+        m.geom_aabb,
+        m.geom_rbound,
+        m.geom_margin,
+        m.geom_gap,
+        m.pair_margin,
+        m.pair_gap,
+        m.nxn_geom_pair_filtered,
+        m.nxn_pairid_filtered,
+        d.nworld,
+        d.geom_xpos,
+        d.geom_xquat,
+        d.naconmax,
+      ],
+      outputs=[
+        d.ncollision,
+        ctx.collision_pair,
+        ctx.collision_pairid,
+        ctx.collision_worldid,
+      ],
+    )
+
   def _launch():
+    if nxn_broadphase_world_supported(m, d, enable_sleep):
+      _launch_world()
+      return
     kernel = _nxn_broadphase(
       m.opt.broadphase_filter,
       m.geom_aabb.shape[0],
