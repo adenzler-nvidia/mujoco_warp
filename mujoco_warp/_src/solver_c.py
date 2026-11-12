@@ -58,7 +58,7 @@ _SATISFIED = int(types.ConstraintState.SATISFIED.value)
 _LINEARNEG = int(types.ConstraintState.LINEARNEG.value)
 _LINEARPOS = int(types.ConstraintState.LINEARPOS.value)
 
-_C = os.environ.get("MJW_SOLVER_C") == "1"
+_C = os.environ.get("MJW_SOLVER_C", "1") == "1"
 NR_MAX = int(os.environ.get("MJW_C_NR", "128"))  # rows in shared memory
 _MAXREG = int(os.environ.get("MJW_C_MAXREG", "0"))
 _ORDER = os.environ.get("MJW_C_ORDER", "1") == "1"
