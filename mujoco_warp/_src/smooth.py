@@ -461,6 +461,8 @@ def _flex_edges(
 _KIN_FUSED = __import__("os").environ.get("MJW_KIN_FUSED") == "1"
 # experiment: skip Data outputs nothing downstream reads in the fused pipeline (sensors off)
 _LEAN = __import__("os").environ.get("MJW_LEAN") == "1"
+# experiment: the fused kinematics builds M one entry per lane (MJW_KIN_MELEM=0: per dof along ancestors)
+_M_ELEM = __import__("os").environ.get("MJW_KIN_MELEM", "1") == "1"
 _KIN_FUSED_MAX_BODY = 256
 _KIN_LEVELS = {}
 
@@ -601,6 +603,8 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
     actuator_gear: wp.array2d[wp.spatial_vector],
     M_rownnz: wp.array[int],
     M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
+    M_hinit_i: wp.array[int],
     # Data in:
     qpos_in: wp.array2d[float],
     mocap_pos_in: wp.array2d[wp.vec3],
@@ -889,7 +893,31 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
         crb_out[worldid, bodyid] = crb
       syncwarp()
       # M (as _M)
-      for dofid in range(lane, wp.static(nv), 32):
+      if wp.static(_M_ELEM):
+        # F_i = crb cdof_i per dof (into the dead cinert scratch) and the diagonal, then the other
+        # entries one per lane: M_ij = cdof_j . F_i (balanced, coalesced stores)
+        for dofid in range(lane, wp.static(nv), 32):
+          cdof = sh6(O_CDOF + 6 * dofid)
+          buf = math.inert_vec(sh10(O_CRB + 10 * dof_bodyid[dofid]), cdof)
+          sh6w(O_CIN + 6 * dofid, buf)
+          M_out[worldid, M_rowadr[dofid] + M_rownnz[dofid] - 1] = util_misc.dof_armature_total(
+            jnt_actuatorid,
+            dof_jntid,
+            dof_armature,
+            actuator_trntype,
+            actuator_trnid,
+            actuator_armature,
+            actuator_gear,
+            worldid,
+            dofid,
+          ) + wp.dot(cdof, buf)
+        syncwarp()
+        for madr in range(lane, M_colind.shape[0], 32):
+          mi = M_hinit_i[madr]
+          mj = M_colind[madr]
+          if mj != mi:
+            M_out[worldid, madr] = wp.dot(sh6(O_CDOF + 6 * mj), sh6(O_CIN + 6 * mi))
+      for dofid in range(lane, wp.static(0 if _M_ELEM else nv), 32):
         rowadr = M_rowadr[dofid]
         madr_ij = rowadr + M_rownnz[dofid] - 1
         cdof = sh6(O_CDOF + 6 * dofid)
@@ -982,6 +1010,8 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       m.actuator_gear,
       m.M_rownnz,
       m.M_rowadr,
+      m.M_colind,
+      m.M_hinit_i,
       d.qpos,
       d.mocap_pos,
       d.mocap_quat,
