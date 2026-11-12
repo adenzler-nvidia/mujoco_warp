@@ -75,7 +75,7 @@ _P_FACTORS = 8
 _P_TOTAL = 9
 _P_NEFC = 10
 _P_NITER = 11
-NPROF = 12
+NPROF = 16  # 12..15: assembly sub-phases (M copy, single-entry rows, contact coefficients, groups)
 
 
 @cache_kernel
@@ -411,11 +411,13 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     hmeta_in: wp.array2d[wp.vec4],
     hmask_in: wp.array2d[wp.uint64],
     hJ_in: wp.array2d[float],
+    prof_out: wp.array2d[wp.int64],
   ):
     # H = M + the quadratic rows: single-entry rows on the diagonal, contacts per support group
+    t0 = _clock()
     for e in range(lane, wp.static(0 if "hcopy" in STUB else NTRI), 32):
       sL(1, e, mget(Mg, w, e))
-    _syncwarp()
+    t0 = mark(prof_out, w, lane, 12, t0)
     for t in range(wp.static(0 if "hsing" in STUB else RT)):
       if 32 * t < nefc:
         r_own = lane + 32 * t
@@ -432,7 +434,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
             cf = sCoef(0, r, 0.0)
             de = tri(sDof(0, r, 0), sDof(0, r, 0))
             sL(1, de, sL(0, de, 0.0) + ldr(efc_D_in, w, r) * cf * cf)
-    _syncwarp()
+    t0 = mark(prof_out, w, lane, 13, t0)
     for hc0 in range(0, wp.static(0 if "hess" in STUB else 1) * ncw, 32):
       hc = hc0 + lane
       k0 = float(0.0)
@@ -472,6 +474,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
         hkey = ~wp.uint64(0) - wp.uint64(lane)
       grp = _match_any64(hkey)
       lead = _ballot(int(hact != 0 and _ffs(grp) == lane))
+      t0 = mark(prof_out, w, lane, 14, t0)
       while lead != wp.uint32(0):
         hgl = _ffs(lead)
         lead = _clear_low32(lead)
@@ -546,6 +549,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
               he = tri(_nth_bit64(mk, hpa[jj]), _nth_bit64(mk, hpb[jj]))
             sL(1, he, sL(0, he, 0.0) + hv[jj])
         _syncwarp()
+    t0 = mark(prof_out, w, lane, 15, t0)
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=_MAXREG or None)
   def kernel(
@@ -791,7 +795,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
         if wp.static(PROF):
           if lane == 0:
             prof_out[w, _P_FACTORS] = prof_out[w, _P_FACTORS] + wp.int64(1)
-        hessian(Mg, lane, w, nefc, ncw, efc_D_in, hmeta_in, hmask_in, hJ_in)
+        hessian(Mg, lane, w, nefc, ncw, efc_D_in, hmeta_in, hmask_in, hJ_in, prof_out)
         t0 = mark(prof_out, w, lane, 2, t0)
         fs = wp.vec4(0.0, 0.0, 1.0, 1.0)
         if wp.static("factor" not in STUB):
