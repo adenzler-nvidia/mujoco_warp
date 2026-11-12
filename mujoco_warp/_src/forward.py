@@ -3943,7 +3943,7 @@ def _merged_smooth_launch(m: Model, d: Data, ctrl: wp.array, gravity_enabled: bo
   )
 
 
-_MERGED = __import__("os").environ.get("MJW_MERGED", "1") == "1"
+_MERGED = __import__("os").environ.get("MJW_MERGED") == "1"  # (measured: no gain)
 
 
 def merged_supported(m: Model, d: Data) -> bool:
