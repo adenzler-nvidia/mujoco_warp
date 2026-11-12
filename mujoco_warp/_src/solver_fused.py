@@ -1022,12 +1022,16 @@ def _solve_fused(
     solver_niter_out: wp.array[int],
     prof_out: wp.array2d[wp.int64],
     order_in: wp.array[int],
+    worlds_in: wp.array[int],
   ):
     w, lane = wp.tid()
     if wp.static(_LANE_MASK):
       lane = _lane_id()  # bounded by 32: lane-strided loops stay short instead of unrolled with a remainder
     if order_in:
       w = order_in[w]
+    if worlds_in:
+      if worlds_in[w] == 0:  # (solver_c solved it)
+        return
     t_start = _clock()
     t0 = t_start
     nefc = _uni_int(wp.min(nefc_in[w], NJ), wp.static(NJ.bit_length()))
@@ -2072,7 +2076,7 @@ def _impl_tail(m: types.Model, d: types.Data) -> bool:
   )
 
 
-def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
+def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None, worlds: wp.array | None = None):
   """Newton solve, one warp per world for the whole solve (see module docstring)."""
   if not supported(m, d):
     raise NotImplementedError("solve_fused: unsupported model or options")
@@ -2172,7 +2176,7 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
       d.qacc_warmstart,
       d.qacc_smooth,
     ],
-    outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, prof, order],
+    outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, prof, order, worlds],
     block_dim=32,
   )
 

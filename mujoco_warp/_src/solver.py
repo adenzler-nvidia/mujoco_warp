@@ -24,6 +24,7 @@ from mujoco_warp._src import derivative
 from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
+from mujoco_warp._src import solver_c
 from mujoco_warp._src import solver_fused
 from mujoco_warp._src import support
 from mujoco_warp._src import types
@@ -4645,7 +4646,9 @@ def solve(m: types.Model, d: types.Data):
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.fill_(0)
   else:
-    if _FUSED and solver_fused.supported(m, d):
+    if solver_c.supported(m, d):
+      solver_c.solve_c(m, d)
+    elif _FUSED and solver_fused.supported(m, d):
       solver_fused.solve_fused(m, d)
     else:
       ctx = _create_solver_context(m, d, inplace_cholesky=True)
