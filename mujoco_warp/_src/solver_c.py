@@ -403,10 +403,10 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     hJ_in: wp.array2d[float],
   ):
     # H = M + the quadratic rows: single-entry rows on the diagonal, contacts per support group
-    for e in range(lane, NTRI, 32):
+    for e in range(lane, wp.static(0 if "hcopy" in STUB else NTRI), 32):
       sL(1, e, mget(Mg, w, e))
     _syncwarp()
-    for t in range(wp.static(RT)):
+    for t in range(wp.static(0 if "hsing" in STUB else RT)):
       if 32 * t < nefc:
         r_own = lane + 32 * t
         sq = int(0)
