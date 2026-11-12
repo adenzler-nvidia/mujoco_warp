@@ -3002,6 +3002,7 @@ def _tendon_velocity(
 # experiment (MJW_PRE_FUSED=1): actuator velocity, passive forces, actuation and qfrc_smooth in one
 # kernel per world (generated from the stage kernels' bodies by /tmp/agent/gen_pre.py)
 _PRE_FUSED = __import__("os").environ.get("MJW_PRE_FUSED") == "1"
+_PRE_ABL = set(__import__("os").environ.get("MJW_PRE_ABL", "").split(","))  # stages compiled out (experiment)
 
 
 def pre_fused_supported(m: Model, d: Data) -> bool:
@@ -3129,11 +3130,11 @@ def _pre_fused(nu: int, njnt: int, nv: int, nbody: int, gravity_enabled: bool):
     w, lane = wp.tid()
     lane = solver_fused._lane_id()
     # actuator velocity
-    for e in range(lane, NU, 32):
+    for e in range(lane, wp.static(0 if "0" in _PRE_ABL else 1) * NU, 32):
       stage0(qvel_in, moment_rownnz_in, moment_rowadr_in, moment_colind_in, actuator_moment_in, actuator_velocity_out, w, e)
     solver_fused._syncwarp()
     # spring / damper
-    for e in range(lane, NJNT, 32):
+    for e in range(lane, wp.static(0 if "1" in _PRE_ABL else 1) * NJNT, 32):
       stage1(
         opt_disableflags,
         qpos_spring,
@@ -3162,7 +3163,7 @@ def _pre_fused(nu: int, njnt: int, nv: int, nbody: int, gravity_enabled: bool):
     solver_fused._syncwarp()
     if wp.static(gravity_enabled):
       # gravity compensation
-      for e in range(lane, NV, 32):
+      for e in range(lane, wp.static(0 if "2" in _PRE_ABL else 1) * NV, 32):
         stage2(
           opt_gravity,
           body_parentid,
@@ -3185,7 +3186,7 @@ def _pre_fused(nu: int, njnt: int, nv: int, nbody: int, gravity_enabled: bool):
         qfrc_gravcomp_out[w, i] = 0.0
       solver_fused._syncwarp()
     # passive sum
-    for e in range(lane, NV, 32):
+    for e in range(lane, wp.static(0 if "3" in _PRE_ABL else 1) * NV, 32):
       stage3(
         jnt_actgravcomp,
         dof_jntid,
@@ -3200,7 +3201,7 @@ def _pre_fused(nu: int, njnt: int, nv: int, nbody: int, gravity_enabled: bool):
       )
     solver_fused._syncwarp()
     # actuator force
-    for e in range(lane, NU, 32):
+    for e in range(lane, wp.static(0 if "4" in _PRE_ABL else 1) * NU, 32):
       stage4(
         na,
         ntendon,
@@ -3244,13 +3245,13 @@ def _pre_fused(nu: int, njnt: int, nv: int, nbody: int, gravity_enabled: bool):
     for i in range(lane, NV, 32):
       qfrc_actuator_out[w, i] = 0.0
     solver_fused._syncwarp()
-    for e in range(lane, NU, 32):
+    for e in range(lane, wp.static(0 if "5" in _PRE_ABL else 1) * NU, 32):
       stage5(
         moment_rownnz_in, moment_rowadr_in, moment_colind_in, actuator_moment_in, actuator_force_out, qfrc_actuator_out, w, e
       )
     solver_fused._syncwarp()
     # gravity compensation and actuator force limits
-    for e in range(lane, NV, 32):
+    for e in range(lane, wp.static(0 if "6" in _PRE_ABL else 1) * NV, 32):
       stage6(
         jnt_actfrclimited,
         jnt_actgravcomp,
@@ -3265,7 +3266,7 @@ def _pre_fused(nu: int, njnt: int, nv: int, nbody: int, gravity_enabled: bool):
       )
     solver_fused._syncwarp()
     # qfrc_smooth
-    for e in range(lane, NV, 32):
+    for e in range(lane, wp.static(0 if "7" in _PRE_ABL else 1) * NV, 32):
       stage7(
         body_treeid,
         dof_bodyid,
@@ -3280,7 +3281,7 @@ def _pre_fused(nu: int, njnt: int, nv: int, nbody: int, gravity_enabled: bool):
       )
     solver_fused._syncwarp()
     # applied body forces
-    for e in range(lane, NBODY, 32):
+    for e in range(lane, wp.static(0 if "8" in _PRE_ABL else 1) * NBODY, 32):
       stage8(
         body_rootid,
         body_weldid,
