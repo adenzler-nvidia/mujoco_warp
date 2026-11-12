@@ -1024,7 +1024,7 @@ def _nxn_broadphase(
 
 # experiment: per-world nxn broadphase (MJW_BP_WORLD=0: one thread per (world, pair))
 _BP_WORLD = __import__("os").environ.get("MJW_BP_WORLD", "1") == "1"
-_BP_WORLD_WARPS = 4  # worlds (warps) per block
+_BP_WORLD_TPB = int(__import__("os").environ.get("MJW_BP_TPB", "128"))  # threads (one block) per world
 _BP_WORLD_MAXGEOM = 256
 
 
@@ -1044,8 +1044,16 @@ def _bp_popc(x: wp.uint32) -> int: ...
 def _bp_syncwarp(): ...
 
 
-@wp.func_native("return threadIdx.x >> 5;")
-def _bp_warp_in_block() -> int: ...
+@wp.func_native("return __shfl_sync(0xffffffffu, x, 0);")
+def _bp_shfl0(x: int) -> int: ...
+
+
+@wp.func_native("__syncthreads();")
+def _bp_syncthreads(): ...
+
+
+@wp.func_native("__shared__ int cnt; if (op == 0) cnt = v; else if (op == 1) return atomicAdd(&cnt, v); return cnt;")
+def _bp_count(op: int, v: int) -> int: ...
 
 
 def nxn_broadphase_world_supported(m: Model, d: Data, enable_sleep: bool) -> bool:
@@ -1076,7 +1084,7 @@ def _nxn_broadphase_world(
   Every pair gets the sphere test with the geom positions in shared memory; the survivors are compacted and
   get the full filter one per lane.
   """
-  NW = _BP_WORLD_WARPS
+  TPB = _BP_WORLD_TPB
   # (outside the kernel: wp.static(...)(...) in a dynamic loop fails to parse in Warp 1.18)
   bp_filter = _broadphase_filter(
     opt_broadphase_filter, ngeom_aabb, ngeom_rbound, ngeom_margin, ngeom_gap, npair_margin, npair_gap
@@ -1084,12 +1092,12 @@ def _nxn_broadphase_world(
   SPHERE = bool(opt_broadphase_filter & BroadphaseFilter.SPHERE)
 
   @wp.func_native(
-    f"__shared__ float buf[{NW * 3 * ngeom}]; int o = 3 * i; if (op == 1) {{ buf[o] = v[0]; buf[o + 1] = v[1]; "
+    f"__shared__ float buf[{3 * ngeom}]; int o = 3 * i; if (op == 1) {{ buf[o] = v[0]; buf[o + 1] = v[1]; "
     "buf[o + 2] = v[2]; } return wp::vec3(buf[o], buf[o + 1], buf[o + 2]);"
   )
   def shx(op: int, i: int, v: wp.vec3) -> wp.vec3: ...
 
-  @wp.func_native(f"__shared__ int buf[{NW * npair}]; if (op == 1) buf[i] = v; return buf[i];")
+  @wp.func_native(f"__shared__ int buf[{npair}]; if (op == 1) buf[i] = v; return buf[i];")
   def shc(op: int, i: int, v: int) -> int: ...
 
   @wp.kernel(module="unique", enable_backward=False)
@@ -1106,7 +1114,6 @@ def _nxn_broadphase_world(
     nxn_geom_pair: wp.array[wp.vec2i],
     nxn_pairid: wp.array[wp.vec2i],
     # Data in:
-    nworld_in: int,
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
     naconmax_in: int,
@@ -1118,20 +1125,19 @@ def _nxn_broadphase_world(
     collision_worldid_out: wp.array[int],
   ):
     t = wp.tid()
-    worldid = t // 32
-    lane = t - 32 * worldid
-    if worldid >= nworld_in:
-      return
-    wb = _bp_warp_in_block()
-    for g in range(lane, wp.static(ngeom), 32):
-      shx(1, wb * wp.static(ngeom) + g, geom_xpos_in[worldid, g])
-    _bp_syncwarp()
+    worldid = t // wp.static(TPB)
+    tl = t - wp.static(TPB) * worldid
+    lane = tl & 31
+    for g in range(tl, wp.static(ngeom), wp.static(TPB)):
+      shx(1, g, geom_xpos_in[worldid, g])
+    if tl == 0:
+      _bp_count(0, 0)
+    _bp_syncthreads()
 
     rbound_id = worldid % ngeom_rbound if wp.static(ngeom_rbound > 1) else 0
-    ncand = int(0)
     npair_dyn = nxn_geom_pair.shape[0]  # (a runtime bound: no unrolling)
-    for k in range(0, npair_dyn, 32):
-      e = k + lane
+    for k in range(0, npair_dyn, wp.static(TPB)):
+      e = k + tl
       keep = int(0)
       if e < npair_dyn:
         keep = 1
@@ -1152,18 +1158,22 @@ def _nxn_broadphase_world(
               gap_id = worldid % ngeom_gap if wp.static(ngeom_gap > 1) else 0
               em1 = geom_margin[margin_id, geom[0]] + geom_gap[gap_id, geom[0]]
               em2 = geom_margin[margin_id, geom[1]] + geom_gap[gap_id, geom[1]]
-            p1 = shx(0, wb * wp.static(ngeom) + geom[0], wp.vec3(0.0))
-            p2 = shx(0, wb * wp.static(ngeom) + geom[1], wp.vec3(0.0))
+            p1 = shx(0, geom[0], wp.vec3(0.0))
+            p2 = shx(0, geom[1], wp.vec3(0.0))
             if not _sphere_filter(r1, r2, em1, em2, p1, p2):
               keep = 0
       bal = _bp_ballot(keep)
+      base = int(0)
+      if lane == 0 and bal != wp.uint32(0):
+        base = _bp_count(1, _bp_popc(bal))
+      base = _bp_shfl0(base)
       if keep != 0:
-        shc(1, wb * wp.static(npair) + ncand + _bp_rank_below(bal, lane), e)
-      ncand += _bp_popc(bal)
-    _bp_syncwarp()
+        shc(1, base + _bp_rank_below(bal, lane), e)
+    _bp_syncthreads()
 
-    for c in range(lane, ncand, 32):
-      elementid = shc(0, wb * wp.static(npair) + c, 0)
+    ncand = _bp_count(2, 0)
+    for c in range(tl, ncand, wp.static(TPB)):
+      elementid = shc(0, c, 0)
       geom = nxn_geom_pair[elementid]
       geom1 = geom[0]
       geom2 = geom[1]
@@ -1334,7 +1344,6 @@ def nxn_broadphase(
     wp.launch(_any_awake_changed, dim=(d.nworld, m.nbody), inputs=[d.body_awake, awake_prev], outputs=[cond])
 
   def _launch_world():
-    nw = _BP_WORLD_WARPS
     wp.launch(
       _nxn_broadphase_world(
         m.opt.broadphase_filter,
@@ -1348,8 +1357,8 @@ def nxn_broadphase(
         m.ngeom,
         m.nxn_geom_pair_filtered.shape[0],
       ),
-      dim=32 * nw * ((d.nworld + nw - 1) // nw),
-      block_dim=32 * nw,
+      dim=_BP_WORLD_TPB * d.nworld,
+      block_dim=_BP_WORLD_TPB,
       inputs=[
         m.geom_type,
         m.geom_dataid,
@@ -1361,7 +1370,6 @@ def nxn_broadphase(
         m.pair_gap,
         m.nxn_geom_pair_filtered,
         m.nxn_pairid_filtered,
-        d.nworld,
         d.geom_xpos,
         d.geom_xquat,
         d.naconmax,
