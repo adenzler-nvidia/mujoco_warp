@@ -226,6 +226,42 @@ def _aabb_filter(
 
 # TODO(team): improve performance by precomputing bounding box
 @wp.func
+def _obb_filter_rel(
+  # In:
+  center1: wp.vec3,
+  center2: wp.vec3,
+  size1: wp.vec3,
+  size2: wp.vec3,
+  margin1: float,
+  margin2: float,
+  xpos1: wp.vec3,
+  xpos2: wp.vec3,
+  xmat1: wp.mat33,
+  xmat2: wp.mat33,
+) -> bool:
+  """_obb_filter's face-axis tests in box 1's frame: R = R1'R2, t = R1'(c2 - c1)."""
+  margin = margin1 + margin2
+  r1t = wp.transpose(xmat1)
+  rel = r1t @ xmat2
+  t = r1t @ (xmat2 @ center2 + xpos2 - xmat1 @ center1 - xpos1)
+  s1 = wp.vec3(wp.abs(size1[0]), wp.abs(size1[1]), wp.abs(size1[2]))
+  s2 = wp.vec3(wp.abs(size2[0]), wp.abs(size2[1]), wp.abs(size2[2]))
+  for k in range(3):
+    r2 = wp.abs(rel[k, 0]) * s2[0] + wp.abs(rel[k, 1]) * s2[1] + wp.abs(rel[k, 2]) * s2[2]
+    if s1[k] + r2 + margin < wp.abs(t[k]):
+      return False
+  for k in range(3):
+    r1 = wp.abs(rel[0, k]) * s1[0] + wp.abs(rel[1, k]) * s1[1] + wp.abs(rel[2, k]) * s1[2]
+    if r1 + s2[k] + margin < wp.abs(rel[0, k] * t[0] + rel[1, k] * t[1] + rel[2, k] * t[2]):
+      return False
+  return True
+
+
+# experiment: the OBB filter in box 1's frame (MJW_OBB_REL=0: per-axis dot products)
+_OBB_REL = __import__("os").environ.get("MJW_OBB_REL", "1") == "1"
+
+
+@wp.func
 def _obb_filter(
   # In:
   center1: wp.vec3,
@@ -350,7 +386,12 @@ def _broadphase_filter(
         if not _aabb_filter(center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2):
           return False
       if wp.static(opt_broadphase_filter & BroadphaseFilter.OBB):
-        if not _obb_filter(center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2):
+        if wp.static(_OBB_REL):
+          if not _obb_filter_rel(
+            center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2
+          ):
+            return False
+        elif not _obb_filter(center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2):
           return False
 
     return True
