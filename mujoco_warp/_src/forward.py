@@ -2654,6 +2654,7 @@ _IMPL_ABL = set(__import__("os").environ.get("MJW_IMPL_ABL", "").split(","))  # 
 @cache_kernel
 def _implicitfast_fused(nv: int, actuation: bool, damper: bool):
   actuation = actuation and "act" not in _IMPL_ABL
+  damper = damper and "damper" not in _IMPL_ABL
   C = solver_fused._warp_chol(nv)
   NV, NTRI, NH, sL, sy, tri, factor_solve = (C[k] for k in ("NV", "NTRI", "NH", "sL", "sy", "tri", "factor_solve"))
 
