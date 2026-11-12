@@ -93,31 +93,17 @@ def check_discrete(m: Model):
       raise ValueError("Discrete integrator: sleep with flex not yet supported")
 
 
-@wp.kernel
-def _next_position(
-  # Model:
-  opt_timestep: wp.array[float],
-  jnt_type: wp.array[int],
-  jnt_qposadr: wp.array[int],
-  jnt_dofadr: wp.array[int],
-  # Data in:
-  qpos_in: wp.array2d[float],
-  qvel_in: wp.array2d[float],
-  # In:
+@wp.func
+def _next_position_jnt(
+  timestep: float,
+  jnttype: int,
+  qpos_adr: int,
+  dof_adr: int,
+  qpos: wp.array[float],
+  qvel: wp.array[float],
   qvel_scale_in: float,
-  # Data out:
-  qpos_out: wp.array2d[float],
+  qpos_next: wp.array[float],
 ):
-  worldid, jntid = wp.tid()
-  timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-
-  jnttype = jnt_type[jntid]
-  qpos_adr = jnt_qposadr[jntid]
-  dof_adr = jnt_dofadr[jntid]
-  qpos = qpos_in[worldid]
-  qpos_next = qpos_out[worldid]
-  qvel = qvel_in[worldid]
-
   if jnttype == JointType.FREE:
     qpos_pos = wp.vec3(qpos[qpos_adr], qpos[qpos_adr + 1], qpos[qpos_adr + 2])
     qvel_lin = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
@@ -155,6 +141,34 @@ def _next_position(
 
   else:  # if jnt_type in (JointType.HINGE, JointType.SLIDE):
     qpos_next[qpos_adr] = qpos[qpos_adr] + timestep * qvel[dof_adr] * qvel_scale_in
+
+
+@wp.kernel
+def _next_position(
+  # Model:
+  opt_timestep: wp.array[float],
+  jnt_type: wp.array[int],
+  jnt_qposadr: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  # Data in:
+  qpos_in: wp.array2d[float],
+  qvel_in: wp.array2d[float],
+  # In:
+  qvel_scale_in: float,
+  # Data out:
+  qpos_out: wp.array2d[float],
+):
+  worldid, jntid = wp.tid()
+  _next_position_jnt(
+    opt_timestep[worldid % opt_timestep.shape[0]],
+    jnt_type[jntid],
+    jnt_qposadr[jntid],
+    jnt_dofadr[jntid],
+    qpos_in[worldid],
+    qvel_in[worldid],
+    qvel_scale_in,
+    qpos_out[worldid],
+  )
 
 
 @wp.kernel
@@ -1255,11 +1269,10 @@ def _next_plastic_flex_interp(
       plastic_out[worldid, padr + 5] = sp5
 
 
-def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None):
-  """Advance state and time given activation derivatives and acceleration."""
-  # TODO(team): can we assume static timesteps?
-
-  # advance activations
+def _advance_activation(m: Model, d: Data):
+  """Advances the activations."""
+  if m.na == 0:
+    return
   wp.launch(
     _next_activation,
     dim=(d.nworld, m.nactuator),
@@ -1289,22 +1302,32 @@ def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None)
     outputs=[d.act],
   )
 
-  wp.launch(
-    _next_velocity,
-    dim=(d.nworld, m.nv),
-    inputs=[m.opt.timestep, d.qvel, qacc, 1.0],
-    outputs=[d.qvel],
-  )
+
+def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.array] = None, state_done: bool = False):
+  """Advance state and time given activation derivatives and acceleration.
+
+  state_done: qvel and qpos are already advanced (the fused implicitfast kernel).
+  """
+  # TODO(team): can we assume static timesteps?
+
+  _advance_activation(m, d)
 
   # advance positions with qvel if given, d.qvel otherwise (semi-implicit)
   qvel_in = qvel or d.qvel
+  if not state_done:
+    wp.launch(
+      _next_velocity,
+      dim=(d.nworld, m.nv),
+      inputs=[m.opt.timestep, d.qvel, qacc, 1.0],
+      outputs=[d.qvel],
+    )
 
-  wp.launch(
-    _next_position,
-    dim=(d.nworld, m.njnt),
-    inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d.qpos, qvel_in, 1.0],
-    outputs=[d.qpos],
-  )
+    wp.launch(
+      _next_position,
+      dim=(d.nworld, m.njnt),
+      inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d.qpos, qvel_in, 1.0],
+      outputs=[d.qpos],
+    )
 
   # carry the twist reference of 1D rods to the configuration of this step (flexvert_xpos)
   if m.nplastic > 0 and m.nflexrodedge > 0:
@@ -2601,6 +2624,166 @@ def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None):
   derivative.deriv_rne_vel(m, d, qLU)
 
 
+# experiment: implicitfast (qDeriv, M - h qDeriv, Cholesky solve, velocity and position update) in one
+# kernel per world, MJW_IMPL_FUSED=1
+_IMPL_FUSED = __import__("os").environ.get("MJW_IMPL_FUSED") == "1"
+
+
+def implicitfast_fused_supported(m: Model, d: Data) -> bool:
+  return (
+    _IMPL_FUSED
+    and m.opt.integrator == IntegratorType.IMPLICITFAST
+    and d.qvel.device.is_cuda
+    and m.nv <= solver_fused.NV_MAX
+    and not (m.ntendon and not (m.opt.disableflags & DisableBit.DAMPER))
+    and not m.has_fluid
+    and m.nhistory == 0
+    and m.body_freeadr.size == 0
+    and m.nplastic == 0
+    and not (m.opt.deterministic & DeterminismType.ATOMICS)
+  )
+
+
+@cache_kernel
+def _implicitfast_fused(nv: int, actuation: bool, damper: bool):
+  C = solver_fused._warp_chol(nv)
+  NV, NTRI, NH, sL, sy, tri, factor_solve = (C[k] for k in ("NV", "NTRI", "NH", "sL", "sy", "tri", "factor_solve"))
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    M_elemid: wp.array2d[int],
+    # Data in:
+    M_in: wp.array2d[float],
+    efc_Ma_in: wp.array2d[float],
+    moment_rownnz_in: wp.array2d[int],
+    moment_rowadr_in: wp.array2d[int],
+    moment_colind_in: wp.array2d[int],
+    actuator_moment_in: wp.array2d[float],
+    # In:
+    vel_in: wp.array2d[float],
+    # Data in / out:
+    qvel: wp.array2d[float],
+    qpos: wp.array2d[float],
+  ):
+    w, lane = wp.tid()
+    lane = solver_fused._lane_id()
+    dt = opt_timestep[w % opt_timestep.shape[0]]
+    nh = wp.min(M_elemid.shape[0], NH)  # runtime bound (= NH): keeps the factorization loop rolled
+
+    # qDeriv (packed lower triangle in sL): the actuators' velocity derivatives on their moments
+    for e in range(lane, NTRI, 32):
+      sL(1, e, 0.0)
+    solver_fused._syncwarp()
+    if wp.static(actuation):
+      for a in range(lane, vel_in.shape[1], 32):
+        vel = vel_in[w, a]
+        if vel != 0.0:
+          rownnz = moment_rownnz_in[w, a]
+          rowadr = moment_rowadr_in[w, a]
+          for i in range(rownnz):
+            mi = actuator_moment_in[w, rowadr + i]
+            dofi = moment_colind_in[w, rowadr + i]
+            for j in range(i + 1):
+              mj = actuator_moment_in[w, rowadr + j]
+              dofj = moment_colind_in[w, rowadr + j]
+              if mi != 0.0 and mj != 0.0 and M_elemid[dofi, dofj] >= 0:
+                sL(2, tri(wp.max(dofi, dofj), wp.min(dofi, dofj)), mi * mj * vel)
+      solver_fused._syncwarp()
+
+    # A = M - h (qDeriv - damping derivative) on the sparsity of M
+    for e in range(lane, NTRI, 32):
+      i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
+      if (i + 1) * (i + 2) // 2 <= e:
+        i += 1
+      j = e - i * (i + 1) // 2
+      madr = M_elemid[i, j]
+      av = float(0.0)
+      if madr >= 0:
+        q = sL(0, e, 0.0)
+        if wp.static(damper):
+          if i == j:
+            damping, dpoly = util_misc.dof_damping_total(
+              jnt_actuatorid,
+              dof_jntid,
+              dof_damping,
+              dof_dampingpoly,
+              actuator_trntype,
+              actuator_trnid,
+              actuator_damping,
+              actuator_dampingpoly,
+              actuator_gear,
+              w,
+              i,
+            )
+            q -= util_misc._poly_force_deriv(damping, dpoly, qvel[w, i], 1)
+        av = M_in[w, madr] - dt * q
+      sL(1, e, av)
+    for i in range(lane, NV, 32):
+      sy(1, i, efc_Ma_in[w, i])
+    solver_fused._syncwarp()
+
+    # qacc = A^-1 M qacc_constraint; qvel += h qacc, then positions with the new velocities
+    factor_solve(lane, nh)
+    for i in range(lane, NV, 32):
+      qvel[w, i] = qvel[w, i] + dt * sy(0, i, 0.0)
+    solver_fused._syncwarp()
+    for jn in range(lane, jnt_type.shape[0], 32):
+      _next_position_jnt(dt, jnt_type[jn], jnt_qposadr[jn], jnt_dofadr[jn], qpos[w], qvel[w], 1.0, qpos[w])
+
+  return kernel
+
+
+def _implicitfast_fused_launch(m: Model, d: Data):
+  actuation = m.nactuator > 0 and not (m.opt.disableflags & DisableBit.ACTUATION)
+  damper = not (m.opt.disableflags & DisableBit.DAMPER)
+  vel = derivative.actuator_vel_deriv(m, d) if actuation else None
+  wp.launch_tiled(
+    _implicitfast_fused(m.nv, actuation, damper),
+    dim=d.nworld,
+    inputs=[
+      m.opt.timestep,
+      m.jnt_type,
+      m.jnt_qposadr,
+      m.jnt_dofadr,
+      m.jnt_actuatorid,
+      m.dof_jntid,
+      m.dof_damping,
+      m.dof_dampingpoly,
+      m.actuator_trntype,
+      m.actuator_trnid,
+      m.actuator_damping,
+      m.actuator_dampingpoly,
+      m.actuator_gear,
+      m.M_elemid,
+      d.M,
+      d.efc.Ma,
+      d.moment_rownnz,
+      d.moment_rowadr,
+      d.moment_colind,
+      d.actuator_moment,
+      vel,
+      d.qvel,
+      d.qpos,
+    ],
+    block_dim=32,
+  )
+  _advance(m, d, None, state_done=True)
+
+
 # experiment: the implicitfast solve with the warp-per-block Cholesky of the fused solver
 _WARP_CHOL = __import__("os").environ.get("MJW_WARP_CHOL") == "1"
 
@@ -2619,6 +2802,9 @@ def implicit(m: Model, d: Data):
   elif (m.opt.disableflags & (DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER)) != (
     DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER
   ):
+    if implicitfast_fused_supported(m, d):
+      _implicitfast_fused_launch(m, d)
+      return
     # qDeriv is in M-structure; the scratch qLD matches d.qLD (per-block).
     qDeriv = wp.empty((d.nworld, m.nC), dtype=float)
     qLD = wp.empty_like(d.qLD)

@@ -26,6 +26,7 @@ Limits: Newton with pyramidal cones, nv <= 40 (the factor's rows past 32 are rep
 lanes), CUDA only.
 """
 
+import functools
 import os
 
 import warp as wp
@@ -1960,9 +1961,9 @@ def solve_fused(m: types.Model, d: types.Data, prof: wp.array | None = None):
   )
 
 
-@cache_kernel
-def _chol_solve_block(n: int):
-  """Solves A x = y for a dense SPD block of size n <= NV_MAX gathered by elemid, one warp each."""
+@functools.lru_cache(maxsize=None)
+def _warp_chol(n: int):
+  """Shared buffers sL (packed lower n x n), sy (n) and factor_solve for one-warp Cholesky solves."""
   NV = n
   NTRI = NV * (NV + 1) // 2
   NH = min(NV, 32)
@@ -1974,7 +1975,9 @@ def _chol_solve_block(n: int):
   vectb = wp.types.vector(length=max(NT * (NT + 1) // 2, 1), dtype=float)
   vect1 = wp.types.vector(length=NT + 1, dtype=float)
 
-  @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
+  @wp.func_native(
+    f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; else if (op == 2) atomicAdd(&buf[i], v); return buf[i];"
+  )
   def sL(op: int, i: int, v: float) -> float: ...
 
   @wp.func_native(f"__shared__ float buf[{NV}]; if (op == 1) buf[i] = v; return buf[i];")
@@ -1994,30 +1997,9 @@ def _chol_solve_block(n: int):
   def tri(i: int, j: int) -> int:
     return i * (i + 1) // 2 + j
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
-  def kernel(
-    M_in: wp.array2d[float],
-    block_elemid: wp.array[int],
-    block_dof: wp.array[int],
-    y_in: wp.array2d[float],
-    x_out: wp.array2d[float],
-  ):
-    w, blk, lane = wp.tid()
-    start = block_dof[blk]
-    nc = M_in.shape[1]
-    nh = wp.min(block_dof.shape[0] * 0 + NV, NH)  # runtime bound (= NH): keeps the loop rolled
-    for e in range(lane, NTRI, 32):
-      i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
-      j = e - i * (i + 1) // 2
-      idx = block_elemid[blk * NV * NV + i * NV + j]
-      v = float(0.0)
-      if idx < nc:
-        v = M_in[w, idx]
-      sL(1, e, v)
-    for i in range(lane, NV, 32):
-      sy(1, i, y_in[w, start + i])
-    _syncwarp()
-
+  @wp.func
+  def factor_solve(lane: int, nh: int):
+    """Factors sL in place (packed lower) and solves for sy; the solution is left in sy."""
     win = vecw()
     for m in range(wp.static(NH)):
       if m <= lane and lane < NH:
@@ -2115,11 +2097,49 @@ def _chol_solve_block(n: int):
         y = xk
       elif lane < kb:
         y = y - sL(0, tri(kb, lane), 0.0) * xk
+    _syncwarp()
     if lane < NH:
-      x_out[w, start + lane] = y
+      sy(1, lane, y)
     for tt in range(wp.static(NT)):
       if lane == tt:
-        x_out[w, start + NH + tt] = xt[tt]
+        sy(1, NH + tt, xt[tt])
+    _syncwarp()
+
+  return dict(NV=NV, NTRI=NTRI, NH=NH, sL=sL, sy=sy, tri=tri, factor_solve=factor_solve)
+
+
+@cache_kernel
+def _chol_solve_block(n: int):
+  """Solves A x = y for a dense SPD block of size n <= NV_MAX gathered by elemid, one warp each."""
+  C = _warp_chol(n)
+  NV, NTRI, NH, sL, sy, factor_solve = (C[k] for k in ("NV", "NTRI", "NH", "sL", "sy", "factor_solve"))
+
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  def kernel(
+    M_in: wp.array2d[float],
+    block_elemid: wp.array[int],
+    block_dof: wp.array[int],
+    y_in: wp.array2d[float],
+    x_out: wp.array2d[float],
+  ):
+    w, blk, lane = wp.tid()
+    start = block_dof[blk]
+    nc = M_in.shape[1]
+    nh = wp.min(block_dof.shape[0] * 0 + NV, NH)  # runtime bound (= NH): keeps the loop rolled
+    for e in range(lane, NTRI, 32):
+      i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
+      j = e - i * (i + 1) // 2
+      idx = block_elemid[blk * NV * NV + i * NV + j]
+      v = float(0.0)
+      if idx < nc:
+        v = M_in[w, idx]
+      sL(1, e, v)
+    for i in range(lane, NV, 32):
+      sy(1, i, y_in[w, start + i])
+    _syncwarp()
+    factor_solve(lane, nh)
+    for i in range(lane, NV, 32):
+      x_out[w, start + i] = sy(0, i, 0.0)
 
   return kernel
 

@@ -1552,6 +1552,60 @@ def _qderiv_box_fluid(deterministic: bool = False):
 
 
 @event_scope
+def actuator_vel_deriv(m: Model, d: Data) -> wp.array2d[float]:
+  """Velocity derivative of each actuator's scalar force (nworld, nactuator)."""
+  if m.nhistory > 0:
+    ctrl = wp.empty((d.nworld, m.nu), dtype=float)
+    history.read_ctrl_delayed(m, d, ctrl)
+  else:
+    ctrl = d.ctrl
+  vel = wp.empty((d.nworld, m.nactuator), dtype=float)
+  wp.launch(
+    _qderiv_actuator_passive_vel,
+    dim=(d.nworld, m.nactuator),
+    inputs=[
+      m.opt.timestep,
+      m.opt.disableflags,
+      m.jnt_dofadr,
+      m.jnt_actfrclimited,
+      m.jnt_actfrcrange,
+      m.tendon_actfrclimited,
+      m.tendon_actfrcrange,
+      m.actuator_trntype,
+      m.actuator_dyntype,
+      m.actuator_gaintype,
+      m.actuator_biastype,
+      m.actuator_ctrladr,
+      m.actuator_ctrlnum,
+      m.actuator_ctrlspec,
+      m.actuator_actadr,
+      m.actuator_actnum,
+      m.actuator_trnid,
+      m.actuator_dynprm,
+      m.actuator_gainprm,
+      m.actuator_biasprm,
+      m.actuator_actlimited,
+      m.actuator_actrange,
+      m.actuator_actearly,
+      m.actuator_forcelimited,
+      m.actuator_forcerange,
+      m.actuator_ctrllimited,
+      m.actuator_ctrlrange,
+      m.actuator_acc0,
+      m.actuator_lengthrange,
+      d.act,
+      ctrl,
+      d.act_dot,
+      d.actuator_length,
+      d.actuator_velocity,
+      d.actuator_force,
+      d.qfrc_actuator,
+    ],
+    outputs=[vel],
+  )
+  return vel
+
+
 def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float]):
   """Analytical derivative of smooth forces w.r.t. velocities.
 
@@ -1567,55 +1621,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float]):
     # TODO(team): only clear elements not set by _qderiv_actuator_passive
     out.zero_()
     if m.nactuator > 0 and not (m.opt.disableflags & DisableBit.ACTUATION):
-      if m.nhistory > 0:
-        ctrl = wp.empty((d.nworld, m.nu), dtype=float)
-        history.read_ctrl_delayed(m, d, ctrl)
-      else:
-        ctrl = d.ctrl
-      vel = wp.empty((d.nworld, m.nactuator), dtype=float)
-      wp.launch(
-        _qderiv_actuator_passive_vel,
-        dim=(d.nworld, m.nactuator),
-        inputs=[
-          m.opt.timestep,
-          m.opt.disableflags,
-          m.jnt_dofadr,
-          m.jnt_actfrclimited,
-          m.jnt_actfrcrange,
-          m.tendon_actfrclimited,
-          m.tendon_actfrcrange,
-          m.actuator_trntype,
-          m.actuator_dyntype,
-          m.actuator_gaintype,
-          m.actuator_biastype,
-          m.actuator_ctrladr,
-          m.actuator_ctrlnum,
-          m.actuator_ctrlspec,
-          m.actuator_actadr,
-          m.actuator_actnum,
-          m.actuator_trnid,
-          m.actuator_dynprm,
-          m.actuator_gainprm,
-          m.actuator_biasprm,
-          m.actuator_actlimited,
-          m.actuator_actrange,
-          m.actuator_actearly,
-          m.actuator_forcelimited,
-          m.actuator_forcerange,
-          m.actuator_ctrllimited,
-          m.actuator_ctrlrange,
-          m.actuator_acc0,
-          m.actuator_lengthrange,
-          d.act,
-          ctrl,
-          d.act_dot,
-          d.actuator_length,
-          d.actuator_velocity,
-          d.actuator_force,
-          d.qfrc_actuator,
-        ],
-        outputs=[vel],
-      )
+      vel = actuator_vel_deriv(m, d)
       # out (qDeriv) is in M-structure.
       det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
       wp.launch(
