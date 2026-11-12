@@ -2999,6 +2999,407 @@ def _tendon_velocity(
   ten_velocity_out[worldid, tenid] = velocity
 
 
+# experiment (MJW_PRE_FUSED=1): actuator velocity, passive forces, actuation and qfrc_smooth in one
+# kernel per world (generated from the stage kernels' bodies by /tmp/agent/gen_pre.py)
+_PRE_FUSED = __import__("os").environ.get("MJW_PRE_FUSED") == "1"
+
+
+def pre_fused_supported(m: Model, d: Data) -> bool:
+  dis = m.opt.disableflags
+  return (
+    _PRE_FUSED
+    and d.qvel.device.is_cuda
+    and m.nactuator > 0
+    and not (dis & DisableBit.ACTUATION)
+    and not ((dis & DisableBit.SPRING) and (dis & DisableBit.DAMPER))
+    and not m.ntendon
+    and not m.nflex
+    and not m.has_fluid
+    and not m.flg_adhesion
+    and m.nhistory == 0
+    and not (m.callback.control or m.callback.act_dyn or m.callback.act_gain or m.callback.act_bias)
+    and m.opt.integrator != IntegratorType.DISCRETE
+    and not (m.opt.enableflags & EnableBit.SLEEP)
+    and not (m.opt.deterministic & DeterminismType.ATOMICS)
+  )
+
+
+@cache_kernel
+def _pre_fused(nu: int, njnt: int, nv: int, nbody: int, gravity_enabled: bool):
+  NU, NJNT, NV, NBODY = nu, njnt, nv, nbody
+  stage0 = _actuator_velocity_body
+  stage1 = passive._spring_damper_dof_passive_body
+  stage2 = passive._gravity_force_body
+  stage3 = passive._qfrc_passive_kernel(False, False, gravity_enabled).body
+  stage4 = _actuator_force_body
+  stage5 = _qfrc_actuator(0, False).body
+  stage6 = _qfrc_actuator_gravcomp_limits_body
+  stage7 = _qfrc_smooth(False).body
+  stage8 = support._apply_ft_scatter(0, False).body
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    qvel_in: wp.array2d[float],
+    moment_rownnz_in: wp.array2d[int],
+    moment_rowadr_in: wp.array2d[int],
+    moment_colind_in: wp.array2d[int],
+    actuator_moment_in: wp.array2d[float],
+    actuator_velocity_out: wp.array2d[float],
+    opt_disableflags: int,
+    qpos_spring: wp.array2d[float],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    jnt_plasticadr: wp.array[int],
+    jnt_stiffness: wp.array2d[float],
+    jnt_stiffnesspoly: wp.array2d[wp.vec2],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    qpos_in: wp.array2d[float],
+    plastic_in: wp.array2d[float],
+    qfrc_spring_out: wp.array2d[float],
+    qfrc_damper_out: wp.array2d[float],
+    opt_gravity: wp.array[wp.vec3],
+    body_parentid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_mass: wp.array2d[float],
+    body_gravcomp: wp.array2d[float],
+    dof_bodyid: wp.array[int],
+    body_subtreenum: wp.array[int],
+    body_isdofancestor: wp.array2d[int],
+    xipos_in: wp.array2d[wp.vec3],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    qfrc_gravcomp_out: wp.array2d[float],
+    jnt_actgravcomp: wp.array[int],
+    dof_jntid: wp.array[int],
+    qfrc_fluid_in: wp.array2d[float],
+    qfrc_adhesion_in: wp.array2d[float],
+    qfrc_passive_out: wp.array2d[float],
+    na: int,
+    ntendon: int,
+    opt_timestep: wp.array[float],
+    actuator_dyntype: wp.array[int],
+    actuator_gaintype: wp.array[int],
+    actuator_biastype: wp.array[int],
+    actuator_ctrladr: wp.array[int],
+    actuator_ctrlnum: wp.array[int],
+    actuator_ctrlspec: wp.array[int],
+    actuator_actadr: wp.array[int],
+    actuator_actnum: wp.array[int],
+    actuator_dynprm: wp.array2d[vec10],
+    actuator_gainprm: wp.array2d[vec10],
+    actuator_biasprm: wp.array2d[vec10],
+    actuator_actlimited: wp.array[bool],
+    actuator_actrange: wp.array2d[wp.vec2],
+    actuator_actearly: wp.array[bool],
+    actuator_forcelimited: wp.array[bool],
+    actuator_forcerange: wp.array2d[wp.vec2],
+    actuator_ctrllimited: wp.array[bool],
+    actuator_ctrlrange: wp.array2d[wp.vec2],
+    actuator_acc0: wp.array2d[float],
+    actuator_lengthrange: wp.array2d[wp.vec2],
+    act_in: wp.array2d[float],
+    ctrl_in: wp.array2d[float],
+    actuator_length_in: wp.array2d[float],
+    dsbl_clampctrl: int,
+    act_dot_out: wp.array2d[float],
+    actuator_force_out: wp.array2d[float],
+    qfrc_actuator_out: wp.array2d[float],
+    jnt_actfrclimited: wp.array[bool],
+    jnt_actfrcrange: wp.array2d[wp.vec2],
+    gravity_enabled_in: bool,
+    body_treeid: wp.array[int],
+    qfrc_applied_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
+    qfrc_bias_in: wp.array2d[float],
+    qfrc_smooth_out: wp.array2d[float],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    dof_parentid: wp.array[int],
+    ft_in: wp.array2d[wp.spatial_vector],
+  ):
+    w, lane = wp.tid()
+    lane = solver_fused._lane_id()
+    # actuator velocity
+    for e in range(lane, NU, 32):
+      stage0(qvel_in, moment_rownnz_in, moment_rowadr_in, moment_colind_in, actuator_moment_in, actuator_velocity_out, w, e)
+    solver_fused._syncwarp()
+    # spring / damper
+    for e in range(lane, NJNT, 32):
+      stage1(
+        opt_disableflags,
+        qpos_spring,
+        jnt_type,
+        jnt_qposadr,
+        jnt_dofadr,
+        jnt_actuatorid,
+        jnt_plasticadr,
+        jnt_stiffness,
+        jnt_stiffnesspoly,
+        dof_damping,
+        dof_dampingpoly,
+        actuator_trntype,
+        actuator_trnid,
+        actuator_damping,
+        actuator_dampingpoly,
+        actuator_gear,
+        qpos_in,
+        qvel_in,
+        plastic_in,
+        qfrc_spring_out,
+        qfrc_damper_out,
+        w,
+        e,
+      )
+    solver_fused._syncwarp()
+    if wp.static(gravity_enabled):
+      # gravity compensation
+      for e in range(lane, NV, 32):
+        stage2(
+          opt_gravity,
+          body_parentid,
+          body_rootid,
+          body_mass,
+          body_gravcomp,
+          dof_bodyid,
+          body_subtreenum,
+          body_isdofancestor,
+          xipos_in,
+          subtree_com_in,
+          cdof_in,
+          qfrc_gravcomp_out,
+          w,
+          e,
+        )
+      solver_fused._syncwarp()
+    if wp.static(not gravity_enabled):
+      for i in range(lane, NV, 32):
+        qfrc_gravcomp_out[w, i] = 0.0
+      solver_fused._syncwarp()
+    # passive sum
+    for e in range(lane, NV, 32):
+      stage3(
+        jnt_actgravcomp,
+        dof_jntid,
+        qfrc_spring_out,
+        qfrc_damper_out,
+        qfrc_gravcomp_out,
+        qfrc_fluid_in,
+        qfrc_adhesion_in,
+        qfrc_passive_out,
+        w,
+        e,
+      )
+    solver_fused._syncwarp()
+    # actuator force
+    for e in range(lane, NU, 32):
+      stage4(
+        na,
+        ntendon,
+        opt_timestep,
+        jnt_type,
+        actuator_trntype,
+        actuator_dyntype,
+        actuator_gaintype,
+        actuator_biastype,
+        actuator_ctrladr,
+        actuator_ctrlnum,
+        actuator_ctrlspec,
+        actuator_actadr,
+        actuator_actnum,
+        actuator_trnid,
+        actuator_dynprm,
+        actuator_gainprm,
+        actuator_biasprm,
+        actuator_actlimited,
+        actuator_actrange,
+        actuator_actearly,
+        actuator_forcelimited,
+        actuator_forcerange,
+        actuator_ctrllimited,
+        actuator_ctrlrange,
+        actuator_gear,
+        actuator_acc0,
+        actuator_lengthrange,
+        act_in,
+        ctrl_in,
+        actuator_length_in,
+        actuator_velocity_out,
+        dsbl_clampctrl,
+        act_dot_out,
+        actuator_force_out,
+        w,
+        e,
+      )
+    solver_fused._syncwarp()
+    # joint forces of the actuators
+    for i in range(lane, NV, 32):
+      qfrc_actuator_out[w, i] = 0.0
+    solver_fused._syncwarp()
+    for e in range(lane, NU, 32):
+      stage5(
+        moment_rownnz_in, moment_rowadr_in, moment_colind_in, actuator_moment_in, actuator_force_out, qfrc_actuator_out, w, e
+      )
+    solver_fused._syncwarp()
+    # gravity compensation and actuator force limits
+    for e in range(lane, NV, 32):
+      stage6(
+        jnt_actfrclimited,
+        jnt_actgravcomp,
+        jnt_actfrcrange,
+        dof_jntid,
+        qfrc_gravcomp_out,
+        qfrc_actuator_out,
+        gravity_enabled_in,
+        qfrc_actuator_out,
+        w,
+        e,
+      )
+    solver_fused._syncwarp()
+    # qfrc_smooth
+    for e in range(lane, NV, 32):
+      stage7(
+        body_treeid,
+        dof_bodyid,
+        qfrc_applied_in,
+        tree_awake_in,
+        qfrc_bias_in,
+        qfrc_passive_out,
+        qfrc_actuator_out,
+        qfrc_smooth_out,
+        w,
+        e,
+      )
+    solver_fused._syncwarp()
+    # applied body forces
+    for e in range(lane, NBODY, 32):
+      stage8(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        dof_parentid,
+        xipos_in,
+        subtree_com_in,
+        cdof_in,
+        ft_in,
+        qfrc_smooth_out,
+        w,
+        e,
+      )
+    solver_fused._syncwarp()
+
+  return kernel
+
+
+def _pre_fused_launch(m: Model, d: Data):
+  """fwd_velocity's actuator velocities and passive forces, fwd_actuation, fwd_acceleration's qfrc_smooth."""
+  gravity_enabled = not (m.opt.disableflags & DisableBit.GRAVITY)
+  ctrl = d.ctrl
+  d.qfrc_adhesion.zero_()
+  wp.launch_tiled(
+    _pre_fused(m.nactuator, m.njnt, m.nv, m.nbody, gravity_enabled),
+    dim=d.nworld,
+    inputs=[
+      d.qvel,
+      d.moment_rownnz,
+      d.moment_rowadr,
+      d.moment_colind,
+      d.actuator_moment,
+      d.actuator_velocity,
+      m.opt.disableflags,
+      m.qpos_spring,
+      m.jnt_type,
+      m.jnt_qposadr,
+      m.jnt_dofadr,
+      m.jnt_actuatorid,
+      m.jnt_plasticadr,
+      m.jnt_stiffness,
+      m.jnt_stiffnesspoly,
+      m.dof_damping,
+      m.dof_dampingpoly,
+      m.actuator_trntype,
+      m.actuator_trnid,
+      m.actuator_damping,
+      m.actuator_dampingpoly,
+      m.actuator_gear,
+      d.qpos,
+      d.plastic,
+      d.qfrc_spring,
+      d.qfrc_damper,
+      m.opt.gravity,
+      m.body_parentid,
+      m.body_rootid,
+      m.body_mass,
+      m.body_gravcomp,
+      m.dof_bodyid,
+      m.body_subtreenum,
+      m.body_isdofancestor,
+      d.xipos,
+      d.subtree_com,
+      d.cdof,
+      d.qfrc_gravcomp,
+      m.jnt_actgravcomp,
+      m.dof_jntid,
+      d.qfrc_fluid,
+      d.qfrc_adhesion,
+      d.qfrc_passive,
+      m.na,
+      m.ntendon,
+      m.opt.timestep,
+      m.actuator_dyntype,
+      m.actuator_gaintype,
+      m.actuator_biastype,
+      m.actuator_ctrladr,
+      m.actuator_ctrlnum,
+      m.actuator_ctrlspec,
+      m.actuator_actadr,
+      m.actuator_actnum,
+      m.actuator_dynprm,
+      m.actuator_gainprm,
+      m.actuator_biasprm,
+      m.actuator_actlimited,
+      m.actuator_actrange,
+      m.actuator_actearly,
+      m.actuator_forcelimited,
+      m.actuator_forcerange,
+      m.actuator_ctrllimited,
+      m.actuator_ctrlrange,
+      m.actuator_acc0,
+      m.actuator_lengthrange,
+      d.act,
+      ctrl,
+      d.actuator_length,
+      m.opt.disableflags & DisableBit.CLAMPCTRL,
+      d.act_dot,
+      d.actuator_force,
+      d.qfrc_actuator,
+      m.jnt_actfrclimited,
+      m.jnt_actfrcrange,
+      gravity_enabled,
+      m.body_treeid,
+      d.qfrc_applied,
+      d.tree_awake,
+      d.qfrc_bias,
+      d.qfrc_smooth,
+      m.body_weldid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.dof_parentid,
+      d.xfrc_applied,
+    ],
+    block_dim=32,
+  )
+
+
 @event_scope
 def fwd_velocity(m: Model, d: Data):
   """Velocity-dependent computations."""
@@ -3868,6 +4269,11 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
     factorize: Flag to factorize inertia matrix.
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
+  _qfrc_smooth_launch(m, d, enable_sleep)
+  _fwd_acceleration_solve(m, d, enable_sleep, factorize)
+
+
+def _qfrc_smooth_launch(m: Model, d: Data, enable_sleep: bool):
   wp.launch(
     _qfrc_smooth(enable_sleep),
     dim=(d.nworld, m.nv),
@@ -3884,6 +4290,8 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   )
   xfrc_accumulate(m, d, d.qfrc_smooth)
 
+
+def _fwd_acceleration_solve(m: Model, d: Data, enable_sleep: bool, factorize: bool):
   if smooth.skip_qacc_smooth(m, d):
     if enable_sleep and m.opt.integrator != IntegratorType.DISCRETE:
       island.update_active_dofs(m, d)
@@ -3929,16 +4337,31 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
     sensor.sensor_pos(m, d)
   _energy_pos(m, d)
 
-  fwd_velocity(m, d)
+  pre = pre_fused_supported(m, d)
+  if pre:
+    # the velocity stage, then actuator velocities, passive forces, actuation and qfrc_smooth in one
+    # kernel per world (only here: step1 / step2 and the stage functions keep their own order)
+    if smooth.velocity_fused_supported(m, d):
+      smooth.com_vel_rne(m, d)
+    else:
+      smooth.com_vel(m, d)
+      smooth.rne(m, d)
+    _pre_fused_launch(m, d)
+  else:
+    fwd_velocity(m, d)
   if not skip_sensor:
     sensor.sensor_vel(m, d)
   _energy_vel(m, d)
 
-  if not (m.opt.disableflags & DisableBit.ACTUATION):
-    if m.callback.control:
-      m.callback.control(m, d)
-  fwd_actuation(m, d)
-  fwd_acceleration(m, d, factorize=True)
+  if pre:
+    enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
+    _fwd_acceleration_solve(m, d, enable_sleep, True)
+  else:
+    if not (m.opt.disableflags & DisableBit.ACTUATION):
+      if m.callback.control:
+        m.callback.control(m, d)
+    fwd_actuation(m, d)
+    fwd_acceleration(m, d, factorize=True)
 
   solver.solve(m, d)
   if m.opt.integrator == IntegratorType.DISCRETE:
