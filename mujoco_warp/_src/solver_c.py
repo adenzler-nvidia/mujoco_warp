@@ -68,9 +68,9 @@ STUB = set(os.environ.get("MJW_C_STUB", "").split(","))
 _MGLOBAL = os.environ.get("MJW_C_MGLOBAL") == "1"
 # assembly: the member's J and C J staged in shared memory (coalesced loads, no dof search per pair)
 _HSTAGE = os.environ.get("MJW_C_HSTAGE", "1") == "1"
-_HCHUNK = int(os.environ.get("MJW_C_HCHUNK", "4"))  # group members staged together (1: one at a time)
+_HCHUNK = int(os.environ.get("MJW_C_HCHUNK", "1"))  # group members staged together (1: one at a time)
 _COPY_UNROLL = os.environ.get("MJW_C_COPY_UNROLL", "1") == "1"
-_HESS_INLINE = None if os.environ.get("MJW_C_HESS_INLINE") == "1" else False  # experiment: phases compiled out (results wrong)
+_HESS_INLINE = False if os.environ.get("MJW_C_HESS_INLINE") == "0" else None  # experiment: phases compiled out (results wrong)
 
 PHASES = ["init", "constraint+grad", "assembly", "factor", "trisolve", "ls setup", "ls loop", "update"]
 _P_FACTORS = 8
