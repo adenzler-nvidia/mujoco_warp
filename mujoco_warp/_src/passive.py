@@ -82,8 +82,8 @@ def ellipsoid_max_moment(size: wp.vec3, dir: int) -> float:
   return wp.static(8.0 / 15.0 * wp.pi) * d0 * _pow4(wp.max(d1, d2))
 
 
-@wp.kernel
-def _spring_damper_dof_passive(
+@wp.func
+def _spring_damper_dof_passive_body(
   # Model:
   opt_disableflags: int,
   qpos_spring: wp.array2d[float],
@@ -108,8 +108,10 @@ def _spring_damper_dof_passive(
   # Data out:
   qfrc_spring_out: wp.array2d[float],
   qfrc_damper_out: wp.array2d[float],
+  # In:
+  worldid: int,
+  jntid: int,
 ):
-  worldid, jntid = wp.tid()
   dofid = jnt_dofadr[jntid]
   jnttype = jnt_type[jntid]
   stiffness = jnt_stiffness[worldid % jnt_stiffness.shape[0], jntid]
@@ -228,6 +230,61 @@ def _spring_damper_dof_passive(
     ref_scalar = plastic_in[worldid, padr] if padr >= 0 else qpos_spring[qpos_spring_id, qposid]
     fdif = qpos_in[worldid, qposid] - ref_scalar
     qfrc_spring_out[worldid, dofid] = -fdif * util_misc._poly_force(stiffness, spoly, fdif, 0)
+
+
+@wp.kernel
+def _spring_damper_dof_passive(
+  # Model:
+  opt_disableflags: int,
+  qpos_spring: wp.array2d[float],
+  jnt_type: wp.array[int],
+  jnt_qposadr: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  jnt_actuatorid: wp.array[int],
+  jnt_plasticadr: wp.array[int],
+  jnt_stiffness: wp.array2d[float],
+  jnt_stiffnesspoly: wp.array2d[wp.vec2],
+  dof_damping: wp.array2d[float],
+  dof_dampingpoly: wp.array2d[wp.vec2],
+  actuator_trntype: wp.array[int],
+  actuator_trnid: wp.array[wp.vec2i],
+  actuator_damping: wp.array2d[float],
+  actuator_dampingpoly: wp.array2d[wp.vec2],
+  actuator_gear: wp.array2d[wp.spatial_vector],
+  # Data in:
+  qpos_in: wp.array2d[float],
+  qvel_in: wp.array2d[float],
+  plastic_in: wp.array2d[float],
+  # Data out:
+  qfrc_spring_out: wp.array2d[float],
+  qfrc_damper_out: wp.array2d[float],
+):
+  worldid, jntid = wp.tid()
+  _spring_damper_dof_passive_body(
+    opt_disableflags,
+    qpos_spring,
+    jnt_type,
+    jnt_qposadr,
+    jnt_dofadr,
+    jnt_actuatorid,
+    jnt_plasticadr,
+    jnt_stiffness,
+    jnt_stiffnesspoly,
+    dof_damping,
+    dof_dampingpoly,
+    actuator_trntype,
+    actuator_trnid,
+    actuator_damping,
+    actuator_dampingpoly,
+    actuator_gear,
+    qpos_in,
+    qvel_in,
+    plastic_in,
+    qfrc_spring_out,
+    qfrc_damper_out,
+    worldid,
+    jntid,
+  )
 
 
 @cache_kernel
@@ -405,8 +462,8 @@ def _spring_damper_flexedge_passive(nv: int, deterministic: bool = False):
   return kernel
 
 
-@wp.kernel
-def _gravity_force(
+@wp.func
+def _gravity_force_body(
   # Model:
   opt_gravity: wp.array[wp.vec3],
   body_parentid: wp.array[int],
@@ -422,8 +479,10 @@ def _gravity_force(
   cdof_in: wp.array2d[wp.spatial_vector],
   # Data out:
   qfrc_gravcomp_out: wp.array2d[float],
+  # In:
+  worldid: int,
+  dofid: int,
 ):
-  worldid, dofid = wp.tid()
   gravity = opt_gravity[worldid % opt_gravity.shape[0]]
 
   # the dof's subtree is the contiguous body range [b, b + body_subtreenum[b])
@@ -449,6 +508,43 @@ def _gravity_force(
       qfrc += wp.dot(jac, force)
 
   qfrc_gravcomp_out[worldid, dofid] = qfrc
+
+
+@wp.kernel
+def _gravity_force(
+  # Model:
+  opt_gravity: wp.array[wp.vec3],
+  body_parentid: wp.array[int],
+  body_rootid: wp.array[int],
+  body_mass: wp.array2d[float],
+  body_gravcomp: wp.array2d[float],
+  dof_bodyid: wp.array[int],
+  body_subtreenum: wp.array[int],
+  body_isdofancestor: wp.array2d[int],
+  # Data in:
+  xipos_in: wp.array2d[wp.vec3],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # Data out:
+  qfrc_gravcomp_out: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  _gravity_force_body(
+    opt_gravity,
+    body_parentid,
+    body_rootid,
+    body_mass,
+    body_gravcomp,
+    dof_bodyid,
+    body_subtreenum,
+    body_isdofancestor,
+    xipos_in,
+    subtree_com_in,
+    cdof_in,
+    qfrc_gravcomp_out,
+    worldid,
+    dofid,
+  )
 
 
 @wp.kernel
@@ -813,8 +909,8 @@ def _qfrc_adhesion(nv: int, deterministic: bool = False):
 
 @cache_kernel
 def _qfrc_passive_kernel(has_fluid: bool, flg_adhesion: bool, gravity_enabled: bool):
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
+  @wp.func
+  def body(
     # Model:
     jnt_actgravcomp: wp.array[int],
     dof_jntid: wp.array[int],
@@ -826,8 +922,10 @@ def _qfrc_passive_kernel(has_fluid: bool, flg_adhesion: bool, gravity_enabled: b
     qfrc_adhesion_in: wp.array2d[float],
     # Data out:
     qfrc_passive_out: wp.array2d[float],
+    # In:
+    worldid: int,
+    dofid: int,
   ):
-    worldid, dofid = wp.tid()
     qfrc_passive = qfrc_spring_in[worldid, dofid]
     qfrc_passive += qfrc_damper_in[worldid, dofid]
 
@@ -845,6 +943,36 @@ def _qfrc_passive_kernel(has_fluid: bool, flg_adhesion: bool, gravity_enabled: b
       qfrc_passive += qfrc_adhesion_in[worldid, dofid]
 
     qfrc_passive_out[worldid, dofid] = qfrc_passive
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    jnt_actgravcomp: wp.array[int],
+    dof_jntid: wp.array[int],
+    # Data in:
+    qfrc_spring_in: wp.array2d[float],
+    qfrc_damper_in: wp.array2d[float],
+    qfrc_gravcomp_in: wp.array2d[float],
+    qfrc_fluid_in: wp.array2d[float],
+    qfrc_adhesion_in: wp.array2d[float],
+    # Data out:
+    qfrc_passive_out: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    body(
+      jnt_actgravcomp,
+      dof_jntid,
+      qfrc_spring_in,
+      qfrc_damper_in,
+      qfrc_gravcomp_in,
+      qfrc_fluid_in,
+      qfrc_adhesion_in,
+      qfrc_passive_out,
+      worldid,
+      dofid,
+    )
+
+  kernel.body = body
 
   return kernel
 

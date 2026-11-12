@@ -2929,6 +2929,32 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     derivative.eff_build(m, d)
 
 
+@wp.func
+def _actuator_velocity_body(
+  # Data in:
+  qvel_in: wp.array2d[float],
+  moment_rownnz_in: wp.array2d[int],
+  moment_rowadr_in: wp.array2d[int],
+  moment_colind_in: wp.array2d[int],
+  actuator_moment_in: wp.array2d[float],
+  # Data out:
+  actuator_velocity_out: wp.array2d[float],
+  # In:
+  worldid: int,
+  actid: int,
+):
+  rownnz = moment_rownnz_in[worldid, actid]
+  rowadr = moment_rowadr_in[worldid, actid]
+
+  vel = float(0.0)
+  for i in range(rownnz):
+    sparseid = rowadr + i
+    colind = moment_colind_in[worldid, sparseid]
+    vel += actuator_moment_in[worldid, sparseid] * qvel_in[worldid, colind]
+
+  actuator_velocity_out[worldid, actid] = vel
+
+
 @wp.kernel
 def _actuator_velocity(
   # Data in:
@@ -2941,17 +2967,9 @@ def _actuator_velocity(
   actuator_velocity_out: wp.array2d[float],
 ):
   worldid, actid = wp.tid()
-
-  rownnz = moment_rownnz_in[worldid, actid]
-  rowadr = moment_rowadr_in[worldid, actid]
-
-  vel = float(0.0)
-  for i in range(rownnz):
-    sparseid = rowadr + i
-    colind = moment_colind_in[worldid, sparseid]
-    vel += actuator_moment_in[worldid, sparseid] * qvel_in[worldid, colind]
-
-  actuator_velocity_out[worldid, actid] = vel
+  _actuator_velocity_body(
+    qvel_in, moment_rownnz_in, moment_rowadr_in, moment_colind_in, actuator_moment_in, actuator_velocity_out, worldid, actid
+  )
 
 
 @wp.kernel
@@ -3011,8 +3029,8 @@ def fwd_velocity(m: Model, d: Data):
     derivative.eff_shift(m, d)
 
 
-@wp.kernel
-def _actuator_force(
+@wp.func
+def _actuator_force_body(
   # Model:
   na: int,
   ntendon: int,
@@ -3051,9 +3069,10 @@ def _actuator_force(
   # Data out:
   act_dot_out: wp.array2d[float],
   actuator_force_out: wp.array2d[float],
+  # In:
+  worldid: int,
+  uid: int,
 ):
-  worldid, uid = wp.tid()
-
   actuator_ctrlrange_id = worldid % actuator_ctrlrange.shape[0]
 
   uadr = actuator_ctrladr[uid]
@@ -3345,6 +3364,88 @@ def _actuator_force(
   actuator_force_out[worldid, uid] = force
 
 
+@wp.kernel
+def _actuator_force(
+  # Model:
+  na: int,
+  ntendon: int,
+  opt_timestep: wp.array[float],
+  jnt_type: wp.array[int],
+  actuator_trntype: wp.array[int],
+  actuator_dyntype: wp.array[int],
+  actuator_gaintype: wp.array[int],
+  actuator_biastype: wp.array[int],
+  actuator_ctrladr: wp.array[int],
+  actuator_ctrlnum: wp.array[int],
+  actuator_ctrlspec: wp.array[int],
+  actuator_actadr: wp.array[int],
+  actuator_actnum: wp.array[int],
+  actuator_trnid: wp.array[wp.vec2i],
+  actuator_dynprm: wp.array2d[vec10],
+  actuator_gainprm: wp.array2d[vec10],
+  actuator_biasprm: wp.array2d[vec10],
+  actuator_actlimited: wp.array[bool],
+  actuator_actrange: wp.array2d[wp.vec2],
+  actuator_actearly: wp.array[bool],
+  actuator_forcelimited: wp.array[bool],
+  actuator_forcerange: wp.array2d[wp.vec2],
+  actuator_ctrllimited: wp.array[bool],
+  actuator_ctrlrange: wp.array2d[wp.vec2],
+  actuator_gear: wp.array2d[wp.spatial_vector],
+  actuator_acc0: wp.array2d[float],
+  actuator_lengthrange: wp.array2d[wp.vec2],
+  # Data in:
+  act_in: wp.array2d[float],
+  ctrl_in: wp.array2d[float],
+  actuator_length_in: wp.array2d[float],
+  actuator_velocity_in: wp.array2d[float],
+  # In:
+  dsbl_clampctrl: int,
+  # Data out:
+  act_dot_out: wp.array2d[float],
+  actuator_force_out: wp.array2d[float],
+):
+  worldid, uid = wp.tid()
+  _actuator_force_body(
+    na,
+    ntendon,
+    opt_timestep,
+    jnt_type,
+    actuator_trntype,
+    actuator_dyntype,
+    actuator_gaintype,
+    actuator_biastype,
+    actuator_ctrladr,
+    actuator_ctrlnum,
+    actuator_ctrlspec,
+    actuator_actadr,
+    actuator_actnum,
+    actuator_trnid,
+    actuator_dynprm,
+    actuator_gainprm,
+    actuator_biasprm,
+    actuator_actlimited,
+    actuator_actrange,
+    actuator_actearly,
+    actuator_forcelimited,
+    actuator_forcerange,
+    actuator_ctrllimited,
+    actuator_ctrlrange,
+    actuator_gear,
+    actuator_acc0,
+    actuator_lengthrange,
+    act_in,
+    ctrl_in,
+    actuator_length_in,
+    actuator_velocity_in,
+    dsbl_clampctrl,
+    act_dot_out,
+    actuator_force_out,
+    worldid,
+    uid,
+  )
+
+
 @cache_kernel
 def _tendon_actuator_force(deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -3444,6 +3545,30 @@ def _qfrc_actuator(nv: int, deterministic: bool = False):
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
     module_options["deterministic_max_records"] = nv
 
+  @wp.func
+  def body(
+    # Data in:
+    moment_rownnz_in: wp.array2d[int],
+    moment_rowadr_in: wp.array2d[int],
+    moment_colind_in: wp.array2d[int],
+    actuator_moment_in: wp.array2d[float],
+    actuator_force_in: wp.array2d[float],
+    # Data out:
+    qfrc_actuator_out: wp.array2d[float],
+    # In:
+    worldid: int,
+    actid: int,
+  ):
+    rownnz = moment_rownnz_in[worldid, actid]
+    rowadr = moment_rowadr_in[worldid, actid]
+    act_force = actuator_force_in[worldid, actid]
+
+    for i in range(rownnz):
+      sparseid = rowadr + i
+      colind = moment_colind_in[worldid, sparseid]
+      qfrc = actuator_moment_in[worldid, sparseid] * act_force
+      wp.atomic_add(qfrc_actuator_out[worldid], colind, qfrc)
+
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Data in:
@@ -3456,18 +3581,54 @@ def _qfrc_actuator(nv: int, deterministic: bool = False):
     qfrc_actuator_out: wp.array2d[float],
   ):
     worldid, actid = wp.tid()
+    body(
+      moment_rownnz_in,
+      moment_rowadr_in,
+      moment_colind_in,
+      actuator_moment_in,
+      actuator_force_in,
+      qfrc_actuator_out,
+      worldid,
+      actid,
+    )
 
-    rownnz = moment_rownnz_in[worldid, actid]
-    rowadr = moment_rowadr_in[worldid, actid]
-    act_force = actuator_force_in[worldid, actid]
-
-    for i in range(rownnz):
-      sparseid = rowadr + i
-      colind = moment_colind_in[worldid, sparseid]
-      qfrc = actuator_moment_in[worldid, sparseid] * act_force
-      wp.atomic_add(qfrc_actuator_out[worldid], colind, qfrc)
+  kernel.body = body
 
   return kernel
+
+
+@wp.func
+def _qfrc_actuator_gravcomp_limits_body(
+  # Model:
+  jnt_actfrclimited: wp.array[bool],
+  jnt_actgravcomp: wp.array[int],
+  jnt_actfrcrange: wp.array2d[wp.vec2],
+  dof_jntid: wp.array[int],
+  # Data in:
+  qfrc_gravcomp_in: wp.array2d[float],
+  qfrc_actuator_in: wp.array2d[float],
+  # In:
+  gravity_enabled: bool,
+  # Data out:
+  qfrc_actuator_out: wp.array2d[float],
+  # In:
+  worldid: int,
+  dofid: int,
+):
+  jntid = dof_jntid[dofid]
+
+  qfrc = qfrc_actuator_in[worldid, dofid]
+
+  # actuator-level gravity compensation, skip if added as passive force
+  if gravity_enabled and jnt_actgravcomp[jntid]:
+    qfrc += qfrc_gravcomp_in[worldid, dofid]
+
+  # limits
+  if jnt_actfrclimited[jntid]:
+    frcrange = jnt_actfrcrange[worldid % jnt_actfrcrange.shape[0], jntid]
+    qfrc = wp.clamp(qfrc, frcrange[0], frcrange[1])
+
+  qfrc_actuator_out[worldid, dofid] = qfrc
 
 
 @wp.kernel
@@ -3486,20 +3647,18 @@ def _qfrc_actuator_gravcomp_limits(
   qfrc_actuator_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
-  jntid = dof_jntid[dofid]
-
-  qfrc = qfrc_actuator_in[worldid, dofid]
-
-  # actuator-level gravity compensation, skip if added as passive force
-  if gravity_enabled and jnt_actgravcomp[jntid]:
-    qfrc += qfrc_gravcomp_in[worldid, dofid]
-
-  # limits
-  if jnt_actfrclimited[jntid]:
-    frcrange = jnt_actfrcrange[worldid % jnt_actfrcrange.shape[0], jntid]
-    qfrc = wp.clamp(qfrc, frcrange[0], frcrange[1])
-
-  qfrc_actuator_out[worldid, dofid] = qfrc
+  _qfrc_actuator_gravcomp_limits_body(
+    jnt_actfrclimited,
+    jnt_actgravcomp,
+    jnt_actfrcrange,
+    dof_jntid,
+    qfrc_gravcomp_in,
+    qfrc_actuator_in,
+    gravity_enabled,
+    qfrc_actuator_out,
+    worldid,
+    dofid,
+  )
 
 
 @event_scope
@@ -3635,6 +3794,37 @@ def fwd_actuation(m: Model, d: Data):
 
 @cache_kernel
 def _qfrc_smooth(enable_sleep: bool):
+  @wp.func
+  def body(
+    # Model:
+    body_treeid: wp.array[int],
+    dof_bodyid: wp.array[int],
+    # Data in:
+    qfrc_applied_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
+    qfrc_bias_in: wp.array2d[float],
+    qfrc_passive_in: wp.array2d[float],
+    qfrc_actuator_in: wp.array2d[float],
+    # Data out:
+    qfrc_smooth_out: wp.array2d[float],
+    # In:
+    worldid: int,
+    dofid: int,
+  ):
+    if wp.static(enable_sleep):
+      bodyid = dof_bodyid[dofid]
+      tree = body_treeid[bodyid]
+      if tree >= 0 and tree_awake_in[worldid, tree] == 0:
+        qfrc_smooth_out[worldid, dofid] = 0.0
+        return
+
+    qfrc_smooth_out[worldid, dofid] = (
+      qfrc_passive_in[worldid, dofid]
+      - qfrc_bias_in[worldid, dofid]
+      + qfrc_actuator_in[worldid, dofid]
+      + qfrc_applied_in[worldid, dofid]
+    )
+
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -3650,20 +3840,20 @@ def _qfrc_smooth(enable_sleep: bool):
     qfrc_smooth_out: wp.array2d[float],
   ):
     worldid, dofid = wp.tid()
-
-    if wp.static(enable_sleep):
-      bodyid = dof_bodyid[dofid]
-      tree = body_treeid[bodyid]
-      if tree >= 0 and tree_awake_in[worldid, tree] == 0:
-        qfrc_smooth_out[worldid, dofid] = 0.0
-        return
-
-    qfrc_smooth_out[worldid, dofid] = (
-      qfrc_passive_in[worldid, dofid]
-      - qfrc_bias_in[worldid, dofid]
-      + qfrc_actuator_in[worldid, dofid]
-      + qfrc_applied_in[worldid, dofid]
+    body(
+      body_treeid,
+      dof_bodyid,
+      qfrc_applied_in,
+      tree_awake_in,
+      qfrc_bias_in,
+      qfrc_passive_in,
+      qfrc_actuator_in,
+      qfrc_smooth_out,
+      worldid,
+      dofid,
     )
+
+  kernel.body = body
 
   return kernel
 

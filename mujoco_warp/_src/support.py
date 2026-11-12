@@ -1009,8 +1009,8 @@ def _apply_ft_scatter(nv: int, deterministic: bool = False):
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
     module_options["deterministic_max_records"] = nv
 
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
+  @wp.func
+  def body(
     # Model:
     body_rootid: wp.array[int],
     body_weldid: wp.array[int],
@@ -1025,9 +1025,10 @@ def _apply_ft_scatter(nv: int, deterministic: bool = False):
     ft_in: wp.array2d[wp.spatial_vector],
     # Out:
     qfrc_out: wp.array2d[float],
+    # In:
+    worldid: int,
+    bodyid: int,
   ):
-    worldid, bodyid = wp.tid()
-
     # J' ft over the ancestor dofs of bodies with a wrench
     ft = ft_in[worldid, bodyid]
     if ft == wp.spatial_vector():
@@ -1047,6 +1048,41 @@ def _apply_ft_scatter(nv: int, deterministic: bool = False):
       qfrc = wp.dot(wp.spatial_bottom(cdof), force) + wp.dot(wp.spatial_top(cdof), torque)
       wp.atomic_add(qfrc_out[worldid], dofid, qfrc)
       dofid = dof_parentid[dofid]
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    dof_parentid: wp.array[int],
+    # Data in:
+    xipos_in: wp.array2d[wp.vec3],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    # In:
+    ft_in: wp.array2d[wp.spatial_vector],
+    # Out:
+    qfrc_out: wp.array2d[float],
+  ):
+    worldid, bodyid = wp.tid()
+    body(
+      body_rootid,
+      body_weldid,
+      body_dofnum,
+      body_dofadr,
+      dof_parentid,
+      xipos_in,
+      subtree_com_in,
+      cdof_in,
+      ft_in,
+      qfrc_out,
+      worldid,
+      bodyid,
+    )
+
+  kernel.body = body
 
   return kernel
 
