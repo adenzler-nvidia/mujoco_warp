@@ -62,15 +62,15 @@ NR_MAX = int(os.environ.get("MJW_C_NR", "128"))  # rows in shared memory
 _MAXREG = int(os.environ.get("MJW_C_MAXREG", "0"))
 _ORDER = os.environ.get("MJW_C_ORDER", "1") == "1"
 _LS_MAX = 40
-STUB = set(os.environ.get("MJW_C_STUB", "").split(","))
-# the Hessian assembly not inlined: its registers stay out of the Newton loop's allocation
+STUB = set(os.environ.get("MJW_C_STUB", "").split(","))  # experiment: phases compiled out (results wrong)
 # M (packed) in a per-world global scratch instead of shared memory (more worlds per SM)
 _MGLOBAL = os.environ.get("MJW_C_MGLOBAL") == "1"
 # assembly: the member's J and C J staged in shared memory (coalesced loads, no dof search per pair)
 _HSTAGE = os.environ.get("MJW_C_HSTAGE", "1") == "1"
 _HCHUNK = int(os.environ.get("MJW_C_HCHUNK", "1"))  # group members staged together (1: one at a time)
 _COPY_UNROLL = os.environ.get("MJW_C_COPY_UNROLL", "1") == "1"
-_HESS_INLINE = False if os.environ.get("MJW_C_HESS_INLINE") == "0" else None  # experiment: phases compiled out (results wrong)
+# the Hessian assembly inlined (MJW_C_HESS_INLINE=0: a separate function)
+_HESS_INLINE = False if os.environ.get("MJW_C_HESS_INLINE") == "0" else None
 
 PHASES = ["init", "constraint+grad", "assembly", "factor", "trisolve", "ls setup", "ls loop", "update"]
 _P_FACTORS = 8
@@ -577,7 +577,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
             if wp.static(_HSTAGE):
               # the member's frame rows J (coalesced) and G = C J into shared memory, then the pairs
               _syncwarp()
-              for k in range(lane, nsup, 32):
+              for k in range(lane, wp.static(0 if "gstage" in STUB else 1) * nsup, 32):
                 jn = ldhj(hJ_in, w, jb + k)
                 j1 = ldhj(hJ_in, w, jb + HK + k)
                 j2 = ldhj(hJ_in, w, jb + 2 * HK + k)
@@ -588,7 +588,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
                 sGJ(1, 4 * HK + k, q1 * jn + q2 * j1)
                 sGJ(1, 5 * HK + k, q3 * jn + q4 * j2)
               _syncwarp()
-              for jj in range(wp.static(HPAIRS)):
+              for jj in range(wp.static(0 if "gpairs" in STUB else HPAIRS)):
                 if lane + 32 * jj < npairs:
                   pa = hpa[jj]
                   pb = hpb[jj]
@@ -610,7 +610,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
                     + ldhj(hJ_in, w, jb + HK + pa) * (q1 * jnb + q2 * j1b)
                     + ldhj(hJ_in, w, jb + 2 * HK + pa) * (q3 * jnb + q4 * j2b)
                   )
-        for jj in range(wp.static(HPAIRS)):
+        for jj in range(wp.static(0 if "grmw" in STUB else HPAIRS)):
           if lane + 32 * jj < npairs:
             if wp.static(_HSTAGE):
               he = tri(sGd(0, hpa[jj], 0), sGd(0, hpb[jj], 0))
