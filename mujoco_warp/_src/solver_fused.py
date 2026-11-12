@@ -860,6 +860,94 @@ def _solve_fused(
       _syncwarp()
     return wp.vec4(x0, x1, id0, id1)
 
+  @wp.func(inline=_TAIL_INLINE)
+  def impl_tail_fn(
+    w: int,
+    lane: int,
+    nh: int,
+    Mg: wp.array2d[float],
+    M_elemid: wp.array2d[int],
+    opt_timestep: wp.array[float],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    moment_rownnz_in: wp.array2d[int],
+    moment_rowadr_in: wp.array2d[int],
+    moment_colind_in: wp.array2d[int],
+    actuator_moment_in: wp.array2d[float],
+    impl_vel_in: wp.array2d[float],
+    qvel_in: wp.array2d[float],
+    qpos_in: wp.array2d[float],
+    qvel_next_out: wp.array2d[float],
+    qpos_next_out: wp.array2d[float],
+  ):
+    # implicitfast (NablaEngine's k_post): A = M - h qDeriv, A x = M qacc, then the next qvel, qpos
+    # (to scratch arrays: forward's later stages still read the current state)
+    dt = opt_timestep[w % opt_timestep.shape[0]]
+    _syncwarp()
+    for e in range(lane, NTRI, 32):
+      sC(1, e, 0.0)
+    _syncwarp()
+    if wp.static(impl_act):
+      for a in range(lane, impl_vel_in.shape[1], 32):
+        vel = impl_vel_in[w, a]
+        if vel != 0.0:
+          mrn = moment_rownnz_in[w, a]
+          mra = moment_rowadr_in[w, a]
+          for i in range(mrn):
+            mi = actuator_moment_in[w, mra + i]
+            dofi = moment_colind_in[w, mra + i]
+            for j in range(i + 1):
+              mj = actuator_moment_in[w, mra + j]
+              dofj = moment_colind_in[w, mra + j]
+              if mi != 0.0 and mj != 0.0 and M_elemid[dofi, dofj] >= 0:
+                sC(2, tri(wp.max(dofi, dofj), wp.min(dofi, dofj)), mi * mj * vel)
+      _syncwarp()
+    for e in range(lane, NTRI, 32):
+      i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
+      if (i + 1) * (i + 2) // 2 <= e:
+        i += 1
+      j = e - i * (i + 1) // 2
+      q = sC(0, e, 0.0)
+      if wp.static(impl_damper):
+        if i == j:
+          damping, dpoly = dof_damping_total(
+            jnt_actuatorid,
+            dof_jntid,
+            dof_damping,
+            dof_dampingpoly,
+            actuator_trntype,
+            actuator_trnid,
+            actuator_damping,
+            actuator_dampingpoly,
+            actuator_gear,
+            w,
+            i,
+          )
+          q -= poly_force_deriv(damping, dpoly, qvel_in[w, i], 1)
+      sL(1, e, mget(Mg, w, e) - dt * q)
+    for i in range(lane, NV, 32):
+      sV(1, V_GRAD + i, sV(0, V_MA + i, 0.0))
+    _syncwarp()
+    fsi = factor_solve(lane, nh)
+    if lane < NH:
+      qvel_next_out[w, lane] = qvel_in[w, lane] + dt * fsi[0]
+    if wp.static(NT > 0):
+      if lane < NT:
+        qvel_next_out[w, NH + lane] = qvel_in[w, NH + lane] + dt * fsi[1]
+    _syncwarp()
+    for jn in range(lane, jnt_type.shape[0], 32):
+      next_position_jnt(dt, jnt_type[jn], jnt_qposadr[jn], jnt_dofadr[jn], qpos_in[w], qvel_next_out[w], 1.0, qpos_next_out[w])
+
   @wp.kernel(
     module="unique",
     enable_backward=False,
@@ -1879,65 +1967,35 @@ def _solve_fused(
         prof_out[w, _P_NITER] = wp.int64(niter)
 
     if wp.static(IMPL_TAIL):
-      # implicitfast (NablaEngine's k_post): A = M - h qDeriv, A x = M qacc, then the next qvel, qpos
-      # (to scratch arrays: forward's later stages still read the current state)
-      dt = opt_timestep[w % opt_timestep.shape[0]]
-      _syncwarp()
-      for e in range(lane, NTRI, 32):
-        sC(1, e, 0.0)
-      _syncwarp()
-      if wp.static(impl_act):
-        for a in range(lane, impl_vel_in.shape[1], 32):
-          vel = impl_vel_in[w, a]
-          if vel != 0.0:
-            mrn = moment_rownnz_in[w, a]
-            mra = moment_rowadr_in[w, a]
-            for i in range(mrn):
-              mi = actuator_moment_in[w, mra + i]
-              dofi = moment_colind_in[w, mra + i]
-              for j in range(i + 1):
-                mj = actuator_moment_in[w, mra + j]
-                dofj = moment_colind_in[w, mra + j]
-                if mi != 0.0 and mj != 0.0 and M_elemid[dofi, dofj] >= 0:
-                  sC(2, tri(wp.max(dofi, dofj), wp.min(dofi, dofj)), mi * mj * vel)
-        _syncwarp()
-      for e in range(lane, NTRI, 32):
-        i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
-        if (i + 1) * (i + 2) // 2 <= e:
-          i += 1
-        j = e - i * (i + 1) // 2
-        q = sC(0, e, 0.0)
-        if wp.static(impl_damper):
-          if i == j:
-            damping, dpoly = dof_damping_total(
-              jnt_actuatorid,
-              dof_jntid,
-              dof_damping,
-              dof_dampingpoly,
-              actuator_trntype,
-              actuator_trnid,
-              actuator_damping,
-              actuator_dampingpoly,
-              actuator_gear,
-              w,
-              i,
-            )
-            q -= poly_force_deriv(damping, dpoly, qvel_in[w, i], 1)
-        sL(1, e, mget(Mg, w, e) - dt * q)
-      for i in range(lane, NV, 32):
-        sV(1, V_GRAD + i, sV(0, V_MA + i, 0.0))
-      _syncwarp()
-      fsi = factor_solve(lane, nh)
-      if lane < NH:
-        qvel_next_out[w, lane] = qvel_in[w, lane] + dt * fsi[0]
-      if wp.static(NT > 0):
-        if lane < NT:
-          qvel_next_out[w, NH + lane] = qvel_in[w, NH + lane] + dt * fsi[1]
-      _syncwarp()
-      for jn in range(lane, jnt_type.shape[0], 32):
-        next_position_jnt(
-          dt, jnt_type[jn], jnt_qposadr[jn], jnt_dofadr[jn], qpos_in[w], qvel_next_out[w], 1.0, qpos_next_out[w]
-        )
+      impl_tail_fn(
+        w,
+        lane,
+        nh,
+        Mg,
+        M_elemid,
+        opt_timestep,
+        jnt_type,
+        jnt_qposadr,
+        jnt_dofadr,
+        jnt_actuatorid,
+        dof_jntid,
+        dof_damping,
+        dof_dampingpoly,
+        actuator_trntype,
+        actuator_trnid,
+        actuator_damping,
+        actuator_dampingpoly,
+        actuator_gear,
+        moment_rownnz_in,
+        moment_rowadr_in,
+        moment_colind_in,
+        actuator_moment_in,
+        impl_vel_in,
+        qvel_in,
+        qpos_in,
+        qvel_next_out,
+        qpos_next_out,
+      )
 
   return kernel
 
@@ -1997,6 +2055,7 @@ _STEP = False
 _TAIL_RESULT = None  # (qvel_next, qpos_next) of the last solve that integrated
 _TAIL_BUF = {}
 _IMPL_TAIL = os.environ.get("MJW_IMPL_TAIL") == "1"
+_TAIL_INLINE = None if os.environ.get("MJW_IMPL_TAIL_INLINE") == "1" else False
 
 
 def _impl_tail(m: types.Model, d: types.Data) -> bool:
