@@ -2648,8 +2648,12 @@ def implicitfast_supported(m: Model, d: Data) -> bool:
   )
 
 
+_IMPL_ABL = set(__import__("os").environ.get("MJW_IMPL_ABL", "").split(","))  # experiment: parts compiled out
+
+
 @cache_kernel
 def _implicitfast_fused(nv: int, actuation: bool, damper: bool):
+  actuation = actuation and "act" not in _IMPL_ABL
   C = solver_fused._warp_chol(nv)
   NV, NTRI, NH, sL, sy, tri, factor_solve = (C[k] for k in ("NV", "NTRI", "NH", "sL", "sy", "tri", "factor_solve"))
 
@@ -2744,11 +2748,12 @@ def _implicitfast_fused(nv: int, actuation: bool, damper: bool):
     solver_fused._syncwarp()
 
     # qacc = A^-1 M qacc_constraint; qvel += h qacc, then positions with the new velocities
-    factor_solve(lane, nh)
+    if wp.static("factor" not in _IMPL_ABL):
+      factor_solve(lane, nh)
     for i in range(lane, NV, 32):
       qvel[w, i] = qvel[w, i] + dt * sy(0, i, 0.0)
     solver_fused._syncwarp()
-    for jn in range(lane, jnt_type.shape[0], 32):
+    for jn in range(lane, wp.static(0 if "pos" in _IMPL_ABL else 1) * jnt_type.shape[0], 32):
       _next_position_jnt(dt, jnt_type[jn], jnt_qposadr[jn], jnt_dofadr[jn], qpos[w], qvel[w], 1.0, qpos[w])
 
   return kernel
