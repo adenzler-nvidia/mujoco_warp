@@ -61,6 +61,11 @@ _C = os.environ.get("MJW_SOLVER_C") == "1"
 NR_MAX = int(os.environ.get("MJW_C_NR", "128"))  # rows in shared memory
 _MAXREG = int(os.environ.get("MJW_C_MAXREG", "0"))
 _LS_MAX = 40
+STUB = set(os.environ.get("MJW_C_STUB", "").split(","))
+# the Hessian assembly not inlined: its registers stay out of the Newton loop's allocation
+# M (packed) in a per-world global scratch instead of shared memory (more worlds per SM)
+_MGLOBAL = os.environ.get("MJW_C_MGLOBAL") == "1"
+_HESS_INLINE = None if os.environ.get("MJW_C_HESS_INLINE") == "1" else False  # experiment: phases compiled out (results wrong)
 
 PHASES = ["init", "constraint+grad", "assembly", "factor", "trisolve", "ls setup", "ls loop", "update"]
 _P_FACTORS = 8
@@ -96,8 +101,24 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
   V_QACC, V_MA, V_QSM, V_GRAD, V_P, V_MP = (k * NV for k in range(6))
   V_JTF = V_MP
 
-  @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
-  def sM(op: int, i: int, v: float) -> float: ...
+  @wp.func_native(f"__shared__ float buf[{1 if _MGLOBAL else NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sM_(op: int, i: int, v: float) -> float: ...
+
+  @wp.func_native(f"float* c = ((float*)a.data) + (long long)w * {NTRI} + i; if (op == 1) *c = v; return *c;")
+  def gM(op: int, a: wp.array2d[float], w: int, i: int, v: float) -> float: ...
+
+  @wp.func
+  def mget(Mg: wp.array2d[float], w: int, i: int) -> float:
+    if wp.static(_MGLOBAL):
+      return gM(0, Mg, w, i, 0.0)
+    return sM_(0, i, 0.0)
+
+  @wp.func
+  def mset(Mg: wp.array2d[float], w: int, i: int, v: float):
+    if wp.static(_MGLOBAL):
+      gM(1, Mg, w, i, v)
+    else:
+      sM_(1, i, v)
 
   @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
   def sL(op: int, i: int, v: float) -> float: ...
@@ -244,11 +265,11 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     _syncwarp()
 
   @wp.func
-  def matvec(lane: int, nv: int, off: int, out: int):
+  def matvec(Mg: wp.array2d[float], w: int, lane: int, nv: int, off: int, out: int):
     for i in range(lane, NV, 32):
       s = float(0.0)
       for j in range(nv):
-        s += sM(0, trim(i, j), 0.0) * sV(0, off + j, 0.0)
+        s += mget(Mg, w, trim(i, j)) * sV(0, off + j, 0.0)
       sV(1, out + i, s)
 
   @wp.func
@@ -368,6 +389,122 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     _syncwarp()
     return wp.vec4(x0, x1, id0, id1)
 
+  @wp.func(inline=_HESS_INLINE)
+  def hessian(
+    Mg: wp.array2d[float],
+    lane: int,
+    w: int,
+    nefc: int,
+    ncw: int,
+    efc_D_in: wp.array2d[float],
+    hmeta_in: wp.array2d[wp.vec4],
+    hmask_in: wp.array2d[wp.uint64],
+    hJ_in: wp.array2d[float],
+  ):
+    # H = M + the quadratic rows: single-entry rows on the diagonal, contacts per support group
+    for e in range(lane, NTRI, 32):
+      sL(1, e, mget(Mg, w, e))
+    _syncwarp()
+    for t in range(wp.static(RT)):
+      if 32 * t < nefc:
+        r_own = lane + 32 * t
+        sq = int(0)
+        if r_own < nefc:
+          if sMap(0, r_own, 0) < 0 and sZ(0, r_own, 0) == _QUADRATIC:
+            sq = 1
+        bits = _ballot(sq)
+        while bits != wp.uint32(0):
+          src = _ffs(bits)
+          bits = _clear_low32(bits)
+          r = src + 32 * t
+          if lane == 0:
+            cf = sCoef(0, r, 0.0)
+            de = tri(sDof(0, r, 0), sDof(0, r, 0))
+            sL(1, de, sL(0, de, 0.0) + ldr(efc_D_in, w, r) * cf * cf)
+    _syncwarp()
+    for hc0 in range(0, wp.static(0 if "hess" in STUB else 1) * ncw, 32):
+      hc = hc0 + lane
+      k0 = float(0.0)
+      k1 = float(0.0)
+      k2 = float(0.0)
+      k3 = float(0.0)
+      k4 = float(0.0)
+      hm = wp.uint64(0)
+      if hc < ncw:
+        meta = hmeta_in[w, hc]
+        r0 = int(meta[0])
+        nr = int(meta[1])
+        dd0 = float(0.0)
+        dd1 = float(0.0)
+        dd2 = float(0.0)
+        dd3 = float(0.0)
+        if sZ(0, r0, 0) == _QUADRATIC:
+          dd0 = ldr(efc_D_in, w, r0)
+        if nr > 1:
+          if sZ(0, r0 + 1, 0) == _QUADRATIC:
+            dd1 = ldr(efc_D_in, w, r0 + 1)
+        if nr > 2:
+          if sZ(0, r0 + 2, 0) == _QUADRATIC:
+            dd2 = ldr(efc_D_in, w, r0 + 2)
+        if nr > 3:
+          if sZ(0, r0 + 3, 0) == _QUADRATIC:
+            dd3 = ldr(efc_D_in, w, r0 + 3)
+        k0 = dd0 + dd1 + dd2 + dd3
+        k1 = meta[2] * (dd0 - dd1)
+        k2 = meta[2] * meta[2] * (dd0 + dd1)
+        k3 = meta[3] * (dd2 - dd3)
+        k4 = meta[3] * meta[3] * (dd2 + dd3)
+        hm = hmask_in[w, hc]
+      hact = int(k0 != 0.0)
+      hkey = hm
+      if hact == 0:
+        hkey = ~wp.uint64(0) - wp.uint64(lane)
+      grp = _match_any64(hkey)
+      lead = _ballot(int(hact != 0 and _ffs(grp) == lane))
+      while lead != wp.uint32(0):
+        hgl = _ffs(lead)
+        lead = _clear_low32(lead)
+        gm = _shfl_u(grp, hgl)
+        mk = _mk64(_shfl_u(_lo32(hm), hgl), _shfl_u(_hi32(hm), hgl))
+        nsup = _popc64(mk)
+        npairs = nsup * (nsup + 1) // 2
+        hv = vecp()
+        hpa = vecpi()
+        hpb = vecpi()
+        for jj in range(wp.static(HPAIRS)):
+          pq = lane + 32 * jj
+          pa = int((wp.sqrt(float(8 * pq + 1)) - 1.0) * 0.5)
+          if (pa + 1) * (pa + 2) // 2 <= pq:
+            pa += 1
+          hpa[jj] = pa
+          hpb[jj] = pq - pa * (pa + 1) // 2
+        while gm != wp.uint32(0):
+          ci = _ffs(gm)
+          gm = _clear_low32(gm)
+          q0 = _shfl_f(k0, ci)
+          q1 = _shfl_f(k1, ci)
+          q2 = _shfl_f(k2, ci)
+          q3 = _shfl_f(k3, ci)
+          q4 = _shfl_f(k4, ci)
+          jb = 3 * (hc0 + ci) * HK
+          for jj in range(wp.static(HPAIRS)):
+            if lane + 32 * jj < npairs:
+              pa = hpa[jj]
+              pb = hpb[jj]
+              jnb = ldhj(hJ_in, w, jb + pb)
+              j1b = ldhj(hJ_in, w, jb + HK + pb)
+              j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
+              hv[jj] = hv[jj] + (
+                ldhj(hJ_in, w, jb + pa) * (q0 * jnb + q1 * j1b + q3 * j2b)
+                + ldhj(hJ_in, w, jb + HK + pa) * (q1 * jnb + q2 * j1b)
+                + ldhj(hJ_in, w, jb + 2 * HK + pa) * (q3 * jnb + q4 * j2b)
+              )
+        for jj in range(wp.static(HPAIRS)):
+          if lane + 32 * jj < npairs:
+            he = tri(_nth_bit64(mk, hpa[jj]), _nth_bit64(mk, hpb[jj]))
+            sL(1, he, sL(0, he, 0.0) + hv[jj])
+        _syncwarp()
+
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=_MAXREG or None)
   def kernel(
     # Model:
@@ -376,6 +513,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     opt_iterations: int,
     opt_ls_iterations: int,
     tri_madr: wp.array[int],
+    Mg: wp.array2d[float],
     # Data in:
     M_in: wp.array2d[float],
     ne_in: wp.array[int],
@@ -404,6 +542,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     qfrc_constraint_out: wp.array2d[float],
     solver_niter_out: wp.array[int],
     fallback_out: wp.array[int],
+    any_fallback_out: wp.array[int],
     prof_out: wp.array2d[wp.int64],
   ):
     w, lane = wp.tid()
@@ -441,6 +580,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     if _uni(int(_warp_any(bad) == 0)) == 0:
       if lane == 0:
         fallback_out[w] = 1
+        any_fallback_out[0] = 1
       return
     if lane == 0:
       fallback_out[w] = 0
@@ -457,7 +597,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
           tr += v
         else:
           v = M_in[w, madr]
-      sM(1, e, v)
+      mset(Mg, w, e, v)
     scale = 1.0 / wp.max(types.MJ_MINVAL, _warp_sum(tr))
     for i in range(lane, NV, 32):
       q = qacc_warmstart_in[w, i]
@@ -470,7 +610,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
       sV(1, V_QACC + i, q)
       sV(1, V_QSM + i, qfrc_smooth_in[w, i])
     _syncwarp()
-    matvec(lane, nv, V_QACC, V_MA)
+    matvec(Mg, w, lane, nv, V_QACC, V_MA)
     rows_jv(lane, w, nefc, ncw, V_QACC, hmeta_in, hmask_in, hJ_in)
     for r in range(lane, nefc, 32):
       sJar(1, r, sJv(0, r, 0.0) - ldr(efc_aref_in, w, r))
@@ -520,7 +660,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
       # contacts: gathered per dof over the supports (NablaEngine's rows_jtf)
       acc0 = float(0.0)
       acc1 = float(0.0)
-      for c0 in range(0, ncw, 32):
+      for c0 in range(0, wp.static(0 if "jtf" in STUB else 1) * ncw, 32):
         hc = c0 + lane
         glo = wp.uint32(0)
         ghi = wp.uint32(0)
@@ -606,111 +746,11 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
         if wp.static(PROF):
           if lane == 0:
             prof_out[w, _P_FACTORS] = prof_out[w, _P_FACTORS] + wp.int64(1)
-        # H = M + the quadratic rows: single-entry rows on the diagonal, contacts per support group
-        for e in range(lane, NTRI, 32):
-          sL(1, e, sM(0, e, 0.0))
-        _syncwarp()
-        for t in range(wp.static(RT)):
-          if 32 * t < nefc:
-            r_own = lane + 32 * t
-            sq = int(0)
-            if r_own < nefc:
-              if sMap(0, r_own, 0) < 0 and sZ(0, r_own, 0) == _QUADRATIC:
-                sq = 1
-            bits = _ballot(sq)
-            while bits != wp.uint32(0):
-              src = _ffs(bits)
-              bits = _clear_low32(bits)
-              r = src + 32 * t
-              if lane == 0:
-                cf = sCoef(0, r, 0.0)
-                de = tri(sDof(0, r, 0), sDof(0, r, 0))
-                sL(1, de, sL(0, de, 0.0) + ldr(efc_D_in, w, r) * cf * cf)
-        _syncwarp()
-        for hc0 in range(0, ncw, 32):
-          hc = hc0 + lane
-          k0 = float(0.0)
-          k1 = float(0.0)
-          k2 = float(0.0)
-          k3 = float(0.0)
-          k4 = float(0.0)
-          hm = wp.uint64(0)
-          if hc < ncw:
-            meta = hmeta_in[w, hc]
-            r0 = int(meta[0])
-            nr = int(meta[1])
-            dd0 = float(0.0)
-            dd1 = float(0.0)
-            dd2 = float(0.0)
-            dd3 = float(0.0)
-            if sZ(0, r0, 0) == _QUADRATIC:
-              dd0 = ldr(efc_D_in, w, r0)
-            if nr > 1:
-              if sZ(0, r0 + 1, 0) == _QUADRATIC:
-                dd1 = ldr(efc_D_in, w, r0 + 1)
-            if nr > 2:
-              if sZ(0, r0 + 2, 0) == _QUADRATIC:
-                dd2 = ldr(efc_D_in, w, r0 + 2)
-            if nr > 3:
-              if sZ(0, r0 + 3, 0) == _QUADRATIC:
-                dd3 = ldr(efc_D_in, w, r0 + 3)
-            k0 = dd0 + dd1 + dd2 + dd3
-            k1 = meta[2] * (dd0 - dd1)
-            k2 = meta[2] * meta[2] * (dd0 + dd1)
-            k3 = meta[3] * (dd2 - dd3)
-            k4 = meta[3] * meta[3] * (dd2 + dd3)
-            hm = hmask_in[w, hc]
-          hact = int(k0 != 0.0)
-          hkey = hm
-          if hact == 0:
-            hkey = ~wp.uint64(0) - wp.uint64(lane)
-          grp = _match_any64(hkey)
-          lead = _ballot(int(hact != 0 and _ffs(grp) == lane))
-          while lead != wp.uint32(0):
-            hgl = _ffs(lead)
-            lead = _clear_low32(lead)
-            gm = _shfl_u(grp, hgl)
-            mk = _mk64(_shfl_u(_lo32(hm), hgl), _shfl_u(_hi32(hm), hgl))
-            nsup = _popc64(mk)
-            npairs = nsup * (nsup + 1) // 2
-            hv = vecp()
-            hpa = vecpi()
-            hpb = vecpi()
-            for jj in range(wp.static(HPAIRS)):
-              pq = lane + 32 * jj
-              pa = int((wp.sqrt(float(8 * pq + 1)) - 1.0) * 0.5)
-              if (pa + 1) * (pa + 2) // 2 <= pq:
-                pa += 1
-              hpa[jj] = pa
-              hpb[jj] = pq - pa * (pa + 1) // 2
-            while gm != wp.uint32(0):
-              ci = _ffs(gm)
-              gm = _clear_low32(gm)
-              q0 = _shfl_f(k0, ci)
-              q1 = _shfl_f(k1, ci)
-              q2 = _shfl_f(k2, ci)
-              q3 = _shfl_f(k3, ci)
-              q4 = _shfl_f(k4, ci)
-              jb = 3 * (hc0 + ci) * HK
-              for jj in range(wp.static(HPAIRS)):
-                if lane + 32 * jj < npairs:
-                  pa = hpa[jj]
-                  pb = hpb[jj]
-                  jnb = ldhj(hJ_in, w, jb + pb)
-                  j1b = ldhj(hJ_in, w, jb + HK + pb)
-                  j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
-                  hv[jj] = hv[jj] + (
-                    ldhj(hJ_in, w, jb + pa) * (q0 * jnb + q1 * j1b + q3 * j2b)
-                    + ldhj(hJ_in, w, jb + HK + pa) * (q1 * jnb + q2 * j1b)
-                    + ldhj(hJ_in, w, jb + 2 * HK + pa) * (q3 * jnb + q4 * j2b)
-                  )
-            for jj in range(wp.static(HPAIRS)):
-              if lane + 32 * jj < npairs:
-                he = tri(_nth_bit64(mk, hpa[jj]), _nth_bit64(mk, hpb[jj]))
-                sL(1, he, sL(0, he, 0.0) + hv[jj])
-            _syncwarp()
+        hessian(Mg, lane, w, nefc, ncw, efc_D_in, hmeta_in, hmask_in, hJ_in)
         t0 = mark(prof_out, w, lane, 2, t0)
-        fs = factor_solve(lane, nh)
+        fs = wp.vec4(0.0, 0.0, 1.0, 1.0)
+        if wp.static("factor" not in STUB):
+          fs = factor_solve(lane, nh)
         x0 = fs[0]
         x1 = fs[1]
         id0 = fs[2]
@@ -770,8 +810,9 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
 
       t0 = mark(prof_out, w, lane, 4, t0)
       # line search setup: M p, J p, the quadratic terms along p
-      matvec(lane, nv, V_P, V_MP)
-      rows_jv(lane, w, nefc, ncw, V_P, hmeta_in, hmask_in, hJ_in)
+      matvec(Mg, w, lane, nv, V_P, V_MP)
+      if wp.static("rowsjv" not in STUB):
+        rows_jv(lane, w, nefc, ncw, V_P, hmeta_in, hmask_in, hJ_in)
       lg1 = float(0.0)
       lg2 = float(0.0)
       for i in range(lane, NV, 32):
@@ -803,7 +844,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
       d0 = float(0.0)
       zprev = int(0)
       newton = int(0)
-      for k in range(_LS_MAX + 1):
+      for k in range(wp.static(0 if "ls" in STUB else _LS_MAX + 1)):
         fd = float(0.0)
         fdd = float(0.0)
         z = int(0)
@@ -891,6 +932,16 @@ def supported(m: types.Model, d: types.Data) -> bool:
 
 
 _FALLBACK = {}
+_MG = {}
+
+
+def _mg(m: types.Model, d: types.Data):
+  if not _MGLOBAL:
+    return None
+  key = id(d.qacc)
+  if key not in _MG or _MG[key][0] is not d.qacc:
+    _MG[key] = (d.qacc, wp.empty((d.nworld, m.nv * (m.nv + 1) // 2), dtype=float, device=d.qacc.device))
+  return _MG[key][1]
 
 
 def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
@@ -902,8 +953,9 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   hand = constraint.contact_hand(m, d)
   key = id(d.qacc)
   if key not in _FALLBACK or _FALLBACK[key][0] is not d.qacc:  # (ids of freed arrays are reused)
-    _FALLBACK[key] = (d.qacc, wp.zeros(d.nworld, dtype=int, device=d.qacc.device))
-  fallback = _FALLBACK[key][1]
+    _FALLBACK[key] = (d.qacc, wp.zeros(d.nworld, dtype=int, device=d.qacc.device), wp.zeros(1, dtype=int, device=d.qacc.device))
+  fallback, any_fallback = _FALLBACK[key][1], _FALLBACK[key][2]
+  any_fallback.zero_()
   njmax = d.njmax
   nr = min(NR_MAX, (njmax + 31) // 32 * 32)
   hk = hand[3].shape[1] // (3 * constraint.HAND_NCS)
@@ -918,6 +970,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       m.opt.iterations,
       m.opt.ls_iterations,
       m._tri_madr,
+      _mg(m, d),
       d.M,
       d.ne,
       d.nf,
@@ -935,7 +988,8 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       d.qacc_warmstart,
       d.qacc_smooth,
     ],
-    outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, fallback, prof],
+    outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, fallback, any_fallback, prof],
     block_dim=32,
   )
-  solver_fused.solve_fused(m, d, worlds=fallback)
+  # the worlds it could not take (a conditional graph node: no launch when there are none)
+  wp.capture_if(any_fallback, on_true=lambda: solver_fused.solve_fused(m, d, worlds=fallback))
