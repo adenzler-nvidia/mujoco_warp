@@ -5859,6 +5859,7 @@ def _sort_constraints(m: types.Model, d: types.Data):
 
 
 _BP_ZERO = __import__("os").environ.get("MJW_BP_ZERO", "1") == "1"
+_NNZ_IN_NEXT_TIME = __import__("os").environ.get("MJW_NNZ_IN_NEXT_TIME", "1") == "1"
 _COUNTS = {}
 
 
@@ -6945,7 +6946,12 @@ def _make_constraint(m: types.Model, d: types.Data, newton: bool, is_discrete: b
             ],
           )
 
-  if m.is_sparse:
+  d._nnz_check = None
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  if m.is_sparse and _NNZ_IN_NEXT_TIME and getattr(d, "_in_forward", False) and solver_fused._STEP:
+    d._nnz_check = efc_nnz  # (checked by this step's forward._next_time)
+  elif m.is_sparse:
     wp.launch(
       _efc_nnz_overflow(int(m.opt.warn_overflow)),
       dim=d.nworld,

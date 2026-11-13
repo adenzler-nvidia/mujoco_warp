@@ -360,12 +360,24 @@ def _next_time_builder(warn_overflow: int):
     njmax_in: int,
     nacon_in: wp.array[int],
     ncollision_in: wp.array[int],
+    njmax_nnz_in: int,
+    efc_nnz_in: wp.array[int],
     # Data out:
     time_out: wp.array[float],
     overflow_out: wp.array[int],
   ):
     worldid = wp.tid()
     time_out[worldid] = time_in[worldid] + opt_timestep[worldid % opt_timestep.shape[0]]
+
+    if efc_nnz_in:  # (constraint._efc_nnz_overflow of this step's make_constraint)
+      if efc_nnz_in[worldid] > njmax_nnz_in:
+        if wp.static(bool(warn_overflow & OverflowType.NJMAX_NNZ)):
+          wp.printf(
+            "njmax_nnz overflow - please increase njmax_nnz beyond %u\n"
+            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NJMAX_NNZ (or = 0 for all)\n",
+            njmax_nnz_in,
+          )
+        overflow_out[worldid] = overflow_out[worldid] | OverflowType.NJMAX_NNZ
     nefc = nefc_in[worldid]
 
     if nefc > njmax_in:
@@ -1303,6 +1315,12 @@ def _advance_activation(m: Model, d: Data):
   )
 
 
+def _take_nnz_check(d: Data):
+  c = getattr(d, "_nnz_check", None)
+  d._nnz_check = None
+  return c
+
+
 def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.array] = None, state_done: bool = False):
   """Advance state and time given activation derivatives and acceleration.
 
@@ -1532,6 +1550,8 @@ def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.arra
       d.njmax,
       d.nacon,
       d.ncollision,
+      d.njmax_nnz,
+      _take_nnz_check(d),
     ],
     outputs=[d.time, d.overflow],
   )
