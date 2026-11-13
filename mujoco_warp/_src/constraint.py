@@ -5859,6 +5859,24 @@ def _sort_constraints(m: types.Model, d: types.Data):
 
 
 _BP_ZERO = __import__("os").environ.get("MJW_BP_ZERO", "1") == "1"
+_NNZ_IN_SOLVER = __import__("os").environ.get("MJW_NNZ_IN_SOLVER", "1") == "1"
+
+
+def _nnz_check_in_solver(m: types.Model, d: types.Data) -> bool:
+  from mujoco_warp._src import solver_c  # noqa: PLC0415
+
+  return (
+    _NNZ_IN_SOLVER
+    and d.njmax > 0
+    and m.nv > 0
+    and not (m.opt.disableflags & types.DisableBit.CONSTRAINT)
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and solver_c.supported(m, d)
+    and solver_c._NATIVE
+    and m.nv <= 40
+  )
+
+
 _COUNTS = {}
 
 
@@ -6945,7 +6963,10 @@ def _make_constraint(m: types.Model, d: types.Data, newton: bool, is_discrete: b
             ],
           )
 
-  if m.is_sparse:
+  d._nnz_check = None
+  if m.is_sparse and getattr(d, "_in_forward", False) and _nnz_check_in_solver(m, d):
+    d._nnz_check = efc_nnz  # (checked by this step's native solve: solver_cn)
+  elif m.is_sparse:
     wp.launch(
       _efc_nnz_overflow(int(m.opt.warn_overflow)),
       dim=d.nworld,
