@@ -5140,15 +5140,16 @@ def crows_active(m: types.Model, d: types.Data) -> bool:
 
 
 def crows_buffers(d: types.Data):
-  """(slot -> (contact id, first row), contacts left to the row path, any of them)."""
+  """(slot -> (contact, body1, body2, condim), contacts left to the row path, any of them, slot -> (aref0, b))."""
   key = id(d.contact.dist)
   if key not in _FOLD_BUF or _FOLD_BUF[key][0] is not d.contact.dist:
     dev = d.contact.dist.device
     _FOLD_BUF[key] = (
       d.contact.dist,
-      wp.zeros((d.nworld, HAND_NCS), dtype=wp.vec2i, device=dev),
+      wp.zeros((d.nworld, HAND_NCS), dtype=wp.vec4i, device=dev),
       wp.zeros(d.naconmax, dtype=int, device=dev),
       wp.zeros(1, dtype=int, device=dev),
+      wp.zeros((d.nworld, HAND_NCS), dtype=wp.vec2, device=dev),
     )
   return _FOLD_BUF[key][1:]
 
@@ -5160,6 +5161,10 @@ def _popc64_native(m: wp.uint64) -> int: ...
 @wp.kernel(module="unique", enable_backward=False)
 def _contact_fold_reserve(
   # Model:
+  opt_timestep: wp.array[float],
+  opt_disableflags: int,
+  opt_impratio_invsqrt: wp.array[float],
+  body_invweight0: wp.array2d[wp.vec2],
   body_weldid: wp.array[int],
   body_dofmask: wp.array[wp.uint64],
   geom_bodyid: wp.array[int],
@@ -5175,6 +5180,9 @@ def _contact_fold_reserve(
   worldid_in: wp.array[int],
   type_in: wp.array[int],
   geom_in: wp.array[wp.vec2i],
+  friction_in: wp.array[types.vec5],
+  solref_in: wp.array[wp.vec2],
+  solimp_in: wp.array[types.vec5],
   newton: int,
   hncs_in: int,
   # Data out:
@@ -5185,10 +5193,18 @@ def _contact_fold_reserve(
   efc_jtdaj_adr_out: wp.array2d[int],
   efc_jtdaj_nrow_out: wp.array2d[int],
   efc_jtdaj_nblock_out: wp.array[int],
+  efc_type_out: wp.array2d[int],
+  efc_id_out: wp.array2d[int],
+  efc_pos_out: wp.array2d[float],
+  efc_margin_out: wp.array2d[float],
+  efc_D_out: wp.array2d[float],
+  efc_frictionloss_out: wp.array2d[float],
   # Out:
   efc_nnz_out: wp.array[int],
   hcount_out: wp.array[int],
-  hconid_out: wp.array2d[wp.vec2i],
+  hmeta_out: wp.array2d[wp.vec4],
+  hconid_out: wp.array2d[wp.vec4i],
+  hab_out: wp.array2d[wp.vec2],
   flag_out: wp.array[int],
   any_flag_out: wp.array[int],
 ):
@@ -5207,7 +5223,11 @@ def _contact_fold_reserve(
   worldid = worldid_in[conid]
   # the support size (dofs on exactly one of the two chains) and its sparse storage
   geom = geom_in[conid]
-  rownnz = _popc64_native(body_dofmask[body_weldid[geom_bodyid[geom[0]]]] ^ body_dofmask[body_weldid[geom_bodyid[geom[1]]]])
+  gbody1 = geom_bodyid[geom[0]]
+  gbody2 = geom_bodyid[geom[1]]
+  body1 = body_weldid[gbody1]
+  body2 = body_weldid[gbody2]
+  rownnz = _popc64_native(body_dofmask[body1] ^ body_dofmask[body2])
   rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, ndim, rownnz, efc_nnz_out)
   if rowadr < 0:
     for dim in range(ndim):
@@ -5231,7 +5251,38 @@ def _contact_fold_reserve(
     jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
     efc_jtdaj_adr_out[worldid, jgid] = base
     efc_jtdaj_nrow_out[worldid, jgid] = nrow
-  hconid_out[worldid, hs] = wp.vec2i(conid, base)
+  # what does not depend on the Jacobian (_efc_contact_fused / _efc_row, pyramidal, not discrete): the rows'
+  # D, the aref without its velocity term and b, here; the native solver adds -b J qvel
+  pos = dist_in[conid] - includemargin_in[conid]
+  includemargin = includemargin_in[conid]
+  timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+  iri = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
+  iw_id = worldid % body_invweight0.shape[0]
+  invweight = body_invweight0[iw_id, gbody1][0] + body_invweight0[iw_id, gbody2][0]
+  mu1 = float(0.0)
+  mu2 = float(0.0)
+  efc_type = int(ConstraintType.CONTACT_FRICTIONLESS)
+  if condim > 1:
+    efc_type = int(ConstraintType.CONTACT_PYRAMIDAL)
+    friction = friction_in[conid]
+    mu1 = friction[0]
+    mu2 = friction[1]
+    fri0 = friction[0]
+    invweight = invweight + fri0 * fri0 * invweight
+    invweight = invweight * 2.0 * fri0 * fri0 * iri * iri
+  kbimp = _contact_kbimp(opt_disableflags, timestep, solref_in[conid], solimp_in[conid], pos, False)
+  D = _efc_D(invweight, kbimp[2])
+  for dim in range(nrow):
+    efcid = base + dim
+    efc_D_out[worldid, efcid] = D
+    efc_pos_out[worldid, efcid] = pos + includemargin
+    efc_margin_out[worldid, efcid] = includemargin
+    efc_frictionloss_out[worldid, efcid] = 0.0
+    efc_type_out[worldid, efcid] = efc_type
+    efc_id_out[worldid, efcid] = conid
+  hmeta_out[worldid, hs] = wp.vec4(float(base), float(nrow), mu1, mu2)
+  hconid_out[worldid, hs] = wp.vec4i(conid, body1, body2, condim)
+  hab_out[worldid, hs] = wp.vec2(-kbimp[0] * kbimp[2] * pos, kbimp[1])
 
 
 def _contact_fused_launch(
@@ -6342,13 +6393,17 @@ def make_constraint(m: types.Model, d: types.Data):
       contact_fused = contact_fused_supported(m, d)
       if contact_fused and crows_active(m, d):
         hand = contact_hand(m, d)
-        hconid, flagged, any_flagged = crows_buffers(d)
+        hconid, flagged, any_flagged, hab = crows_buffers(d)
         hand[0].zero_()
         any_flagged.zero_()
         wp.launch(
           _contact_fold_reserve,
           dim=d.naconmax,
           inputs=[
+            m.opt.timestep,
+            int(m.opt.disableflags),
+            m.opt.impratio_invsqrt,
+            m.body_invweight0,
             m.body_weldid,
             m._body_dofmask,
             m.geom_bodyid,
@@ -6362,6 +6417,9 @@ def make_constraint(m: types.Model, d: types.Data):
             d.contact.worldid,
             d.contact.type,
             d.contact.geom,
+            d.contact.friction,
+            d.contact.solref,
+            d.contact.solimp,
             int(newton),
             hand_slots(d),
           ],
@@ -6373,9 +6431,17 @@ def make_constraint(m: types.Model, d: types.Data):
             d.efc.jtdaj_adr,
             d.efc.jtdaj_nrow,
             d.efc.jtdaj_nblock,
+            d.efc.type,
+            d.efc.id,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.frictionloss,
             efc_nnz,
             hand[0],
+            hand[1],
             hconid,
+            hab,
             flagged,
             any_flagged,
           ],
