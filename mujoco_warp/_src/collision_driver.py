@@ -1165,10 +1165,26 @@ def _nxn_broadphase_world(
     collision_pair_out: wp.array[wp.vec2i],
     collision_pairid_out: wp.array[wp.vec2i],
     collision_worldid_out: wp.array[int],
+    ne_out: wp.array[int],
+    nf_out: wp.array[int],
+    nl_out: wp.array[int],
+    nefc_out: wp.array[int],
+    efc_jtdaj_nblock_out: wp.array[int],
+    efc_nnz_out: wp.array[int],
+    hcount_out: wp.array[int],
   ):
     t = wp.tid()
     worldid = t // wp.static(TPB)
     tl = t - wp.static(TPB) * worldid
+    if tl == 0 and ne_out:  # (constraint._zero_constraint_counts of this step's make_constraint)
+      ne_out[worldid] = 0
+      nf_out[worldid] = 0
+      nl_out[worldid] = 0
+      nefc_out[worldid] = 0
+      efc_jtdaj_nblock_out[worldid] = 0
+      efc_nnz_out[worldid] = 0
+      if hcount_out:
+        hcount_out[worldid] = 0
     lane = tl & 31
     rbound_id = worldid % ngeom_rbound if wp.static(ngeom_rbound > 1) else 0
     for g in range(tl, wp.static(ngeom), wp.static(TPB)):
@@ -1375,6 +1391,8 @@ def nxn_broadphase(
     cond = wp.zeros(1, dtype=int)
     wp.launch(_any_awake_changed, dim=(d.nworld, m.nbody), inputs=[d.body_awake, awake_prev], outputs=[cond])
 
+  zero = getattr(d, "_bp_zero", None)
+
   def _launch_world():
     wp.launch(
       _nxn_broadphase_world(
@@ -1411,8 +1429,10 @@ def nxn_broadphase(
         ctx.collision_pair,
         ctx.collision_pairid,
         ctx.collision_worldid,
-      ],
+      ]
+      + list(zero or (None,) * 7),
     )
+    d._counts_zeroed = zero is not None
 
   def _launch():
     if nxn_broadphase_world_supported(m, d, enable_sleep):

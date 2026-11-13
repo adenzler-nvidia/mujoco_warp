@@ -2928,7 +2928,11 @@ def fwd_position(m: Model, d: Data, factorize: bool = True, skip_transmission: b
       # newly-awakened body and appending them to the pass-1 buffer.
       collision_driver.collision(m, d, awake_prev=awake_prev)
     else:
-      collision_driver.collision(m, d)
+      d._bp_zero = constraint.counts_buffers(m, d)  # (the per-world broadphase zeroes make_constraint's counters)
+      try:
+        collision_driver.collision(m, d)
+      finally:
+        d._bp_zero = None
 
   constraint.make_constraint(m, d)
 

@@ -5352,7 +5352,7 @@ def _contact_fused_launch(
   compact = contact_compact(m, d)
   hand = contact_hand(m, d)
   hand_lean = hand is not None and hand_mode(m, d)[1]
-  if hand and flagged is None:
+  if hand and flagged is None and not getattr(d, "_hand_zeroed", False):
     hand[0].zero_()
   ck = compact[0].shape[2] if compact else (_CONTACT_K[id(m.body_tree)][0] if hand else 0)
   wp.launch(
@@ -5858,18 +5858,45 @@ def _sort_constraints(m: types.Model, d: types.Data):
   pass
 
 
+_BP_ZERO = __import__("os").environ.get("MJW_BP_ZERO", "1") == "1"
+_COUNTS = {}
+
+
+def counts_buffers(m: types.Model, d: types.Data):
+  """The counters make_constraint zeroes (experiment MJW_BP_ZERO: the per-world broadphase zeroes them), or None."""
+  if not _BP_ZERO:
+    return None
+  key = id(d.nefc)
+  if key not in _COUNTS or _COUNTS[key][0] is not d.nefc:
+    _COUNTS[key] = (d.nefc, wp.zeros(d.nworld, dtype=int, device=d.nefc.device))
+  hand = contact_hand(m, d)
+  return (d.ne, d.nf, d.nl, d.nefc, d.efc.jtdaj_nblock, _COUNTS[key][1], hand[0] if hand else None)
+
+
 @event_scope
 def make_constraint(m: types.Model, d: types.Data):
   """Creates constraint jacobians and other supporting data."""
   newton = m.opt.solver == types.SolverType.NEWTON
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
-  efc_nnz = wp.empty((d.nworld,), dtype=int)
+  zeroed = getattr(d, "_counts_zeroed", False)  # (by this step's per-world broadphase: counts_buffers)
+  d._counts_zeroed = False
+  d._hand_zeroed = zeroed
+  try:
+    _make_constraint(m, d, newton, is_discrete, zeroed)
+  finally:
+    d._hand_zeroed = False
 
-  wp.launch(
-    _zero_constraint_counts,
-    dim=d.nworld,
-    inputs=[d.ne, d.nf, d.nl, d.nefc, d.efc.jtdaj_nblock, efc_nnz],
-  )
+
+def _make_constraint(m: types.Model, d: types.Data, newton: bool, is_discrete: bool, zeroed: bool):
+  if zeroed:
+    efc_nnz = _COUNTS[id(d.nefc)][1]
+  else:
+    efc_nnz = wp.empty((d.nworld,), dtype=int)
+    wp.launch(
+      _zero_constraint_counts,
+      dim=d.nworld,
+      inputs=[d.ne, d.nf, d.nl, d.nefc, d.efc.jtdaj_nblock, efc_nnz],
+    )
 
   if not (m.opt.disableflags & types.DisableBit.CONSTRAINT):
     if not (m.opt.disableflags & types.DisableBit.EQUALITY):
