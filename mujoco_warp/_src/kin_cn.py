@@ -108,7 +108,7 @@ if (lane == 0) {
 __syncwarp();
 
 // lane l owns bodies l + 32 k: model data and joint state up front, the level loop waits on parents only
-int o_pid[NBK], o_lev[NBK], o_kind[NBK], o_jntadr[NBK], o_jntnum[NBK], o_jtype[NBK];
+int o_pid[NBK], o_lev[NBK], o_kind[NBK], o_jntadr[NBK], o_jntnum[NBK], o_jtype[NBK], o_dofadr[NBK];
 float o_pos[NBK][3], o_quat[NBK][4], o_jpos[NBK][3], o_jaxis[NBK][3], o_q[NBK][4], o_qp[NBK][3];
 #pragma unroll
 for (int kk = 0; kk < NBK; kk++) {
@@ -120,6 +120,9 @@ for (int kk = 0; kk < NBK; kk++) {
     const int ja = AT1(int, body_jntadr, b), jn = AT1(int, body_jntnum, b);
     o_jntadr[kk] = ja;
     o_jntnum[kk] = jn;
+#if VEL
+    o_dofadr[kk] = AT1(int, body_dofadr, b);
+#endif
     o_kind[kk] = 0;
     int jt = -1;
     if (jn >= 1) {
@@ -383,9 +386,9 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         const int b = lane + 32 * kk, pid = o_pid[kk];
         float cv[6], ca[6], cdd[6];
         for (int k = 0; k < 6; k++) { cv[k] = svel[6 * pid + k]; ca[k] = sacc[6 * pid + k]; }
-        int dof = AT1(int, body_dofadr, b);
+        int dof = o_dofadr[kk];
         for (int j = o_jntadr[kk]; j < o_jntadr[kk] + o_jntnum[kk]; j++) {
-          const int jt = AT1(int, jnt_type, j);
+          const int jt = j == o_jntadr[kk] ? o_jtype[kk] : AT1(int, jnt_type, j);  // (the first joint preloaded)
           const int nd = jt == J_FREE ? 6 : (jt == J_BALL ? 3 : 1);
           const int lin = jt == J_FREE ? 3 : 0;  // free: the translations first (no cdof_dot)
           for (int k = 0; k < lin; k++) {
