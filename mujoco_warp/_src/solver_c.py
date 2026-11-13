@@ -75,7 +75,7 @@ _LINEINFO = os.environ.get("MJW_C_LINEINFO") == "1"
 _OPQ = set(os.environ.get("MJW_C_OPQ", "").split(","))  # where w / lane are made opaque (experiment, neutral)
 _NCSH = int(os.environ.get("MJW_C_NCSH", "0"))
 _SEAL = set(os.environ.get("MJW_C_SEAL", "").split(","))  # experiment: opaque loop state at phase boundaries
-_NATIVE = os.environ.get("MJW_C_NATIVE") == "1"  # experiment: the kernel body as native CUDA (solver_cn)
+_NATIVE = os.environ.get("MJW_C_NATIVE", "1") == "1"  # experiment: the kernel body as native CUDA (solver_cn)
 _LSREG = os.environ.get("MJW_C_LSREG", "1") == "1"  # experiment: line search rows cached in registers
 _PAD = int(
   os.environ.get("MJW_C_PAD", "0")
