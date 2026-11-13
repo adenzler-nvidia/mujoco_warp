@@ -115,9 +115,6 @@ _SRC = r"""
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define CROWS {CROWS}
 #define TAIL {TAIL}
-#define NNZCHK {NNZCHK}
-#define NNZWARN {NNZWARN}
-#define NNZFLAG {NNZFLAG}
 #define TACT {TACT}
 #define TDAMP {TDAMP}
 #define J_BALL {J_BALL}
@@ -200,16 +197,6 @@ auto uni_int = [](int x, int bits) {{
 }};
 int w = wid;
 if (order_in.data) w = order_in.data[wid];
-#if NNZCHK
-if (lane == 0 && efc_nnz_in.data[w] > njmax_nnz) {{  // constraint._efc_nnz_overflow (rows were dropped)
-#if NNZWARN
-  printf("njmax_nnz overflow - please increase njmax_nnz beyond %u\n"
-         "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NJMAX_NNZ (or = 0 for all)\n",
-         njmax_nnz);
-#endif
-  overflow_out.data[w] |= NNZFLAG;
-}}
-#endif
 const int nefc = UNI_INT(min(nefc_in.data[w], NJ), NJBITS);
 const int ne = UNI_INT(min(ne_in.data[w], NJ), NJBITS);
 const int nf = UNI_INT(min(nf_in.data[w], NJ), NJBITS);
@@ -1116,7 +1103,6 @@ def _solve_cn(
   prof: bool = False,
   crows: bool = False,
   tail: int = 0,
-  nnz_check: int = -1,
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
   npair = hk * (hk + 1) // 2
@@ -1138,9 +1124,6 @@ def _solve_cn(
   src = _SRC.format(
     CROWS=int(crows),
     TAIL=int(tail > 0),
-    NNZCHK=int(nnz_check >= 0),
-    NNZWARN=int(nnz_check > 0),
-    NNZFLAG=int(types.OverflowType.NJMAX_NNZ),
     TACT=int(tail & 1),
     TDAMP=int((tail >> 1) & 1),
     J_BALL=int(types.JointType.BALL),
@@ -1286,9 +1269,6 @@ def _solve_cn(
     qpos_in: wp.array2d[float],
     qvel_next_out: wp.array2d[float],
     qpos_next_out: wp.array2d[float],
-    efc_nnz_in: wp.array[int],
-    njmax_nnz: int,
-    overflow_out: wp.array[int],
   ): ...
 
   @wp.kernel(
@@ -1387,9 +1367,6 @@ def _solve_cn(
     qpos_in: wp.array2d[float],
     qvel_next_out: wp.array2d[float],
     qpos_next_out: wp.array2d[float],
-    efc_nnz_in: wp.array[int],
-    njmax_nnz: int,
-    overflow_out: wp.array[int],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -1483,9 +1460,6 @@ def _solve_cn(
       qpos_in,
       qvel_next_out,
       qpos_next_out,
-      efc_nnz_in,
-      njmax_nnz,
-      overflow_out,
     )
 
   return kernel
@@ -1523,11 +1497,8 @@ def launch(
   crows = constraint.crows_active(m, d)
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   tail, tail_in = _tail(m, d, fallback, any_fallback)
-  nnz = getattr(d, "_nnz_check", None)  # (make_constraint's efc_nnz: the overflow check moves here)
-  d._nnz_check = None
-  nnz_check = -1 if nnz is None else int(bool(m.opt.warn_overflow & types.OverflowType.NJMAX_NNZ))
   wp.launch_tiled(
-    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail, nnz_check),
+    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail),
     dim=d.nworld,
     inputs=[
       m.opt.tolerance,
@@ -1598,9 +1569,6 @@ def launch(
       d.efc.aref,
       d.efc.frictionloss,
       *tail_in,
-      nnz,
-      d.njmax_nnz,
-      d.overflow,
     ],
     block_dim=32,
   )
