@@ -2074,20 +2074,19 @@ def _order_one(njmax: int, nefc_in: wp.array[int], order_out: wp.array[int]):
 
 
 _ORDER_KEY = os.environ.get("MJW_ORDER_KEY", "1") == "1"  # experiment: cost nefc (niter + 1), scaled to its max
+_ORDER_NB = int(os.environ.get("MJW_ORDER_NB", "64"))
 _ORDER_VAR = int(os.environ.get("MJW_ORDER_VAR", "0"))  # experiment: 1 + 4 records, 2 (niter + 1)^2, 3 64 buckets
 
 
 @cache_kernel
-def _order_cost(var: int):
-  nb = 64 if var == 3 else 32
-
+def _order_cost(var: int, nb: int = 32):
   @wp.func_native(
     """
   constexpr int NB = """
     + str(nb)
     + """;
   constexpr int VAR = """
-    + str(var)
+    + str(var % 4)
     + """;
   __shared__ int cnt[NB], cur[NB], mx;
   const int t = threadIdx.x, n = nefc_in.shape[0];
@@ -2135,7 +2134,7 @@ def _order(d: types.Data, m: types.Model | None = None) -> wp.array:
 
       hand = constraint.contact_hand(m, d) if (_ORDER_VAR == 1 and m is not None) else None
       wp.launch(
-        _order_cost(_ORDER_VAR),
+        _order_cost(_ORDER_VAR, _ORDER_NB),
         dim=_ORDER_BLOCK,
         inputs=[d.njmax, d.nefc, d.solver_niter, hand[0] if hand else None],
         outputs=[order],
