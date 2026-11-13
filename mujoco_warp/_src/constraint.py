@@ -4649,6 +4649,7 @@ _CONTACT_FUSED = __import__("os").environ.get("MJW_CONTACT_FUSED") == "1"
 _CONTACT_COMPACT = any(__import__("os").environ.get(k) == "1" for k in ("MJW_CONTACT_COMPACT", "MJW_FUSED_CJTF"))
 # experiment: per-world contact records for the fused solver (NablaEngine's Hand); MJW_FUSED_HAND=0 /
 # MJW_FUSED_HAND_LEAN=0 turn them / the lean contact rows off (see hand_mode)
+_CF_SLIM = __import__("os").environ.get("MJW_CF_SLIM", "1") == "1"
 HAND_NCS = 64  # contact slots per world (more: the world's contacts use the row path)
 _HAND_BUF = {}
 
@@ -4667,8 +4668,8 @@ def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
     return False, False
   if m.opt.cone != types.ConeType.PYRAMIDAL or info[1] > 3 or m.nv > 64:
     return False, False
-  # efc.J readers after the solve: body transmissions, flex (sleep, discrete: no fused solver)
-  lean = os.environ.get("MJW_FUSED_HAND_LEAN") != "0" and not m.nacttrnbody and not m.nflex
+  # efc.J readers after the solve: body transmissions, flex, noslip (sleep, discrete: no fused solver)
+  lean = os.environ.get("MJW_FUSED_HAND_LEAN") != "0" and not m.nacttrnbody and not m.nflex and m.opt.noslip_iterations == 0
   return True, lean
 
 
@@ -4776,6 +4777,9 @@ def _efc_contact_fused(
   COMPACT = compact_k > 0 and not hand
   HAND = hand and compact_k > 0
   HLEAN = HAND and hand_lean
+  # slimmer lean path (MJW_CF_SLIM): no jtdaj, and the J qvel of slot contacts from the three frame projections of
+  # the record
+  SLIM = HLEAN and newton and not IS_ELLIPTIC and not flg_adhesion and _CF_SLIM
   HK = compact_k
   NCS = HAND_NCS
 
@@ -4902,7 +4906,20 @@ def _efc_contact_fused(
 
       rowadr = int(0)
       base_efcid = int(0)
-      if lane == 0:
+      hs = int(-1)  # the contact's slot in its world's records
+      if wp.static(SLIM):  # (no jtdaj: only the unfused sparse solver reads it)
+        if lane == 0:
+          rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, ndim, rownnz, efc_nnz_out)
+          if rowadr >= 0:
+            base_efcid = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
+            if base_efcid < njmax_in:
+              hs = wp.atomic_add(hcount_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+              if hs >= hncs_in or rownnz > HK:
+                hs = -1
+        hs = _grp_shfl_i(hs, 0)
+        rowadr = _grp_shfl_i(rowadr, 0)
+        base_efcid = _grp_shfl_i(base_efcid, 0)
+      elif lane == 0:
         rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, ndim, rownnz, efc_nnz_out)
         if rowadr >= 0:
           base_efcid = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
@@ -4911,15 +4928,15 @@ def _efc_contact_fused(
               jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
               efc_jtdaj_adr_out[worldid, jgid] = base_efcid
               efc_jtdaj_nrow_out[worldid, jgid] = wp.min(ndim, njmax_in - base_efcid)
-      hs = int(-1)  # the contact's slot in its world's records
-      if wp.static(HAND):
-        if lane == 0 and rowadr >= 0 and base_efcid < njmax_in:
-          hs = wp.atomic_add(hcount_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-          if hs >= hncs_in:
-            hs = -1
-        hs = _grp_shfl_i(hs, 0)
-      rowadr = _grp_shfl_i(rowadr, 0)
-      base_efcid = _grp_shfl_i(base_efcid, 0)
+      if wp.static(not SLIM):
+        if wp.static(HAND):
+          if lane == 0 and rowadr >= 0 and base_efcid < njmax_in:
+            hs = wp.atomic_add(hcount_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+            if hs >= hncs_in:
+              hs = -1
+          hs = _grp_shfl_i(hs, 0)
+        rowadr = _grp_shfl_i(rowadr, 0)
+        base_efcid = _grp_shfl_i(base_efcid, 0)
       if rowadr < 0:
         for dim in range(lane, ndim, NL):
           contact_efc_address_out[conid, dim] = -1
@@ -4939,6 +4956,9 @@ def _efc_contact_fused(
       con_pos = pos_in[conid]
       frame_0 = frame_in[conid, 0]
       Jqvel = vecdim()
+      a0 = float(0.0)
+      a1 = float(0.0)
+      a2 = float(0.0)
       da1 = s1
       da2 = s2
       cm = wp.uint64(0)
@@ -4958,13 +4978,18 @@ def _efc_contact_fused(
             cm = _set_bit64(cm, dofid)
             kc = rownnz - 1 - nnz  # ascending dof order
             jrow = hs * 3 * HK + kc
-            hJ_out[worldid, jrow] = wp.dot(frame_0, jacp_dif)
+            j0 = wp.dot(frame_0, jacp_dif)
+            j1 = float(0.0)
+            j2 = float(0.0)
             if condim > 1:
-              hJ_out[worldid, jrow + HK] = wp.dot(frame_in[conid, 1], jacp_dif)
-              hJ_out[worldid, jrow + 2 * HK] = wp.dot(frame_in[conid, 2], jacp_dif)
-            else:
-              hJ_out[worldid, jrow + HK] = 0.0
-              hJ_out[worldid, jrow + 2 * HK] = 0.0
+              j1 = wp.dot(frame_in[conid, 1], jacp_dif)
+              j2 = wp.dot(frame_in[conid, 2], jacp_dif)
+            hJ_out[worldid, jrow] = j0
+            hJ_out[worldid, jrow + HK] = j1
+            hJ_out[worldid, jrow + 2 * HK] = j2
+            a0 += j0 * qvel
+            a1 += j1 * qvel
+            a2 += j2 * qvel
         if wp.static(COMPACT):
           if rownnz <= compact_k:
             cm = _set_bit64(cm, dofid)
@@ -4975,6 +5000,9 @@ def _efc_contact_fused(
               cJ_out[conid, 1, kc] = wp.dot(frame_in[conid, 1], jacp_dif)
               cJ_out[conid, 2, kc] = wp.dot(frame_in[conid, 2], jacp_dif)
         for dimid in range(nmaxdim):
+          if wp.static(SLIM):
+            if hs >= 0:
+              break
           if dimid < nrow:
             if wp.static(IS_ELLIPTIC):
               if dimid < 3:
@@ -5023,12 +5051,40 @@ def _efc_contact_fused(
         cm = cm | _grp_shfl_xor_u64(cm, 1)
         if lane == 0:
           cmask_out[conid] = cm  # 0: no compact Jacobian (support beyond the capacity)
-      for dimid in range(nmaxdim):
-        v = Jqvel[dimid]
-        v += _grp_shfl_xor_f(v, 4)
-        v += _grp_shfl_xor_f(v, 2)
-        v += _grp_shfl_xor_f(v, 1)
-        Jqvel[dimid] = v
+      slot_rows = False
+      if wp.static(SLIM):
+        slot_rows = hs >= 0
+      if slot_rows:  # pyramidal rows: (frame 0 +- mu_i frame i) J qvel
+        a0 += _grp_shfl_xor_f(a0, 4)
+        a0 += _grp_shfl_xor_f(a0, 2)
+        a0 += _grp_shfl_xor_f(a0, 1)
+        a1 += _grp_shfl_xor_f(a1, 4)
+        a1 += _grp_shfl_xor_f(a1, 2)
+        a1 += _grp_shfl_xor_f(a1, 1)
+        a2 += _grp_shfl_xor_f(a2, 4)
+        a2 += _grp_shfl_xor_f(a2, 2)
+        a2 += _grp_shfl_xor_f(a2, 1)
+        if condim == 1:
+          Jqvel[0] = a0
+        else:
+          for dimid in range(nmaxdim):
+            if dimid < ndim:
+              dimid2 = dimid / 2 + 1
+              ai = a1
+              if dimid2 == 2:
+                ai = a2
+              t = ai * friction2d_in[conid, dimid2 - 1]
+              if dimid % 2 == 0:
+                Jqvel[dimid] = a0 + t
+              else:
+                Jqvel[dimid] = a0 - t
+      else:
+        for dimid in range(nmaxdim):
+          v = Jqvel[dimid]
+          v += _grp_shfl_xor_f(v, 4)
+          v += _grp_shfl_xor_f(v, 2)
+          v += _grp_shfl_xor_f(v, 1)
+          Jqvel[dimid] = v
 
       # row update (see _efc_contact_update)
       timestep = opt_timestep[worldid % opt_timestep.shape[0]]
