@@ -35,7 +35,8 @@ _CPAIR = int(os.environ.get("MJW_CN_CPAIR", "0"))
 _HSET = os.environ.get("MJW_CN_HSET", "1") == "1"
 # with _HSET and hk <= 32: the member's J entries by shuffle from the lanes that loaded them (no staging, no syncs)
 # per-world values made provably warp-uniform by votes (no divergence checks around the shuffles they guard)
-_UNI = os.environ.get("MJW_CN_UNI", "1") == "1"
+_UNI = os.environ.get("MJW_CN_UNI") == "1"  # (measured +1%: off)
+_PREFETCH = os.environ.get("MJW_CN_PREFETCH", "1") == "1"  # the assembly loads the next member's J ahead
 _UNROLL = int(os.environ.get("MJW_CN_UNROLL", "4"))  # unroll of the J loads in rows_jv and the J'f gather
 _HSHFL = os.environ.get("MJW_CN_HSHFL", "1") == "1"
 _LS_MAX = 40
@@ -63,6 +64,7 @@ _SRC = r"""
 #define HSLOT {HSLOT}
 #define HSHFL {HSHFL}
 #define UNROLL {UNROLL}
+#define PREFETCH {PREFETCH}
 #if {UNI}
 #define UNI(c) __all_sync(FULL, (c))
 #define UNI_INT(x, bits) uni_int((x), (bits))
@@ -476,7 +478,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
         // the member's J rows: lane k < 32 holds entry k, loaded one member ahead (hides the L2 latency
         // behind the previous member's pairs); entries past 32 load in place
         float pjn = 0.f, pj1 = 0.f, pj2 = 0.f;
-        if (lane < nsup) {{
+        if (PREFETCH && lane < nsup) {{
           const float* J = HJ + (hc0 + __ffs(gm) - 1) * 3 * HK;
           pjn = J[lane];
           pj1 = J[HK + lane];
@@ -489,8 +491,15 @@ for (int it = 0; it <= opt_iterations; it++) {{
           float q3 = __shfl_sync(FULL, k3, ci), q4 = __shfl_sync(FULL, k4, ci);
           const float* J = HJ + (hc0 + ci) * 3 * HK;
 #if HSET && HSHFL
+#if !PREFETCH
+          if (lane < nsup) {{
+            pjn = J[lane];
+            pj1 = J[HK + lane];
+            pj2 = J[2 * HK + lane];
+          }}
+#endif
           const float cjn = pjn, cj1 = pj1, cj2 = pj2;  // this member's entry lane (lanes < nsup)
-          if (gm && lane < nsup) {{  // the next member's entries
+          if (PREFETCH && gm && lane < nsup) {{  // the next member's entries
             const float* Jn = HJ + (hc0 + __ffs(gm) - 1) * 3 * HK;
             pjn = Jn[lane];
             pj1 = Jn[HK + lane];
@@ -873,6 +882,7 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     HSETS=", ".join(f"{x}u" for x in sets),
     HSHFL=int(_HSHFL and hk <= 32),
     UNROLL=_UNROLL,
+    PREFETCH=int(_PREFETCH),
     UNI=int(_UNI),
     HCNT=", ".join(map(str, hcnt)),
     CPAIR=int(_CPAIR),
