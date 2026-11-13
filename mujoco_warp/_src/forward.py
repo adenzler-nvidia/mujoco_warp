@@ -1303,7 +1303,17 @@ def _advance_activation(m: Model, d: Data):
   )
 
 
-def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.array] = None, state_done: bool = False):
+_FOLD_TIME = __import__("os").environ.get("MJW_FOLD_TIME", "1") == "1"  # experiment: _next_time in implicitfast
+
+
+def _advance(
+  m: Model,
+  d: Data,
+  qacc: Optional[wp.array],
+  qvel: Optional[wp.array] = None,
+  state_done: bool = False,
+  time_done: bool = False,
+):
   """Advance state and time given activation derivatives and acceleration.
 
   state_done: qvel and qpos are already advanced (the fused implicitfast kernel).
@@ -1522,7 +1532,7 @@ def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.arra
 
   wp.launch(
     _next_time_builder(int(m.opt.warn_overflow)),
-    dim=d.nworld,
+    dim=0 if time_done else d.nworld,
     inputs=[
       m.opt.timestep,
       d.nefc,
@@ -1536,7 +1546,8 @@ def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.arra
     outputs=[d.time, d.overflow],
   )
 
-  wp.copy(d.qacc_warmstart, d.qacc)
+  if not time_done:
+    wp.copy(d.qacc_warmstart, d.qacc)
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
   if sleep_enabled:
@@ -2772,10 +2783,15 @@ def _implicitfast_fused_launch(m: Model, d: Data):
   if actuation and vel is None:
     vel = derivative.actuator_vel_deriv(m, d)
   kernel = _implicitfast_fused(m.nv, actuation, damper)
+  extra = []
+  fold_time = False
   if _IMPL_NATIVE and m.nv <= 40:
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
-    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper)
+    # time and the overflow flags too, unless plasticity or ctrl history must run before them (_advance)
+    fold_time = _FOLD_TIME and m.nplastic == 0 and (m.nhistory == 0 or m.nactuator == 0)
+    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, fold_time, int(m.opt.warn_overflow))
+    extra = [d.time, d.nefc, d.nworld, d.naconmax, d.njmax, d.ncollision, d.overflow, d.qacc, d.qacc_warmstart]
   wp.launch_tiled(
     kernel,
     dim=d.nworld,
@@ -2804,10 +2820,11 @@ def _implicitfast_fused_launch(m: Model, d: Data):
       vel,
       d.qvel,
       d.qpos,
-    ],
+    ]
+    + extra,
     block_dim=32,
   )
-  _advance(m, d, None, state_done=True)
+  _advance(m, d, None, state_done=True, time_done=fold_time)
 
 
 # experiment: the implicitfast solve with the warp-per-block Cholesky of the fused solver
