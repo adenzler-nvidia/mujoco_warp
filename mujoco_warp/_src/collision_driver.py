@@ -262,6 +262,8 @@ def _obb_filter_rel(
   return True
 
 
+_BP_SHGEOM = __import__("os").environ.get("MJW_BP_SHGEOM", "1") == "1"  # experiment: see _nxn_broadphase_world
+
 # experiment: the OBB filter in box 1's frame (MJW_OBB_REL=0: per-axis dot products)
 _OBB_REL = __import__("os").environ.get("MJW_OBB_REL", "1") == "1"
 
@@ -1108,6 +1110,66 @@ def _nxn_broadphase_world(
   @wp.func_native(f"__shared__ int buf[{npair}]; if (op == 1) buf[i] = v; return buf[i];")
   def shc(op: int, i: int, v: int) -> int: ...
 
+  # per geom in shared memory for the full filter (MJW_BP_SHGEOM): rotation, aabb center / size, margin + gap
+  @wp.func_native(
+    f"__shared__ float buf[{9 * ngeom}]; float* b = buf + 9 * i; if (op == 1) for (int k = 0; k < 9; k++) "
+    "b[k] = (&m.data[0][0])[k]; wp::mat33 r; for (int k = 0; k < 9; k++) (&r.data[0][0])[k] = b[k]; return r;"
+  )
+  def shm(op: int, i: int, m: wp.mat33) -> wp.mat33: ...
+
+  @wp.func_native(
+    f"__shared__ float buf[{6 * ngeom}]; int o = 6 * i + 3 * j; if (op == 1) {{ buf[o] = v[0]; buf[o + 1] = v[1]; "
+    "buf[o + 2] = v[2]; } return wp::vec3(buf[o], buf[o + 1], buf[o + 2]);"
+  )
+  def sha(op: int, i: int, j: int, v: wp.vec3) -> wp.vec3: ...
+
+  @wp.func_native(f"__shared__ float buf[{ngeom}]; if (op == 1) buf[i] = v; return buf[i];")
+  def she(op: int, i: int, v: float) -> float: ...
+
+  @wp.func
+  def filter_sh(
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    geom1: int,
+    geom2: int,
+    pairid: int,
+    worldid: int,
+  ) -> bool:
+    # _broadphase_filter with the per-geom quantities from shared memory
+    center1, center2 = sha(0, geom1, 0, wp.vec3(0.0)), sha(0, geom2, 0, wp.vec3(0.0))
+    size1, size2 = sha(0, geom1, 1, wp.vec3(0.0)), sha(0, geom2, 1, wp.vec3(0.0))
+    rbound1, rbound2 = shr(0, geom1, 0.0), shr(0, geom2, 0.0)
+    effective_margin1 = float(0.0)
+    effective_margin2 = float(0.0)
+    if pairid >= 0:
+      pair_margin_id = worldid % npair_margin if wp.static(npair_margin > 1) else 0
+      pair_gap_id = worldid % npair_gap if wp.static(npair_gap > 1) else 0
+      effective_margin1 = pair_margin[pair_margin_id, pairid] + pair_gap[pair_gap_id, pairid]
+    else:
+      effective_margin1 = she(0, geom1, 0.0)
+      effective_margin2 = she(0, geom2, 0.0)
+    xpos1, xpos2 = shx(0, geom1, wp.vec3(0.0)), shx(0, geom2, wp.vec3(0.0))
+    xmat1, xmat2 = shm(0, geom1, wp.mat33(0.0)), shm(0, geom2, wp.mat33(0.0))
+    if rbound1 == 0.0 or rbound2 == 0.0:
+      if wp.static(opt_broadphase_filter & BroadphaseFilter.PLANE):
+        return _plane_filter(rbound1, rbound2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2)
+    else:
+      if wp.static(opt_broadphase_filter & BroadphaseFilter.SPHERE):
+        if not _sphere_filter(rbound1, rbound2, effective_margin1, effective_margin2, xpos1, xpos2):
+          return False
+      if wp.static(opt_broadphase_filter & BroadphaseFilter.AABB):
+        if not _aabb_filter(center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2):
+          return False
+      if wp.static(opt_broadphase_filter & BroadphaseFilter.OBB):
+        if wp.static(_OBB_REL):
+          if not _obb_filter_rel(
+            center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2
+          ):
+            return False
+        elif not _obb_filter(center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2):
+          return False
+    return True
+
   @wp.func
   def pretest(
     geom_margin: wp.array2d[float],
@@ -1190,6 +1252,14 @@ def _nxn_broadphase_world(
     for g in range(tl, wp.static(ngeom), wp.static(TPB)):
       shx(1, g, geom_xpos_in[worldid, g])
       shr(1, g, geom_rbound[rbound_id, g])
+      if wp.static(_BP_SHGEOM):
+        aabb_id = worldid % ngeom_aabb if wp.static(ngeom_aabb > 1) else 0
+        sha(1, g, 0, geom_aabb[aabb_id, g, 0])
+        sha(1, g, 1, geom_aabb[aabb_id, g, 1])
+        shm(1, g, quat_to_mat(geom_xquat_in[worldid, g]))
+        margin_id = worldid % ngeom_margin if wp.static(ngeom_margin > 1) else 0
+        gap_id = worldid % ngeom_gap if wp.static(ngeom_gap > 1) else 0
+        she(1, g, geom_margin[margin_id, g] + geom_gap[gap_id, g])
     if tl == 0:
       _bp_count(0, 0)
     _bp_syncthreads()
@@ -1234,8 +1304,11 @@ def _nxn_broadphase_world(
           continue
 
       pairid = nxn_pairid[elementid]
-      if (
-        bp_filter(
+      keep = False
+      if wp.static(_BP_SHGEOM):
+        keep = filter_sh(pair_margin, pair_gap, geom1, geom2, pairid[0], worldid)
+      else:
+        keep = bp_filter(
           geom_aabb,
           geom_rbound,
           geom_margin,
@@ -1249,8 +1322,7 @@ def _nxn_broadphase_world(
           pairid[0],
           worldid,
         )
-        or pairid[1] >= 0
-      ):
+      if keep or pairid[1] >= 0:
         _add_geom_pair(
           naconmax_in,
           geom1,
