@@ -924,7 +924,7 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
   @wp.kernel(
     module="unique",
     enable_backward=False,
-    module_options={"fast_math": True},
+    module_options={"fast_math": True, "lineinfo": os.environ.get("MJW_CN_LINEINFO") == "1"},
     cuda_max_registers=_MAXREG or None,
   )
   def kernel(
