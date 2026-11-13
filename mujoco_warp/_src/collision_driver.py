@@ -1097,6 +1097,8 @@ def _nxn_broadphase_world(
     opt_broadphase_filter, ngeom_aabb, ngeom_rbound, ngeom_margin, ngeom_gap, npair_margin, npair_gap
   )
   SPHERE = bool(opt_broadphase_filter & BroadphaseFilter.SPHERE)
+  # the per-geom filter data in shared memory only while the block's static shared memory stays under 48 KB
+  SHG = _BP_SHGEOM and 4 * (20 * ngeom + npair) + 1024 <= 48 * 1024
 
   @wp.func_native(
     f"__shared__ float buf[{3 * ngeom}]; int o = 3 * i; if (op == 1) {{ buf[o] = v[0]; buf[o + 1] = v[1]; "
@@ -1252,7 +1254,7 @@ def _nxn_broadphase_world(
     for g in range(tl, wp.static(ngeom), wp.static(TPB)):
       shx(1, g, geom_xpos_in[worldid, g])
       shr(1, g, geom_rbound[rbound_id, g])
-      if wp.static(_BP_SHGEOM):
+      if wp.static(SHG):
         aabb_id = worldid % ngeom_aabb if wp.static(ngeom_aabb > 1) else 0
         sha(1, g, 0, geom_aabb[aabb_id, g, 0])
         sha(1, g, 1, geom_aabb[aabb_id, g, 1])
@@ -1305,7 +1307,7 @@ def _nxn_broadphase_world(
 
       pairid = nxn_pairid[elementid]
       keep = False
-      if wp.static(_BP_SHGEOM):
+      if wp.static(SHG):
         keep = filter_sh(pair_margin, pair_gap, geom1, geom2, pairid[0], worldid)
       else:
         keep = bp_filter(
