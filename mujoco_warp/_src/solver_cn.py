@@ -40,13 +40,17 @@ _LS_MAX = 40
 
 _SRC = r"""
 #define PROF {PROF}
-#if PROF
+#define PROF2 {PROF2}
+#if PROF && PROF2
+// only the factorization's start and end (least perturbation of the production code)
+#define MARK(ph) do {{ if ((ph) == 2 || (ph) == 3) {{ __syncwarp(); long long _t = clock64(); if ((ph) == 3 && lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + 3] += _t - t0; t0 = _t; }} }} while (0)
+#elif PROF
 #define MARK(ph) do {{ __syncwarp(); long long _t = clock64(); if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + (ph)] += _t - t0; t0 = _t; }} while (0)
 #else
 #define MARK(ph) do {{}} while (0)
 #endif
 // assembly sub-phases (copy, single-entry rows, contact coefficients, groups): their own clock, not t0
-#if PROF
+#if PROF && !PROF2
 #define SUBMARK(ph) do {{ __syncwarp(); long long _t = clock64(); if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + (ph)] += _t - ts; ts = _t; }} while (0)
 #else
 #define SUBMARK(ph) do {{}} while (0)
@@ -864,6 +868,7 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     HV=hv,
     HS=4 * hv,
     PROF=int(prof),
+    PROF2=int(os.environ.get("MJW_CN_PROF2") == "1"),
     NV=nv,
     NTRI=nv * (nv + 1) // 2,
     NR=nr,
