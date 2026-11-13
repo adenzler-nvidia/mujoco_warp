@@ -62,7 +62,7 @@ _C = os.environ.get("MJW_SOLVER_C", "1") == "1"
 NR_MAX = int(os.environ.get("MJW_C_NR", "128"))  # rows in shared memory
 _MAXREG = int(os.environ.get("MJW_C_MAXREG", "0"))
 _ORDER = os.environ.get("MJW_C_ORDER", "1") == "1"
-_ORDER_WAVES = float(os.environ.get("MJW_C_ORDER_WAVES", "2.0"))  # experiment: ordering above this many waves
+_ORDER_WAVES = float(os.environ.get("MJW_C_ORDER_WAVES", "1.2"))  # ordering above this many waves (at 8 per SM)
 _LS_MAX = 40
 STUB = set(os.environ.get("MJW_C_STUB", "").split(","))  # experiment: phases compiled out (results wrong)
 # M (packed) in a per-world global scratch instead of shared memory (more worlds per SM)
