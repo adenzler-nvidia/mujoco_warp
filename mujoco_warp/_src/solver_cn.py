@@ -228,17 +228,11 @@ const float* HJ = ROW(const float, hJ_in, w);
       const int2 gm = AT1(int2, contact_geom_in, conid);
       const int gb1 = AT1(int, geom_bodyid, gm.x), gb2 = AT1(int, geom_bodyid, gm.y);
       const int body1 = AT1(int, body_weldid, gb1), body2 = AT1(int, body_weldid, gb2);
-      int da1 = AT1(int, body_dofadr, body1) + AT1(int, body_dofnum, body1) - 1;
-      int da2 = AT1(int, body_dofadr, body2) + AT1(int, body_dofnum, body2) - 1;
-      int s1 = -1, s2 = -1, rownnz = 0;
-      while (da1 >= 0 || da2 >= 0) {{  // the merged chains: the support size and this lane's first dofs
-        int da = max(da1, da2);
-        if (da1 == da && da2 == da) break;
-        if (rownnz == sub) {{ s1 = da1; s2 = da2; }}
-        if (da1 == da) da1 = AT1(int, dof_parentid, da1);
-        if (da2 == da) da2 = AT1(int, dof_parentid, da2);
-        rownnz++;
-      }}
+      // the support: dofs on exactly one of the two chains (body dof masks), ascending
+      const unsigned long long bm1 = AT1(unsigned long long, body_dofmask, body1);
+      const unsigned long long bm2 = AT1(unsigned long long, body_dofmask, body2);
+      const unsigned long long smask = bm1 ^ bm2;
+      const int rownnz = __popcll(smask);
       const float* cp = &AT1(float, contact_pos_in, conid);
       const float* fr = &AT1(float, contact_frame_in, conid);  // 3 x 3, rows: normal, tangents
       const int root1 = AT1(int, body_rootid, body1), root2 = AT1(int, body_rootid, body2);
@@ -247,19 +241,18 @@ const float* HJ = ROW(const float, hJ_in, w);
       float o1[3] = {{cp[0] - com1[0], cp[1] - com1[1], cp[2] - com1[2]}};
       float o2[3] = {{cp[0] - com2[0], cp[1] - com2[1], cp[2] - com2[2]}};
       float vn = 0.f, v1 = 0.f, v2 = 0.f;
-      unsigned long long cm = 0ull;
-      da1 = s1;
-      da2 = s2;
-      for (int nnz = sub; nnz < rownnz; nnz += 8) {{
-        const int dofid = max(da1, da2);
+      unsigned long long rest = smask;
+      for (int q = 0; q < sub && rest; q++) rest &= rest - 1;  // skip to this lane's first entry
+      for (int kc = sub; kc < rownnz; kc += 8) {{  // support entry kc (ascending dofs)
+        const int dofid = __ffsll((long long)rest) - 1;
         const float* cd = &AT(float, cdof_in, w, dofid);  // (angular, linear)
         float jd[3] = {{0.f, 0.f, 0.f}};
-        if (AT(int, body_isdofancestor, body2, dofid)) {{
+        if ((bm2 >> dofid) & 1ull) {{
           jd[0] += cd[3] + cd[1] * o2[2] - cd[2] * o2[1];
           jd[1] += cd[4] + cd[2] * o2[0] - cd[0] * o2[2];
           jd[2] += cd[5] + cd[0] * o2[1] - cd[1] * o2[0];
         }}
-        if (AT(int, body_isdofancestor, body1, dofid)) {{
+        if ((bm1 >> dofid) & 1ull) {{
           jd[0] -= cd[3] + cd[1] * o1[2] - cd[2] * o1[1];
           jd[1] -= cd[4] + cd[2] * o1[0] - cd[0] * o1[2];
           jd[2] -= cd[5] + cd[0] * o1[1] - cd[1] * o1[0];
@@ -269,25 +262,17 @@ const float* HJ = ROW(const float, hJ_in, w);
           a1 = fr[3] * jd[0] + fr[4] * jd[1] + fr[5] * jd[2];
           a2 = fr[6] * jd[0] + fr[7] * jd[1] + fr[8] * jd[2];
         }}
-        const int kc = rownnz - 1 - nnz;  // ascending dof order
         float* J = HJw + c * 3 * HK + kc;
         J[0] = a0;
         J[HK] = a1;
         J[2 * HK] = a2;
-        cm |= 1ull << dofid;
         const float qv = qvw[dofid];
         vn += a0 * qv;
         v1 += a1 * qv;
         v2 += a2 * qv;
-        for (int st = 0; st < 8 && nnz + 8 < rownnz; st++) {{  // the next 8 nonzeros along the chains
-          int da = max(da1, da2);
-          if (da < 0 || da1 == da2) break;
-          if (da1 == da) da1 = AT1(int, dof_parentid, da1);
-          if (da2 == da) da2 = AT1(int, dof_parentid, da2);
-        }}
+        for (int q = 0; q < 8 && rest; q++) rest &= rest - 1;  // the lane's next entry
       }}
       for (int off = 4; off > 0; off >>= 1) {{
-        cm |= __shfl_xor_sync(gmask, cm, off, 8);
         vn += __shfl_xor_sync(gmask, vn, off, 8);
         v1 += __shfl_xor_sync(gmask, v1, off, 8);
         v2 += __shfl_xor_sync(gmask, v2, off, 8);
@@ -295,7 +280,7 @@ const float* HJ = ROW(const float, hJ_in, w);
       const float* fric = &AT1(float, contact_friction_in, conid);  // (5)
       const float mu1 = condim > 1 ? fric[0] : 0.f, mu2 = condim > 1 ? fric[1] : 0.f;  // friction2d = friction
       if (sub == 0) {{
-        MASKw[c] = rownnz > HK ? 0ull : cm;
+        MASKw[c] = rownnz > HK ? 0ull : smask;
         METAw[c] = make_float4((float)base, (float)nrow, mu1, mu2);
       }}
       if (sub < nrow) {{  // row base + sub (_efc_row, not discrete)
@@ -1174,6 +1159,7 @@ def _solve_cn(
     body_rootid: wp.array[int],
     dof_parentid: wp.array[int],
     body_isdofancestor: wp.array2d[int],
+    body_dofmask: wp.array[wp.uint64],
     body_invweight0: wp.array2d[wp.vec2],
     opt_timestep: wp.array[float],
     opt_impratio_invsqrt: wp.array[float],
@@ -1249,6 +1235,7 @@ def _solve_cn(
     body_rootid: wp.array[int],
     dof_parentid: wp.array[int],
     body_isdofancestor: wp.array2d[int],
+    body_dofmask: wp.array[wp.uint64],
     body_invweight0: wp.array2d[wp.vec2],
     opt_timestep: wp.array[float],
     opt_impratio_invsqrt: wp.array[float],
@@ -1319,6 +1306,7 @@ def _solve_cn(
       body_rootid,
       dof_parentid,
       body_isdofancestor,
+      body_dofmask,
       body_invweight0,
       opt_timestep,
       opt_impratio_invsqrt,
@@ -1424,6 +1412,7 @@ def launch(
       m.body_rootid,
       m.dof_parentid,
       m.body_isdofancestor,
+      m._body_dofmask,
       m.body_invweight0,
       m.opt.timestep,
       m.opt.impratio_invsqrt,

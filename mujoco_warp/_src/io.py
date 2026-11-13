@@ -1729,6 +1729,15 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m._tri_madr = wp.array(m._tri_madr_host, dtype=int)  # (experiment, see above)
   # experiment: whether a position-stage sensor reads actuator lengths (forward's merged transmission)
   m._sensor_actpos = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_ACTUATORPOS))
+  # experiment: per body the dofs of its chain as bits (nv <= 64; contact supports by xor, solver_cn)
+  dmask = np.zeros(mjm.nbody, dtype=np.uint64)
+  if mjm.nv <= 64:
+    for b in range(1, mjm.nbody):
+      bits = int(dmask[mjm.body_parentid[b]])
+      for k in range(mjm.body_dofnum[b]):
+        bits |= 1 << int(mjm.body_dofadr[b] + k)
+      dmask[b] = np.uint64(bits)
+  m._body_dofmask = wp.array(dmask, dtype=wp.uint64)
   warp_util.mark_batched(m)
   return m
 

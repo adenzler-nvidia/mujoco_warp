@@ -5153,13 +5153,15 @@ def crows_buffers(d: types.Data):
   return _FOLD_BUF[key][1:]
 
 
+@wp.func_native("return __popcll(m);")
+def _popc64_native(m: wp.uint64) -> int: ...
+
+
 @wp.kernel(module="unique", enable_backward=False)
 def _contact_fold_reserve(
   # Model:
   body_weldid: wp.array[int],
-  body_dofnum: wp.array[int],
-  body_dofadr: wp.array[int],
-  dof_parentid: wp.array[int],
+  body_dofmask: wp.array[wp.uint64],
   geom_bodyid: wp.array[int],
   # Data in:
   njmax_in: int,
@@ -5203,20 +5205,9 @@ def _contact_fold_reserve(
   if condim > 1:
     ndim = 2 * (condim - 1)
   worldid = worldid_in[conid]
-  # the support size (the merged dof chains, as _efc_contact_fused) and its sparse storage
+  # the support size (dofs on exactly one of the two chains) and its sparse storage
   geom = geom_in[conid]
-  da1 = int(body_dofadr[body_weldid[geom_bodyid[geom[0]]]] + body_dofnum[body_weldid[geom_bodyid[geom[0]]]] - 1)
-  da2 = int(body_dofadr[body_weldid[geom_bodyid[geom[1]]]] + body_dofnum[body_weldid[geom_bodyid[geom[1]]]] - 1)
-  rownnz = int(0)
-  while da1 >= 0 or da2 >= 0:
-    da = wp.max(da1, da2)
-    if da1 == da and da2 == da:
-      break
-    if da1 == da:
-      da1 = dof_parentid[da1]
-    if da2 == da:
-      da2 = dof_parentid[da2]
-    rownnz += 1
+  rownnz = _popc64_native(body_dofmask[body_weldid[geom_bodyid[geom[0]]]] ^ body_dofmask[body_weldid[geom_bodyid[geom[1]]]])
   rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, ndim, rownnz, efc_nnz_out)
   if rowadr < 0:
     for dim in range(ndim):
@@ -6359,9 +6350,7 @@ def make_constraint(m: types.Model, d: types.Data):
           dim=d.naconmax,
           inputs=[
             m.body_weldid,
-            m.body_dofnum,
-            m.body_dofadr,
-            m.dof_parentid,
+            m._body_dofmask,
             m.geom_bodyid,
             d.njmax,
             d.njmax_nnz,
