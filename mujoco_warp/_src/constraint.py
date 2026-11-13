@@ -5117,7 +5117,7 @@ def _efc_contact_fused(
 
 # experiment: the contact rows of record-slot contacts built by the native solver (solver_cn); this
 # kernel only reserves their rows and slots (MJW_CN_CROWS=0: _efc_contact_fused builds them)
-_CROWS = __import__("os").environ.get("MJW_CN_CROWS", "1") == "1"
+_CROWS = __import__("os").environ.get("MJW_CN_CROWS") == "1"  # (measured: a loss at 12 worlds per SM)
 _FOLD_BUF = {}
 
 
