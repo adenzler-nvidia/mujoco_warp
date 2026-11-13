@@ -4906,7 +4906,12 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
 
 def _qfrc_smooth_launch(m: Model, d: Data, enable_sleep: bool):
   if getattr(d, "_kin_frc", False):  # (qfrc_smooth from the native kinematics kernel)
-    xfrc_accumulate(m, d, d.qfrc_smooth)
+    side = getattr(d, "_side_ft", None)  # (xfrc_applied already accumulating on a side stream: join it)
+    d._side_ft = None
+    if side is not None:
+      wp.get_stream(d.qvel.device).wait_stream(side)
+    else:
+      xfrc_accumulate(m, d, d.qfrc_smooth)
     return
   wp.launch(
     _qfrc_smooth(enable_sleep),

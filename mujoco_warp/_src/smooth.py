@@ -963,6 +963,16 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
 
 
 _VELDERIV = {}
+_SIDE_FT = __import__("os").environ.get("MJW_SIDE_FT", "1") == "1"  # experiment: apply_ft on a side stream
+_SIDE = {}
+
+
+def _side_stream(device):
+  if device.ordinal not in _SIDE:
+    _SIDE[device.ordinal] = wp.Stream(device)
+  return _SIDE[device.ordinal]
+
+
 _IDIAG = {}
 _IDIAG_ON = __import__("os").environ.get("MJW_IDIAG", "1") == "1"  # experiment: implicitfast's diagonal from here
 
@@ -1186,6 +1196,16 @@ def position_fused_supported(m: Model, d: Data) -> bool:
 def kinematics_com_crb(m: Model, d: Data):
   """kinematics, com_pos and crb in one kernel: the per-body intermediates stay in shared memory."""
   _launch_kinematics_fused(m, d, with_com=True)
+  d._side_ft = None
+  if getattr(d, "_kin_frc", False) and _SIDE_FT and d.qvel.device.is_cuda:
+    # J' xfrc_applied into qfrc_smooth on a side stream, concurrent with collision and the constraints (joined by
+    # forward._qfrc_smooth_launch before anything reads qfrc_smooth)
+    from mujoco_warp._src import support  # noqa: PLC0415
+
+    side = _side_stream(d.qvel.device)
+    with wp.ScopedStream(side, sync_enter=True):
+      support.xfrc_accumulate(m, d, d.qfrc_smooth)
+    d._side_ft = side
 
 
 @cache_kernel
