@@ -2778,9 +2778,8 @@ def _implicitfast_fused_launch(m: Model, d: Data):
   if _IMPL_NATIVE and m.nv <= 40:
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
-    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, tail is not None, solver_cn.tree_levels(m))
+    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, tail is not None)
     extra = [tail[2], tail[0], tail[1]] if tail is not None else [None, None, None]
-    extra += solver_cn.tree_inputs(m)
   wp.launch_tiled(
     kernel,
     dim=d.nworld,

@@ -1574,27 +1574,7 @@ def launch(
   )
 
 
-_TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
-_TREE = os.environ.get("MJW_TREE_CHOL", "1") == "1"  # experiment: tree LDL' instead of the dense factorization
-
-
-def tree_inputs(m: types.Model) -> list:
-  return [
-    m.dof_parentid,
-    m._tree_end,
-    m._tree_items,
-    m._tree_ilv,
-    m._tree_hnodes,
-    m._tree_hlv,
-    m._tree_dnodes,
-    m._tree_dlv,
-  ]
-
-
-def tree_levels(m: types.Model) -> tuple:
-  return m._tree[1:] if (_TREE and m._tree[0]) else (0, 0)  # experiment: implicitfast in the solve's tail when stepping
-
-
+_TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"  # experiment: implicitfast in the solve's tail when stepping
 _TAIL_BUF = {}
 
 
@@ -1685,9 +1665,6 @@ _IMPL_SRC = r"""
 #define J_FREE {J_FREE}
 #define TRN_JOINT {TRN_JOINT}
 #define TRN_JOINTINPARENT {TRN_JOINTINPARENT}
-#define TREE {TREE}
-#define NLV {NLV}
-#define NDV {NDV}
 __shared__ float sL[NTRI], sy[NV];
 __shared__ __align__(16) float sbx[2 * (HS + 32)];
 const int lane = threadIdx.x & 31;
@@ -1754,77 +1731,11 @@ for (int i = lane; i < NV; i += 32) {{  // + h (damping derivative) on the diago
 for (int i = lane; i < NV; i += 32) sy[i] = AT(float, efc_Ma_in, w, i);
 __syncwarp();
 
-
-#if TREE
-// tree LDL' (A = L' D L with L on the ancestors, in place in sL; MuJoCo's dof order keeps the descendants of dof
-// i at i + 1 .. tend[i] - 1): D[i] L[i, j] = A[i, j] - sum_{{k desc i}} L[k, i] D[k] L[k, j], level by level of height,
-// a few lanes per item where a level has few
-auto tree_factor = [&]() {{
-  for (int l = 0; l < NLV; l++) {{
-    const int a = tree_ilv.data[l], nit = tree_ilv.data[l + 1] - a;
-    int c = 1;
-    while (2 * c * nit <= 32) c *= 2;
-    for (int it0 = 0; it0 < nit; it0 += 32 / c) {{
-      const int it = it0 + lane / c, part = lane & (c - 1);
-      float s = 0.f;
-      int i = 0, j = 0;
-      if (it < nit) {{
-        const int p = tree_items.data[a + it];
-        i = p & 255; j = p >> 8;
-        const int e = tree_end.data[i];
-        for (int k = i + 1 + part; k < e; k += c) {{
-          const int r = TRI(k, 0);
-          s += sL[r + i] * sL[r + k] * sL[r + j];
-        }}
-      }}
-      for (int o = c / 2; o > 0; o /= 2) s += __shfl_xor_sync(FULL, s, o);
-      if (it < nit && part == 0) sL[TRI(i, j)] -= s;
-    }}
-    __syncwarp();
-    for (int it = lane; it < nit; it += 32) {{
-      const int p = tree_items.data[a + it], i = p & 255, j = p >> 8;
-      if (j != i) sL[TRI(i, j)] /= sL[TRI(i, i)];
-    }}
-    __syncwarp();
-  }}
-}};
-auto tree_solve = [&](float* x) {{  // x = A^-1 x
-  for (int l = 0; l < NLV; l++) {{  // bottom-up: x[i] -= sum_{{k desc i}} L[k, i] x[k]
-    for (int it = tree_hlv.data[l] + lane; it < tree_hlv.data[l + 1]; it += 32) {{
-      const int i = tree_hnodes.data[it], e = tree_end.data[i];
-      float s = x[i];
-      for (int k = i + 1; k < e; k++) s -= sL[TRI(k, i)] * x[k];
-      x[i] = s;
-    }}
-    __syncwarp();
-  }}
-  for (int i = lane; i < NV; i += 32) x[i] /= sL[TRI(i, i)];
-  __syncwarp();
-  for (int l = 1; l < NDV; l++) {{  // top-down: x[i] -= sum_{{j anc i}} L[i, j] x[j]
-    for (int it = tree_dlv.data[l] + lane; it < tree_dlv.data[l + 1]; it += 32) {{
-      const int i = tree_dnodes.data[it];
-      float s = x[i];
-      for (int j = dof_parentid.data[i]; j >= 0; j = dof_parentid.data[j]) s -= sL[TRI(i, j)] * x[j];
-      x[i] = s;
-    }}
-    __syncwarp();
-  }}
-}};
-#endif
 // qacc = A^-1 M qacc_constraint
 float id0 = 1.f, id1 = 1.f, x0, x1;
-#if TREE
-__syncwarp();
-tree_factor();
-tree_solve(sy);
-x0 = lane < NH ? sy[lane] : 0.f;
-x1 = lane < NT ? sy[NH + lane] : 0.f;
-__syncwarp();
-#else
 {{
 {FACTOR}
 }}
-#endif
 if (lane < NH) sy[lane] = x0;
 if (lane < NT) sy[NH + lane] = x1;
 __syncwarp();
@@ -1863,8 +1774,7 @@ for (int jn = lane; jn < jnt_type.shape[0]; jn += 32) {{
 
 
 @cache_kernel
-def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = False, tree: tuple = (0, 0)):
-  """tree: (height levels, depth levels) of the tree LDL' (io: m._tree), (0, 0): the dense factorization."""
+def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = False):
   nh = min(nv, 32)
   nt = nv - nh
   hv = (nt + 1 + 3) // 4
@@ -1887,9 +1797,6 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     ACTUATION=int(actuation),
     DAMPER=int(damper),
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
-    TREE=int(tree[0] > 0),
-    NLV=tree[0],
-    NDV=tree[1],
   )
 
   @wp.func_native(src)
@@ -1919,14 +1826,6 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     vel_in: wp.array2d[float],
     qvel: wp.array2d[float],
     qpos: wp.array2d[float],
-    dof_parentid: wp.array[int],
-    tree_end: wp.array[int],
-    tree_items: wp.array[int],
-    tree_ilv: wp.array[int],
-    tree_hnodes: wp.array[int],
-    tree_hlv: wp.array[int],
-    tree_dnodes: wp.array[int],
-    tree_dlv: wp.array[int],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
@@ -1958,14 +1857,6 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     mask: wp.array[int],
     qvel_next: wp.array2d[float],
     qpos_next: wp.array2d[float],
-    dof_parentid: wp.array[int],
-    tree_end: wp.array[int],
-    tree_items: wp.array[int],
-    tree_ilv: wp.array[int],
-    tree_hnodes: wp.array[int],
-    tree_hlv: wp.array[int],
-    tree_dnodes: wp.array[int],
-    tree_dlv: wp.array[int],
   ):
     wid, lane = wp.tid()
     if wp.static(masked):  # (the solve's tail integrated the worlds it kept: copy those)
@@ -2001,14 +1892,6 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
       vel_in,
       qvel,
       qpos,
-      dof_parentid,
-      tree_end,
-      tree_items,
-      tree_ilv,
-      tree_hnodes,
-      tree_hlv,
-      tree_dnodes,
-      tree_dlv,
     )
 
   return kernel
