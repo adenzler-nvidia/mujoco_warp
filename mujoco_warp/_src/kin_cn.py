@@ -30,6 +30,7 @@ _KIN_NATIVE = os.environ.get("MJW_KIN_NATIVE", "1") == "1"
 _KIN_VEL = os.environ.get("MJW_KIN_VEL", "1") == "1"
 # actuation, passive forces and qfrc_smooth in the same kernel (inside forward._forward only; see frc_supported)
 _KIN_FRC = os.environ.get("MJW_KIN_FRC", "1") == "1"
+_KIN_SKIP = int(os.environ.get("MJW_KIN_SKIP", "0"))  # experiment (lean): outputs not to write, see SKIP
 
 
 def frc_supported(m: types.Model, d: types.Data) -> bool:
@@ -57,6 +58,7 @@ _SRC = r"""
 #define VEL @VEL@
 #define GRAV @GRAV@
 #define VWRITE @VWRITE@
+#define SKIP @SKIP@  // experiment (MJW_KIN_SKIP): outputs not to write, bits 1 crb, 4 cinert, 16 force-stage extras
 #define FRC @FRC@
 #define ACT @ACT@
 #define CLAMPCTRL @CLAMPCTRL@
@@ -330,7 +332,10 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     res[8] = mass * dif[2];
     res[9] = mass;
     float* co = &AT(float, cinert_out, w, b);
-    for (int k = 0; k < 10; k++) { sh[O_CIN + 10 * b + k] = res[k]; co[k] = res[k]; }
+    for (int k = 0; k < 10; k++) {
+      sh[O_CIN + 10 * b + k] = res[k];
+      if (!(SKIP & 4)) co[k] = res[k];
+    }
   }
   for (int jn = lane; jn < NJNT_REAL; jn += 32) {  // cdof
     const int b = AT1(int, jnt_bodyid, jn), dof = AT1(int, jnt_dofadr, jn), jt = AT1(int, jnt_type, jn);
@@ -379,7 +384,10 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         for (int k = 0; k < 10; k++) crb[k] += sh[O_CIN + 10 * j + k];
     }
     float* co = &AT(float, crb_out, w, b);
-    for (int k = 0; k < 10; k++) { sh[O_CRB + 10 * b + k] = crb[k]; co[k] = crb[k]; }
+    for (int k = 0; k < 10; k++) {
+      sh[O_CRB + 10 * b + k] = crb[k];
+      if (!(SKIP & 1)) co[k] = crb[k];
+    }
   }
   __syncwarp();
 #if VEL
@@ -512,12 +520,16 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       const int dof = AT1(int, jnt_dofadr, jnt), qa = AT1(int, jnt_qposadr, jnt);
       const float gear = BAT(float, actuator_gear, a);
       const float len = AT(float, qpos_in, w, qa) * gear, vel = gear * qv[dof];
+      if (!(SKIP & 16)) {
       AT(float, actuator_length_out, w, a) = len;
+      }
       AT(int, moment_rownnz_out, w, a) = 1;
       AT(int, moment_rowadr_out, w, a) = a;
       AT(int, moment_colind_out, w, a) = dof;
       AT(float, actuator_moment_out, w, a) = gear;
+      if (!(SKIP & 16)) {
       AT(float, actuator_velocity_out, w, a) = vel;
+      }
       float force = 0.f;
 #if ACT
       const int ua = AT1(int, actuator_ctrladr, a);
@@ -555,7 +567,9 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         qa = fminf(fmaxf(qa, fr[0]), fr[1]);
       }
 #endif
+      if (!(SKIP & 16)) {
       AT(float, qfrc_actuator_out, w, d) = qa;
+      }
       float damper = 0.f, spring = 0.f;
 #if DAMPER
       float damping = BAT(float, dof_damping, d), p0 = (&BAT(float, dof_dampingpoly, d))[0], p1 = (&BAT(float, dof_dampingpoly, d))[1];
@@ -581,13 +595,19 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         }
       }
 #endif
+      if (!(SKIP & 16)) {
       AT(float, qfrc_damper_out, w, d) = damper;
       AT(float, qfrc_spring_out, w, d) = spring;
+      }
 #if GRAV
+      if (!(SKIP & 16)) {
       AT(float, qfrc_gravcomp_out, w, d) = 0.f;
+      }
 #endif
       const float passive = spring + damper;
+      if (!(SKIP & 16)) {
       AT(float, qfrc_passive_out, w, d) = passive;
+      }
       AT(float, qfrc_smooth_out, w, d) = passive - AT(float, qfrc_bias_out, w, d) + qa + AT(float, qfrc_applied_in, w, d);
     }
     __syncwarp();
@@ -601,7 +621,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       const int jnt = (&AT1(int, actuator_trnid, a))[0];
       if (vd != 0.f && AT1(bool, jnt_actfrclimited, jnt)) {
         const float* fr = &BAT(float, jnt_actfrcrange, jnt);
-        const float qa = AT(float, qfrc_actuator_out, w, AT1(int, jnt_dofadr, jnt));  // (written above by this warp)
+        const float qa = BAT(float, actuator_gear, a) * sAF[a];  // (the joint's only actuator; clamped at a bound iff this is)
         if (qa <= fr[0] || qa >= fr[1]) vd = 0.f;
       }
       AT(float, vel_deriv_out, w, a) = vd;
@@ -712,6 +732,7 @@ def _kinematics_native(
     "VEL": int(vel and with_com),
     "GRAV": int(grav),
     "VWRITE": int(vwrite),
+    "SKIP": _KIN_SKIP if lean else 0,
     "FRC": int(frc and vel and with_com),
     "ACT": int(act),
     "CLAMPCTRL": int(clampctrl),
