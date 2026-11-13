@@ -1219,7 +1219,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   # heaviest worlds first when they take several waves (solver_fused._order)
   waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
-  order = solver_fused._order(d) if _ORDER and waves > 2.0 else None
+  order = solver_fused._order(d, m) if _ORDER and waves > 2.0 else None
   if _NATIVE and m.nv <= 40:  # (the factorization's tail block in registers; 6-bit dofs in the row map)
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
