@@ -30,7 +30,7 @@ _KIN_NATIVE = os.environ.get("MJW_KIN_NATIVE", "1") == "1"
 _KIN_VEL = os.environ.get("MJW_KIN_VEL", "1") == "1"
 # actuation, passive forces and qfrc_smooth in the same kernel (inside forward._forward only; see frc_supported)
 _KIN_FRC = os.environ.get("MJW_KIN_FRC", "1") == "1"
-_KIN_SKIP = int(os.environ.get("MJW_KIN_SKIP", "0"))  # experiment (lean): outputs not to write, see SKIP
+_KIN_SKIP = int(os.environ.get("MJW_KIN_SKIP", "53"))  # experiment (lean): outputs not to write, see SKIP
 
 
 def frc_supported(m: types.Model, d: types.Data) -> bool:
