@@ -55,6 +55,7 @@ _SRC = r"""
 #define NV @NV@
 #define WITH_COM @WITH_COM@
 #define LEAN @LEAN@
+#define KPAD @KPAD@
 #define VEL @VEL@
 #define GRAV @GRAV@
 #define VWRITE @VWRITE@
