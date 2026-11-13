@@ -30,7 +30,7 @@ _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "0"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
 # the support pair table: 0 shared memory, 1 constant memory (divergent reads: slow), 2 per-lane registers
-_CPAIR = int(os.environ.get("MJW_CN_CPAIR", "2"))
+_CPAIR = int(os.environ.get("MJW_CN_CPAIR", "0"))
 _LS_MAX = 40
 
 _SRC = r"""
@@ -84,14 +84,16 @@ _SRC = r"""
 #else
 __shared__ float sM[NTRI];
 #endif
-__shared__ float sL[NTRI], sV[6 * NV], sJar[NR], sJv[NR], sCoef[NR];
+__shared__ float sL[NTRI], sV[6 * NV], sJar[NR], sJv[NR];
 // the assembly's staging (sGJ) and the factorization's column broadcast (sbx) never live together
 __shared__ __align__(16) float sGJbx[(6 * HK > 2 * (HS + 32)) ? 6 * HK : 2 * (HS + 32)];
 #define sGJ sGJbx
 #define sbx sGJbx
-__shared__ signed char sZ[NR], sMap[NR];  // sMap: the contact slot (>= 0), or -1 - dof of a single-entry row
+// sMap: the contact slot (>= 0), or a single-entry row: -1 - dof (entry +1), -65 - dof (entry -1)
+__shared__ signed char sZ[NR], sMap[NR];
 __shared__ unsigned char sGd[HK];
-#define sDof(r) (-1 - sMap[r])
+#define sDof(r) ((-1 - sMap[r]) & 63)
+#define sCoef(r) (sMap[r] >= -64 ? 1.f : -1.f)
 #if CPAIR == 0
 __shared__ unsigned short sPair[NPAIR];
 #endif
@@ -179,8 +181,9 @@ if (!bad) {{
       if (Jnnz[r] != 1) bad = 1;
       else {{
         int adr = Jadr[r];
-        sMap[r] = (signed char)(-1 - Jcol[adr]);
-        sCoef[r] = Jval[adr];
+        float cf = Jval[adr];  // joint limits, dof friction: +-1 (others: the fallback)
+        if (cf != 1.f && cf != -1.f) bad = 1;
+        else sMap[r] = (signed char)((cf > 0.f ? -1 : -65) - Jcol[adr]);
       }}
     }}
 }}
@@ -239,7 +242,7 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
     if (nr > 3) sJv[r0 + 3] = un - u2;
   }}
   for (int r = lane; r < nefc; r += 32)
-    if (sMap[r] < 0) sJv[r] = sCoef[r] * sV[off + sDof(r)];
+    if (sMap[r] < 0) sJv[r] = sCoef(r) * sV[off + sDof(r)];
   __syncwarp();
 }};
 
@@ -292,7 +295,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
       while (bits) {{
         int rr = __ffs(bits) - 1 + 32 * t;
         bits &= bits - 1;
-        sV[V_JTF + sDof(rr)] += sCoef[rr] * sJv[rr];
+        sV[V_JTF + sDof(rr)] += sCoef(rr) * sJv[rr];
       }}
   }}
   __syncwarp();
@@ -375,7 +378,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
         while (bits) {{
           int rr = __ffs(bits) - 1 + 32 * t;
           bits &= bits - 1;
-          float cf = sCoef[rr];
+          float cf = sCoef(rr);
           int de = TRI(sDof(rr), sDof(rr));
           sL[de] += D[rr] * cf * cf;
         }}
