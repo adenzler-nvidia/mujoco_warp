@@ -797,6 +797,9 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     for i in range(0, len(rows), 3):
       chunk = (rows[i : i + 3] + [255, 255])[:3]
       sets.append(chunk[0] | chunk[1] << 8 | chunk[2] << 16 | b << 24)
+  # a set takes part iff its first row is in the support: first rows ascending, so a support of n dofs
+  # uses the first sets (one per lane while there are at most 32)
+  sets.sort(key=lambda x: (x & 255, x >> 24))
   hslot = (len(sets) + 31) // 32
   src = _SRC.format(
     MGLOBAL=int(_MGLOBAL),
