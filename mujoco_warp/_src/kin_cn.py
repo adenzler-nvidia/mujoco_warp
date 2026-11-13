@@ -39,6 +39,7 @@ _SRC = r"""
 #define VEL @VEL@
 #define GRAV @GRAV@
 #define VWRITE @VWRITE@
+#define ABL @ABL@  // experiment (timing only, results wrong): 1 skip the velocity level loop, 2 forces, 4 bias sums
 #define O_VACC @O_VACC@
 #define NSH @NSH@
 #define O_XIPOS 0
@@ -152,23 +153,6 @@ for (int kk = 0; kk < NBK; kk++) {
   }
 }
 
-// subtree sums bottom-up, a level at a time (each body adds its children's sums): buf[stride b + k], k < n
-auto upsum = [&](float* buf, int stride, int n) {
-  for (int lev = nlevel - 1; lev >= 1; lev--) {
-#pragma unroll
-    for (int kk = 0; kk < NBK; kk++) {
-      if (o_lev[kk] != lev) continue;
-      const int b = lane + 32 * kk;
-      const int ca = AT1(int, body_child_adr, b), cn = AT1(int, body_child_num, b);
-      for (int i = 0; i < cn; i++) {
-        const int c = AT1(int, body_child, ca + i);
-        for (int k = 0; k < n; k++) buf[stride * b + k] += buf[stride * c + k];
-      }
-    }
-    __syncwarp();
-  }
-};
-
 for (int lev = 1; lev < nlevel; lev++) {
 #pragma unroll
   for (int kk = 0; kk < NBK; kk++) {
@@ -264,28 +248,32 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 {
   const int mid = w % body_mass.shape[0], smid = w % body_subtreemass.shape[0];
   __syncwarp();
-  for (int b = lane; b < NBODY; b += 32) {  // mass-weighted positions, summed over the subtrees
-    float mb = AT(float, body_mass, mid, b);
-    sh[O_SCOM + 3 * b] = sh[O_XIPOS + 3 * b] * mb;
-    sh[O_SCOM + 3 * b + 1] = sh[O_XIPOS + 3 * b + 1] * mb;
-    sh[O_SCOM + 3 * b + 2] = sh[O_XIPOS + 3 * b + 2] * mb;
-  }
-  __syncwarp();
-  upsum(sh + O_SCOM, 3, 3);
-  if (lane == 0) {  // the world body: its own and the roots' sums
-    const int ca = AT1(int, body_child_adr, 0), cn = AT1(int, body_child_num, 0);
-    for (int i = 0; i < cn; i++) {
-      const int c = AT1(int, body_child, ca + i);
-      for (int k = 0; k < 3; k++) sh[O_SCOM + k] += sh[O_SCOM + 3 * c + k];
+  for (int b = lane + 1; b < NBODY; b += 32) {  // subtree com over the contiguous subtree range
+    float com[3] = {0.f, 0.f, 0.f};
+    const int n = AT1(int, body_subtreenum, b);
+    for (int j = b; j < b + n; j++) {
+      float mj = AT(float, body_mass, mid, j);
+      com[0] += sh[O_XIPOS + 3 * j] * mj; com[1] += sh[O_XIPOS + 3 * j + 1] * mj; com[2] += sh[O_XIPOS + 3 * j + 2] * mj;
     }
-  }
-  __syncwarp();
-  for (int b = lane; b < NBODY; b += 32) {
-    float* com = sh + O_SCOM + 3 * b;
     float sm = AT(float, body_subtreemass, smid, b);
     if (sm < MINVAL) st3(com, sh + O_XIPOS + 3 * b);
     else { com[0] /= sm; com[1] /= sm; com[2] /= sm; }
+    st3(sh + O_SCOM + 3 * b, com);
     st3(&AT(float, subtree_com_out, w, b), com);
+  }
+  __syncwarp();
+  if (lane == 0) {
+    float m0 = AT(float, body_mass, mid, 0);
+    float com[3] = {sh[O_XIPOS] * m0, sh[O_XIPOS + 1] * m0, sh[O_XIPOS + 2] * m0};
+    for (int r = 1; r < NBODY; r += AT1(int, body_subtreenum, r)) {
+      float sm = AT(float, body_subtreemass, smid, r);
+      com[0] += sh[O_SCOM + 3 * r] * sm; com[1] += sh[O_SCOM + 3 * r + 1] * sm; com[2] += sh[O_SCOM + 3 * r + 2] * sm;
+    }
+    float sm = AT(float, body_subtreemass, smid, 0);
+    if (sm < MINVAL) st3(com, sh + O_XIPOS);
+    else { com[0] /= sm; com[1] /= sm; com[2] /= sm; }
+    st3(sh + O_SCOM, com);
+    st3(&AT(float, subtree_com_out, w, 0), com);
   }
   __syncwarp();
   for (int b = lane; b < NBODY; b += 32) {  // cinert
@@ -351,13 +339,16 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     float* co = &AT(float, cdof_out, w, d);
     for (int k = 0; k < 6; k++) co[k] = sh[O_CDOF + 6 * d + k];
   }
-  for (int b = lane; b < NBODY; b += 32)  // crb: cinert summed over the subtrees (the world body: its own)
-    for (int k = 0; k < 10; k++) sh[O_CRB + 10 * b + k] = sh[O_CIN + 10 * b + k];
-  __syncwarp();
-  upsum(sh + O_CRB, 10, 10);
-  for (int b = lane; b < NBODY; b += 32) {
+  for (int b = lane; b < NBODY; b += 32) {  // crb
+    float crb[10];
+    for (int k = 0; k < 10; k++) crb[k] = sh[O_CIN + 10 * b + k];
+    if (b != 0) {
+      const int n = AT1(int, body_subtreenum, b);
+      for (int j = b + 1; j < b + n; j++)
+        for (int k = 0; k < 10; k++) crb[k] += sh[O_CIN + 10 * j + k];
+    }
     float* co = &AT(float, crb_out, w, b);
-    for (int k = 0; k < 10; k++) co[k] = sh[O_CRB + 10 * b + k];
+    for (int k = 0; k < 10; k++) { sh[O_CRB + 10 * b + k] = crb[k]; co[k] = crb[k]; }
   }
   __syncwarp();
 #if VEL
@@ -385,7 +376,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 #endif
     }
     __syncwarp();
-    for (int lev = 1; lev < nlevel; lev++) {
+    for (int lev = 1; lev < ((ABL & 1) ? 1 : nlevel); lev++) {
 #pragma unroll
       for (int kk = 0; kk < NBK; kk++) {
         if (o_lev[kk] != lev) continue;
@@ -424,7 +415,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       }
       __syncwarp();
     }
-    for (int b = lane; b < NBODY; b += 32) {  // body forces into the cinert slots
+    for (int b = lane; b < ((ABL & 2) ? 0 : NBODY); b += 32) {  // body forces into the cinert slots
       float* ci = sh + O_CIN + 10 * b;
       float f[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       if (b > 0) {
@@ -453,20 +444,26 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       for (int k = 0; k < 6; k++) ci[k] = f[k];
     }
     __syncwarp();
-    upsum(sh + O_CIN, 10, 6);  // cfrc_int (bodies >= 1)
 #if VWRITE
-    for (int b = lane + 1; b < NBODY; b += 32)
-      for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, b))[k] = sh[O_CIN + 10 * b + k];
+    for (int b = lane + 1; b < NBODY; b += 32) {  // cfrc_int: subtree sums
+      float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
+        for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
+      for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, b))[k] = t6[k];
+    }
     if (lane == 0) {
       float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      const int ca = AT1(int, body_child_adr, 0), cn = AT1(int, body_child_num, 0);
-      for (int i = 0; i < cn; i++)
-        for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * AT1(int, body_child, ca + i) + k];
+      for (int r = 1; r < NBODY; r += AT1(int, body_subtreenum, r))
+        for (int j = r; j < r + AT1(int, body_subtreenum, r); j++)
+          for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
       for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, 0))[k] = t6[k];
     }
 #endif
-    for (int d = lane; d < NV_REAL; d += 32) {  // qfrc_bias = cdof . cfrc_int
-      const float* t6 = sh + O_CIN + 10 * AT1(int, dof_bodyid, d);
+    for (int d = lane; d < ((ABL & 4) ? 0 : NV_REAL); d += 32) {  // qfrc_bias = cdof . (subtree sum of the body forces)
+      const int b = AT1(int, dof_bodyid, d);
+      float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
+        for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
       const float* c = sh + O_CDOF + 6 * d;
       AT(float, qfrc_bias_out, w, d) = c[0] * t6[0] + c[1] * t6[1] + c[2] * t6[2] + c[3] * t6[3] + c[4] * t6[4] + c[5] * t6[5];
     }
@@ -563,6 +560,7 @@ def _kinematics_native(
     "VEL": int(vel and with_com),
     "GRAV": int(grav),
     "VWRITE": int(vwrite),
+    "ABL": int(os.environ.get("MJW_KIN_ABL", "0")),
     "O_VACC": o_vacc,
     "NSH": nsh,
     "O_F": o_f,
@@ -652,9 +650,6 @@ def _kinematics_native(
     cacc_out: wp.array2d[wp.spatial_vector],
     cfrc_int_out: wp.array2d[wp.spatial_vector],
     qfrc_bias_out: wp.array2d[float],
-    body_child_adr: wp.array[int],
-    body_child_num: wp.array[int],
-    body_child: wp.array[int],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False)
@@ -729,9 +724,6 @@ def _kinematics_native(
     cacc_out: wp.array2d[wp.spatial_vector],
     cfrc_int_out: wp.array2d[wp.spatial_vector],
     qfrc_bias_out: wp.array2d[float],
-    body_child_adr: wp.array[int],
-    body_child_num: wp.array[int],
-    body_child: wp.array[int],
   ):
     wid, lane = wp.tid()
     kin_world(
@@ -806,9 +798,6 @@ def _kinematics_native(
       cacc_out,
       cfrc_int_out,
       qfrc_bias_out,
-      body_child_adr,
-      body_child_num,
-      body_child,
     )
 
   return kernel
