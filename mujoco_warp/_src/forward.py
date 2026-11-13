@@ -2648,6 +2648,7 @@ def implicitfast_supported(m: Model, d: Data) -> bool:
   )
 
 
+_IMPL_NATIVE = __import__("os").environ.get("MJW_IMPL_NATIVE", "1") == "1"  # experiment: solver_cn's native kernel
 _IMPL_ABL = set(__import__("os").environ.get("MJW_IMPL_ABL", "").split(","))  # experiment: parts compiled out
 
 
@@ -2767,8 +2768,13 @@ def _implicitfast_fused_launch(m: Model, d: Data):
   actuation = m.nactuator > 0 and not (m.opt.disableflags & DisableBit.ACTUATION)
   damper = not (m.opt.disableflags & DisableBit.DAMPER)
   vel = derivative.actuator_vel_deriv(m, d) if actuation else None
+  kernel = _implicitfast_fused(m.nv, actuation, damper)
+  if _IMPL_NATIVE and m.nv <= 40:
+    from mujoco_warp._src import solver_cn  # noqa: PLC0415
+
+    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper)
   wp.launch_tiled(
-    _implicitfast_fused(m.nv, actuation, damper),
+    kernel,
     dim=d.nworld,
     inputs=[
       m.opt.timestep,

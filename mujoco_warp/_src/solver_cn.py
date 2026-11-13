@@ -957,3 +957,257 @@ def launch(
     ],
     block_dim=32,
   )
+
+
+# ---- implicitfast as native CUDA (forward._implicitfast_fused's logic; MJW_IMPL_NATIVE)
+
+
+def _factor_src() -> str:
+  """The factorization + forward / backward solve of _SRC on sL with the right-hand side in sy."""
+  a = _SRC.index("    // factorization in registers")
+  b = _SRC.index("    MARK(3);", a)
+  src = _SRC[a:b].replace("sV[V_GRAD + NH + tt]", "sy[NH + tt]").replace("sV[V_GRAD + lane]", "sy[lane]")
+  assert "sV[" not in src
+  return src
+
+
+_IMPL_SRC = r"""
+#define NV {NV}
+#define NTRI {NTRI}
+#define NH {NH}
+#define NT {NT}
+#define NT1 {NT1}
+#define NTB1 {NTB1}
+#define HV {HV}
+#define HS {HS}
+#define MINVAL {MINVAL}f
+#define FULL 0xffffffffu
+#define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
+#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
+#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+#define J_HINGE {J_HINGE}
+#define J_SLIDE {J_SLIDE}
+#define J_BALL {J_BALL}
+#define J_FREE {J_FREE}
+#define TRN_JOINT {TRN_JOINT}
+#define TRN_JOINTINPARENT {TRN_JOINTINPARENT}
+__shared__ float sL[NTRI], sy[NV];
+__shared__ __align__(16) float sbx[2 * (HS + 32)];
+const int lane = threadIdx.x & 31;
+const int w = wid;
+const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
+
+// qDeriv (packed lower triangle in sL): the actuators' velocity derivatives on their moments
+for (int e = lane; e < NTRI; e += 32) sL[e] = 0.f;
+__syncwarp();
+#if {ACTUATION}
+for (int a = lane; a < vel_in.shape[1]; a += 32) {{
+  float vel = AT(float, vel_in, w, a);
+  if (vel != 0.f) {{
+    int rownnz = AT(int, moment_rownnz_in, w, a), rowadr = AT(int, moment_rowadr_in, w, a);
+    for (int i = 0; i < rownnz; i++) {{
+      float mi = AT(float, actuator_moment_in, w, rowadr + i);
+      int dofi = AT(int, moment_colind_in, w, rowadr + i);
+      for (int j = 0; j <= i; j++) {{
+        float mj = AT(float, actuator_moment_in, w, rowadr + j);
+        int dofj = AT(int, moment_colind_in, w, rowadr + j);
+        if (mi != 0.f && mj != 0.f && AT(int, M_elemid, dofi, dofj) >= 0)
+          atomicAdd(&sL[TRI(max(dofi, dofj), min(dofi, dofj))], mi * mj * vel);
+      }}
+    }}
+  }}
+}}
+__syncwarp();
+#endif
+// A = M - h qDeriv on the sparsity of M (tri_madr: -1 none, diagonal -2 - address)
+for (int e = lane; e < NTRI; e += 32) {{
+  int madr = AT1(int, tri_madr, e);
+  float av = 0.f;
+  if (madr != -1) {{
+    if (madr < -1) madr = -2 - madr;
+    av = AT(float, M_in, w, madr) - dt * sL[e];
+  }}
+  sL[e] = av;
+}}
+#if {DAMPER}
+__syncwarp();
+for (int i = lane; i < NV; i += 32) {{  // + h (damping derivative) on the diagonal (util_misc.dof_damping_total)
+  int jnt = AT1(int, dof_jntid, i), act = AT1(int, jnt_actuatorid, jnt);
+  float damping = 0.f, p0 = 0.f, p1 = 0.f;
+  for (int k = act >= 0 ? act : 0; k < (act >= 0 ? act + 1 : (act < -1 ? actuator_trntype.shape[0] : 0)); k++) {{
+    if (act < -1) {{
+      int tt = AT1(int, actuator_trntype, k);
+      if (AT1(int, actuator_trnid, k) != jnt || !(tt == TRN_JOINT || tt == TRN_JOINTINPARENT)) continue;
+    }}
+    float gear = AT(float, actuator_gear, w % actuator_gear.shape[0], k);
+    float g2 = gear * gear;
+    damping += AT(float, actuator_damping, w % actuator_damping.shape[0], k) * g2;
+    const float* dp = &AT(float, actuator_dampingpoly, w % actuator_dampingpoly.shape[0], k);
+    p0 += dp[0] * g2;
+    p1 += dp[1] * g2;
+  }}
+  damping += AT(float, dof_damping, w % dof_damping.shape[0], i);
+  const float* dq = &AT(float, dof_dampingpoly, w % dof_dampingpoly.shape[0], i);
+  p0 += dq[0];
+  p1 += dq[1];
+  float x = fabsf(AT(float, qvel, w, i));
+  sL[TRI(i, i)] += dt * (damping + 2.f * p0 * x + 3.f * p1 * x * x);
+}}
+#endif
+for (int i = lane; i < NV; i += 32) sy[i] = AT(float, efc_Ma_in, w, i);
+__syncwarp();
+
+// qacc = A^-1 M qacc_constraint
+float id0 = 1.f, id1 = 1.f, x0, x1;
+{{
+{FACTOR}
+}}
+if (lane < NH) sy[lane] = x0;
+if (lane < NT) sy[NH + lane] = x1;
+__syncwarp();
+// qvel += h qacc, then the positions with the new velocities (forward._next_position_jnt)
+for (int i = lane; i < NV; i += 32) AT(float, qvel, w, i) += dt * sy[i];
+__syncwarp();
+float* qp = &AT(float, qpos, w, 0);
+const float* qv = &AT(float, qvel, w, 0);
+auto quat_integrate = [&](float* q, const float* v) {{
+  float n = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  float ax[3] = {{0.f, 0.f, 0.f}};
+  if (n > 0.f) {{ ax[0] = v[0] / n; ax[1] = v[1] / n; ax[2] = v[2] / n; }}
+  float ang = dt * n, s = sinf(0.5f * ang), c = cosf(0.5f * ang);
+  float r[4] = {{c, ax[0] * s, ax[1] * s, ax[2] * s}};
+  float qn = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+  float u[4] = {{q[0], q[1], q[2], q[3]}};
+  if (qn > 0.f) {{ u[0] /= qn; u[1] /= qn; u[2] /= qn; u[3] /= qn; }}
+  float o[4] = {{u[0] * r[0] - u[1] * r[1] - u[2] * r[2] - u[3] * r[3], u[0] * r[1] + u[1] * r[0] + u[2] * r[3] - u[3] * r[2],
+                u[0] * r[2] - u[1] * r[3] + u[2] * r[0] + u[3] * r[1], u[0] * r[3] + u[1] * r[2] - u[2] * r[1] + u[3] * r[0]}};
+  float on = sqrtf(o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + o[3] * o[3]);
+  if (on > 0.f) {{ o[0] /= on; o[1] /= on; o[2] /= on; o[3] /= on; }}
+  q[0] = o[0]; q[1] = o[1]; q[2] = o[2]; q[3] = o[3];
+}};
+for (int jn = lane; jn < jnt_type.shape[0]; jn += 32) {{
+  int t = AT1(int, jnt_type, jn), qa = AT1(int, jnt_qposadr, jn), da = AT1(int, jnt_dofadr, jn);
+  if (t == J_FREE) {{
+    for (int k = 0; k < 3; k++) qp[qa + k] += dt * qv[da + k];
+    quat_integrate(qp + qa + 3, qv + da + 3);
+  }} else if (t == J_BALL) {{
+    quat_integrate(qp + qa, qv + da);
+  }} else {{
+    qp[qa] += dt * qv[da];
+  }}
+}}
+"""
+
+
+@cache_kernel
+def _implicitfast_native(nv: int, actuation: bool, damper: bool):
+  nh = min(nv, 32)
+  nt = nv - nh
+  hv = (nt + 1 + 3) // 4
+  src = _IMPL_SRC.format(
+    NV=nv,
+    NTRI=nv * (nv + 1) // 2,
+    NH=nh,
+    NT=nt,
+    NT1=max(nt, 1),
+    NTB1=max(nt * (nt + 1) // 2, 1),
+    HV=hv,
+    HS=4 * hv,
+    MINVAL=repr(float(types.MJ_MINVAL)),
+    J_HINGE=int(types.JointType.HINGE),
+    J_SLIDE=int(types.JointType.SLIDE),
+    J_BALL=int(types.JointType.BALL),
+    J_FREE=int(types.JointType.FREE),
+    TRN_JOINT=int(types.TrnType.JOINT),
+    TRN_JOINTINPARENT=int(types.TrnType.JOINTINPARENT),
+    ACTUATION=int(actuation),
+    DAMPER=int(damper),
+    FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
+  )
+
+  @wp.func_native(src)
+  def implicit_world(
+    wid: int,
+    opt_timestep: wp.array[float],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    M_elemid: wp.array2d[int],
+    tri_madr: wp.array[int],
+    M_in: wp.array2d[float],
+    efc_Ma_in: wp.array2d[float],
+    moment_rownnz_in: wp.array2d[int],
+    moment_rowadr_in: wp.array2d[int],
+    moment_colind_in: wp.array2d[int],
+    actuator_moment_in: wp.array2d[float],
+    vel_in: wp.array2d[float],
+    qvel: wp.array2d[float],
+    qpos: wp.array2d[float],
+  ): ...
+
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  def kernel(
+    opt_timestep: wp.array[float],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    M_elemid: wp.array2d[int],
+    tri_madr: wp.array[int],
+    M_in: wp.array2d[float],
+    efc_Ma_in: wp.array2d[float],
+    moment_rownnz_in: wp.array2d[int],
+    moment_rowadr_in: wp.array2d[int],
+    moment_colind_in: wp.array2d[int],
+    actuator_moment_in: wp.array2d[float],
+    vel_in: wp.array2d[float],
+    qvel: wp.array2d[float],
+    qpos: wp.array2d[float],
+  ):
+    wid, lane = wp.tid()
+    implicit_world(
+      wid,
+      opt_timestep,
+      jnt_type,
+      jnt_qposadr,
+      jnt_dofadr,
+      jnt_actuatorid,
+      dof_jntid,
+      dof_damping,
+      dof_dampingpoly,
+      actuator_trntype,
+      actuator_trnid,
+      actuator_damping,
+      actuator_dampingpoly,
+      actuator_gear,
+      M_elemid,
+      tri_madr,
+      M_in,
+      efc_Ma_in,
+      moment_rownnz_in,
+      moment_rowadr_in,
+      moment_colind_in,
+      actuator_moment_in,
+      vel_in,
+      qvel,
+      qpos,
+    )
+
+  return kernel
