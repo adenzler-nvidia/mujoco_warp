@@ -1732,6 +1732,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     if ma != -1:
       madr_tri[-2 - ma if ma < -1 else ma] = e
   m._madr_tri = wp.array(madr_tri, dtype=int)
+  madr_tri_d = madr_tri.copy()  # (diagonal entries as -1 - index: solver_cn MSCAT sums the trace from them)
+  for e, ma in enumerate(m._tri_madr_host):
+    if ma < -1:
+      madr_tri_d[-2 - ma] = -1 - e
+  m._madr_tri_d = wp.array(madr_tri_d, dtype=int)
   # experiment: whether a position-stage sensor reads actuator lengths (forward's merged transmission)
   m._sensor_actpos = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_ACTUATORPOS))
   # experiment: per body the dofs of its chain as bits (nv <= 64; contact supports by xor, solver_cn)

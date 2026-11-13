@@ -115,6 +115,7 @@ _SRC = r"""
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define CROWS {CROWS}
 #define TAIL {TAIL}
+#define MSCAT {MSCAT}
 #define TACT {TACT}
 #define TDAMP {TDAMP}
 #define J_BALL {J_BALL}
@@ -345,6 +346,16 @@ if (lane == 0) fallback_out.data[w] = 0;
 // M (packed) and the inverse trace that scales the termination tests
 float tr = 0.f;
 const float* Mw = ROW(const float, M_in, w);
+#if MSCAT && !MGLOBAL
+for (int e = lane; e < NTRI; e += 32) sM[e] = 0.f;  // (then M's entries, loaded in order, into their places)
+__syncwarp();
+for (int k = lane; k < M_in.shape[1]; k += 32) {{
+  const int p = madr_tri_d.data[k];
+  const float v = Mw[k];
+  if (p < 0) {{ sM[-1 - p] = v; tr += v; }}
+  else sM[p] = v;
+}}
+#else
 #if INITOPT & 2
 #pragma unroll 4
 #endif
@@ -357,6 +368,7 @@ for (int e = lane; e < NTRI; e += 32) {{
   }}
   sM[e] = v;
 }}
+#endif
 const float scale = 1.f / fmaxf(MINVAL, wsum(tr));
 for (int i = lane; i < NV; i += 32) {{
   float q = ROW(const float, qacc_warmstart_in, w)[i];
@@ -1124,6 +1136,7 @@ def _solve_cn(
   src = _SRC.format(
     CROWS=int(crows),
     TAIL=int(tail > 0),
+    MSCAT=int(_MSCAT),
     TACT=int(tail & 1),
     TDAMP=int((tail >> 1) & 1),
     J_BALL=int(types.JointType.BALL),
@@ -1269,6 +1282,7 @@ def _solve_cn(
     qpos_in: wp.array2d[float],
     qvel_next_out: wp.array2d[float],
     qpos_next_out: wp.array2d[float],
+    madr_tri_d: wp.array[int],
   ): ...
 
   @wp.kernel(
@@ -1367,6 +1381,7 @@ def _solve_cn(
     qpos_in: wp.array2d[float],
     qvel_next_out: wp.array2d[float],
     qpos_next_out: wp.array2d[float],
+    madr_tri_d: wp.array[int],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -1460,6 +1475,7 @@ def _solve_cn(
       qpos_in,
       qvel_next_out,
       qpos_next_out,
+      madr_tri_d,
     )
 
   return kernel
@@ -1569,12 +1585,16 @@ def launch(
       d.efc.aref,
       d.efc.frictionloss,
       *tail_in,
+      m._madr_tri_d,
     ],
     block_dim=32,
   )
 
 
-_TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"  # experiment: implicitfast in the solve's tail when stepping
+_TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
+_MSCAT = (
+  os.environ.get("MJW_CN_MSCAT", "1") == "1"
+)  # experiment: M loaded in order and scattered  # experiment: implicitfast in the solve's tail when stepping
 _TAIL_BUF = {}
 
 
