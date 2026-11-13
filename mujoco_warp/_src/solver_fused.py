@@ -2095,6 +2095,7 @@ def _order_cost(var: int, nb: int = 32):
   bool sc_ok = false;
   auto cost = [&](int w) {
     if (w < NC && sc_ok) return sc[w];
+    if (cost_in.data) return cost_in.data[w];
     const int it = niter_in.data[w] + 1;
     int c = min(nefc_in.data[w], njmax);
     if (VAR == 1 && hcount_in.data) c += 4 * min(hcount_in.data[w], 64);
@@ -2131,17 +2132,43 @@ def _order_cost(var: int, nb: int = 32):
   """
   )
   def block(
-    njmax: int, nefc_in: wp.array[int], niter_in: wp.array[int], hcount_in: wp.array[int], order_out: wp.array[int]
+    njmax: int,
+    nefc_in: wp.array[int],
+    niter_in: wp.array[int],
+    hcount_in: wp.array[int],
+    cost_in: wp.array[int],
+    order_out: wp.array[int],
   ): ...
 
   @wp.kernel(enable_backward=False, module="unique")
-  def kernel(njmax: int, nefc_in: wp.array[int], niter_in: wp.array[int], hcount_in: wp.array[int], order_out: wp.array[int]):
-    block(njmax, nefc_in, niter_in, hcount_in, order_out)
+  def kernel(
+    njmax: int,
+    nefc_in: wp.array[int],
+    niter_in: wp.array[int],
+    hcount_in: wp.array[int],
+    cost_in: wp.array[int],
+    order_out: wp.array[int],
+  ):
+    block(njmax, nefc_in, niter_in, hcount_in, cost_in, order_out)
 
   return kernel
 
 
-def _order(d: types.Data, m: types.Model | None = None) -> wp.array:
+_ORDER_EARLY = os.environ.get("MJW_ORDER_EARLY", "1") == "1"  # experiment: order from the previous step's costs
+_COST = {}
+
+
+def order_cost_buffer(d: types.Data):
+  """Per world nefc (niter + 1) of the last step (forward._next_time), or None."""
+  if not (_ORDER_EARLY and _ORDER1 and _ORDER_KEY and d.nefc.device.is_cuda):
+    return None
+  key = id(d.nefc)
+  if key not in _COST or _COST[key][0] is not d.nefc:
+    _COST[key] = (d.nefc, wp.zeros(d.nworld, dtype=int, device=d.nefc.device))
+  return _COST[key][1]
+
+
+def _order(d: types.Data, m: types.Model | None = None, cost: wp.array | None = None) -> wp.array:
   """Worlds in buckets of decreasing nefc: the longest solves start first."""
   n = d.nworld
   if _ORDER1 and d.nefc.device.is_cuda:  # (one block: shared-memory histogram, no global atomics or memset)
@@ -2153,7 +2180,7 @@ def _order(d: types.Data, m: types.Model | None = None) -> wp.array:
       wp.launch(
         _order_cost(_ORDER_VAR, _ORDER_NB),
         dim=_ORDER_BLOCK,
-        inputs=[d.njmax, d.nefc, d.solver_niter, hand[0] if hand else None],
+        inputs=[d.njmax, d.nefc, d.solver_niter, hand[0] if hand else None, cost],
         outputs=[order],
         block_dim=_ORDER_BLOCK,
       )

@@ -362,11 +362,15 @@ def _next_time_builder(warn_overflow: int):
     ncollision_in: wp.array[int],
     njmax_nnz_in: int,
     efc_nnz_in: wp.array[int],
+    solver_niter_in: wp.array[int],
     # Data out:
     time_out: wp.array[float],
     overflow_out: wp.array[int],
+    order_cost_out: wp.array[int],
   ):
     worldid = wp.tid()
+    if order_cost_out:  # (solver_fused.order_cost_buffer: the next step orders its solve by it)
+      order_cost_out[worldid] = wp.min(nefc_in[worldid], njmax_in) * (solver_niter_in[worldid] + 1)
     time_out[worldid] = time_in[worldid] + opt_timestep[worldid % opt_timestep.shape[0]]
 
     if efc_nnz_in:  # (constraint._efc_nnz_overflow of this step's make_constraint)
@@ -1552,8 +1556,9 @@ def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.arra
       d.ncollision,
       d.njmax_nnz,
       _take_nnz_check(d),
+      d.solver_niter,
     ],
-    outputs=[d.time, d.overflow],
+    outputs=[d.time, d.overflow, solver_fused.order_cost_buffer(d)],
   )
 
   wp.copy(d.qacc_warmstart, d.qacc)
