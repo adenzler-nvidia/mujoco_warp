@@ -2073,11 +2073,54 @@ def _order_one(njmax: int, nefc_in: wp.array[int], order_out: wp.array[int]):
   _order_block(njmax, nefc_in, order_out)
 
 
+_ORDER_KEY = os.environ.get("MJW_ORDER_KEY", "1") == "1"  # experiment: cost nefc (niter + 1), scaled to its max
+
+
+@wp.func_native(
+  """
+  constexpr int NB = 32;
+  __shared__ int cnt[NB], cur[NB], mx;
+  const int t = threadIdx.x, n = nefc_in.shape[0];
+  if (t < NB) cnt[t] = 0;
+  if (t == 0) mx = 1;
+  __syncthreads();
+  for (int w = t; w < n; w += blockDim.x) atomicMax(&mx, min(nefc_in.data[w], njmax) * (niter_in.data[w] + 1));
+  __syncthreads();
+  const int m1 = mx + 1;
+  for (int w = t; w < n; w += blockDim.x) {
+    const int b = NB - 1 - min(min(nefc_in.data[w], njmax) * (niter_in.data[w] + 1) * NB / m1, NB - 1);
+    atomicAdd(&cnt[b], 1);
+  }
+  __syncthreads();
+  if (t == 0) {
+    int o = 0;
+    for (int b = 0; b < NB; b++) { cur[b] = o; o += cnt[b]; }
+  }
+  __syncthreads();
+  for (int w = t; w < n; w += blockDim.x) {
+    const int b = NB - 1 - min(min(nefc_in.data[w], njmax) * (niter_in.data[w] + 1) * NB / m1, NB - 1);
+    order_out.data[atomicAdd(&cur[b], 1)] = w;
+  }
+  """
+)
+def _order_cost_block(njmax: int, nefc_in: wp.array[int], niter_in: wp.array[int], order_out: wp.array[int]): ...
+
+
+@wp.kernel(enable_backward=False)
+def _order_cost(njmax: int, nefc_in: wp.array[int], niter_in: wp.array[int], order_out: wp.array[int]):
+  _order_cost_block(njmax, nefc_in, niter_in, order_out)
+
+
 def _order(d: types.Data) -> wp.array:
   """Worlds in buckets of decreasing nefc: the longest solves start first."""
   n = d.nworld
   if _ORDER1 and d.nefc.device.is_cuda:  # (one block: shared-memory histogram, no global atomics or memset)
     order = wp.empty(n, dtype=int)
+    if _ORDER_KEY:  # (the previous solve's iterations: d.solver_niter)
+      wp.launch(
+        _order_cost, dim=_ORDER_BLOCK, inputs=[d.njmax, d.nefc, d.solver_niter], outputs=[order], block_dim=_ORDER_BLOCK
+      )
+      return order
     wp.launch(_order_one, dim=_ORDER_BLOCK, inputs=[d.njmax, d.nefc], outputs=[order], block_dim=_ORDER_BLOCK)
     return order
   counts = wp.zeros(2 * _NBUCKET, dtype=int)
