@@ -226,7 +226,9 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
     unsigned long long mk = MASK[c];
     const float* J = HJ + 3 * c * HK;
     float un = 0.f, u1 = 0.f, u2 = 0.f;
-    for (int k = 0; mk; k++) {{
+    const int nsup = __popcll(mk);
+#pragma unroll 4
+    for (int k = 0; k < nsup; k++) {{  // (unrolled: the J loads of several dofs in flight)
       float v = sV[off + __ffsll(mk) - 1];
       mk &= mk - 1;
       un += J[k] * v;
@@ -317,6 +319,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
       ghi = (unsigned)(hm >> 32);
     }}
     int nblk = min(32, ncw - c0);
+#pragma unroll 4
     for (int i = 0; i < nblk; i++) {{
       unsigned lo = __shfl_sync(FULL, glo, i);
       float h0 = __shfl_sync(FULL, g0, i), h1 = __shfl_sync(FULL, g1, i), h2 = __shfl_sync(FULL, g2, i);
@@ -415,14 +418,29 @@ for (int it = 0; it <= opt_iterations; it++) {{
         float hv[HPAIRS];
 #pragma unroll
         for (int jj = 0; jj < HPAIRS; jj++) hv[jj] = 0.f;
-        for (; gm; gm &= gm - 1) {{
+        // the member's J rows: lane k < 32 holds entry k, loaded one member ahead (hides the L2 latency
+        // behind the previous member's pairs); entries past 32 load in place
+        float pjn = 0.f, pj1 = 0.f, pj2 = 0.f;
+        if (lane < nsup) {{
+          const float* J = HJ + (hc0 + __ffs(gm) - 1) * 3 * HK;
+          pjn = J[lane];
+          pj1 = J[HK + lane];
+          pj2 = J[2 * HK + lane];
+        }}
+        for (; gm; ) {{
           int ci = __ffs(gm) - 1;
+          gm &= gm - 1;
           float q0 = __shfl_sync(FULL, k0, ci), q1 = __shfl_sync(FULL, k1, ci), q2 = __shfl_sync(FULL, k2, ci);
           float q3 = __shfl_sync(FULL, k3, ci), q4 = __shfl_sync(FULL, k4, ci);
           const float* J = HJ + (hc0 + ci) * 3 * HK;
           __syncwarp();
           for (int k = lane; k < nsup; k += 32) {{  // the member's J and G = C J
-            float jn = J[k], j1 = J[HK + k], j2 = J[2 * HK + k];
+            float jn = pjn, j1 = pj1, j2 = pj2;
+            if (k >= 32) {{
+              jn = J[k];
+              j1 = J[HK + k];
+              j2 = J[2 * HK + k];
+            }}
             sGJ[k] = jn;
             sGJ[HK + k] = j1;
             sGJ[2 * HK + k] = j2;
@@ -431,6 +449,12 @@ for (int it = 0; it <= opt_iterations; it++) {{
             sGJ[5 * HK + k] = q3 * jn + q4 * j2;
           }}
           __syncwarp();
+          if (gm && lane < nsup) {{  // the next member's entries
+            const float* Jn = HJ + (hc0 + __ffs(gm) - 1) * 3 * HK;
+            pjn = Jn[lane];
+            pj1 = Jn[HK + lane];
+            pj2 = Jn[2 * HK + lane];
+          }}
 #pragma unroll
           for (int jj = 0; jj < HPAIRS; jj++) {{
             int q = lane + 32 * jj;
