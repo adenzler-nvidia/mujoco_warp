@@ -1674,7 +1674,7 @@ const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
 // qDeriv (packed lower triangle in sL): the actuators' velocity derivatives on their moments
 for (int e = lane; e < NTRI; e += 32) sL[e] = 0.f;
 __syncwarp();
-#if {ACTUATION}
+#if {ACTUATION} && !{IDIAG}
 for (int a = lane; a < vel_in.shape[1]; a += 32) {{
   float vel = AT(float, vel_in, w, a);
   if (vel != 0.f) {{
@@ -1703,7 +1703,10 @@ for (int e = lane; e < NTRI; e += 32) {{
   }}
   sL[e] = av;
 }}
-#if {DAMPER}
+#if {IDIAG}
+__syncwarp();
+for (int i = lane; i < NV; i += 32) sL[TRI(i, i)] += dt * AT(float, idiag_in, w, i);  // (smooth: native kinematics)
+#elif {DAMPER}
 __syncwarp();
 for (int i = lane; i < NV; i += 32) {{  // + h (damping derivative) on the diagonal (util_misc.dof_damping_total)
   int jnt = AT1(int, dof_jntid, i), act = AT1(int, jnt_actuatorid, jnt);
@@ -1774,7 +1777,7 @@ for (int jn = lane; jn < jnt_type.shape[0]; jn += 32) {{
 
 
 @cache_kernel
-def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = False):
+def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = False, idiag: bool = False):
   nh = min(nv, 32)
   nt = nv - nh
   hv = (nt + 1 + 3) // 4
@@ -1796,6 +1799,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     TRN_JOINTINPARENT=int(types.TrnType.JOINTINPARENT),
     ACTUATION=int(actuation),
     DAMPER=int(damper),
+    IDIAG=int(idiag),
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
   )
 
@@ -1826,6 +1830,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     vel_in: wp.array2d[float],
     qvel: wp.array2d[float],
     qpos: wp.array2d[float],
+    idiag_in: wp.array2d[float],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
@@ -1857,6 +1862,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     mask: wp.array[int],
     qvel_next: wp.array2d[float],
     qpos_next: wp.array2d[float],
+    idiag_in: wp.array2d[float],
   ):
     wid, lane = wp.tid()
     if wp.static(masked):  # (the solve's tail integrated the worlds it kept: copy those)
@@ -1892,6 +1898,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
       vel_in,
       qvel,
       qpos,
+      idiag_in,
     )
 
   return kernel

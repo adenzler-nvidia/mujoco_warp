@@ -567,13 +567,26 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     __syncwarp();
     for (int d = lane; d < NV_REAL; d += 32) {
       const int jnt = AT1(int, dof_jntid, d), act = AT1(int, jnt_actuatorid, jnt);
-      float qa = 0.f;
+      float qa = 0.f, idg = 0.f;  // idg: implicitfast's diagonal (h idg on M's), see IDIAG
 #if ACT
       const int ja = AT1(int, jnt_act, jnt);  // (jnt_actuatorid: only actuators with damping / armature)
       if (ja >= 0) qa = BAT(float, actuator_gear, ja) * sAF[ja];
+      const float qa0 = qa;
       if (AT1(bool, jnt_actfrclimited, jnt)) {
         const float* fr = &BAT(float, jnt_actfrcrange, jnt);
         qa = fminf(fmaxf(qa, fr[0]), fr[1]);
+        if (qa0 <= fr[0] || qa0 >= fr[1]) idg = 1.f;  // (clamped: no velocity derivative)
+      }
+      if (ja >= 0 && idg == 0.f) {  // - gear^2 (the bias' velocity term), as the vel_deriv loop below
+        float vd = AT1(int, actuator_biastype, ja) == B_AFFINE ? (&BAT(float, actuator_biasprm, ja))[2] : 0.f;
+        if (vd != 0.f && AT1(bool, actuator_forcelimited, ja)) {
+          const float* fr = &BAT(float, actuator_forcerange, ja);
+          if (sAF[ja] <= fr[0] || sAF[ja] >= fr[1]) vd = 0.f;
+        }
+        const float g = BAT(float, actuator_gear, ja);
+        idg = -g * g * vd;
+      } else {
+        idg = 0.f;
       }
 #endif
       if (!(SKIP & 16)) {
@@ -591,8 +604,10 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       if (damping != 0.f || p0 != 0.f || p1 != 0.f) {
         const float v = qv[d], x = fabsf(v);
         damper = -v * (damping + p0 * x + p1 * x * x);
+        idg += damping + 2.f * p0 * x + 3.f * p1 * x * x;
       }
 #endif
+      if (idiag_out.data) AT(float, idiag_out, w, d) = idg;
 #if SPRING
       const int jt = AT1(int, jnt_type, jnt);
       if (jt == J_HINGE || jt == J_SLIDE) {
@@ -874,6 +889,7 @@ def _kinematics_native(
     qfrc_smooth_out: wp.array2d[float],
     vel_deriv_out: wp.array2d[float],
     jnt_act: wp.array[int],
+    idiag_out: wp.array2d[float],
   ): ...
 
   # no grid-stride loop: the compiler would keep loop-invariant addresses live through the whole body (222 vs 72
@@ -984,6 +1000,7 @@ def _kinematics_native(
     qfrc_smooth_out: wp.array2d[float],
     vel_deriv_out: wp.array2d[float],
     jnt_act: wp.array[int],
+    idiag_out: wp.array2d[float],
   ):
     wid, lane = wp.tid()
     kin_world(
@@ -1092,6 +1109,7 @@ def _kinematics_native(
       qfrc_smooth_out,
       vel_deriv_out,
       jnt_act,
+      idiag_out,
     )
 
   return kernel

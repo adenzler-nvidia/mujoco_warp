@@ -2798,8 +2798,11 @@ def _implicitfast_fused_launch(m: Model, d: Data):
   if _IMPL_NATIVE and m.nv <= 40:
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
-    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, tail is not None)
+    idiag = getattr(d, "_kin_idiag", None)  # (this step's native kinematics: implicitfast's diagonal)
+    d._kin_idiag = None
+    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, tail is not None, idiag is not None)
     extra = [tail[2], tail[0], tail[1]] if tail is not None else [None, None, None]
+    extra.append(idiag)
   wp.launch_tiled(
     kernel,
     dim=d.nworld,

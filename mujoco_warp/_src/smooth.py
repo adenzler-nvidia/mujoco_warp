@@ -963,6 +963,17 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
 
 
 _VELDERIV = {}
+_IDIAG = {}
+_IDIAG_ON = __import__("os").environ.get("MJW_IDIAG", "1") == "1"  # experiment: implicitfast's diagonal from here
+
+
+def _idiag_buffer(m: Model, d: Data):
+  if not _IDIAG_ON:
+    return None
+  key = id(d.qvel)
+  if key not in _IDIAG or _IDIAG[key][0] is not d.qvel:
+    _IDIAG[key] = (d.qvel, wp.zeros((d.nworld, m.nv), dtype=float, device=d.qvel.device))
+  return _IDIAG[key][1]
 
 
 def _velderiv_buffer(m: Model, d: Data):
@@ -1002,6 +1013,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   d._kin_vel_done = vel
   d._kin_frc = frc
   d._kin_velderiv = _velderiv_buffer(m, d) if frc else None
+  d._kin_idiag = _idiag_buffer(m, d) if frc else None
   native = kin_cn._KIN_NATIVE and _M_ELEM
   extra = [
     m.opt.gravity,
@@ -1046,6 +1058,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     d.qfrc_smooth,
     _velderiv_buffer(m, d) if frc else None,
     m._jnt_act,
+    _idiag_buffer(m, d) if frc else None,
   ]
   if not native:
     extra = []
