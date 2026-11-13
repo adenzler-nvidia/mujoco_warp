@@ -33,6 +33,8 @@ _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
 _CPAIR = int(os.environ.get("MJW_CN_CPAIR", "0"))
 # the assembly's pairs in sets of 3 sharing a column b (NablaEngine's layout): G_b once per set, J rows staged only
 _HSET = os.environ.get("MJW_CN_HSET", "1") == "1"
+# with _HSET and hk <= 32: the member's J entries by shuffle from the lanes that loaded them (no staging, no syncs)
+_HSHFL = os.environ.get("MJW_CN_HSHFL", "1") == "1"
 _LS_MAX = 40
 
 _SRC = r"""
@@ -42,10 +44,17 @@ _SRC = r"""
 #else
 #define MARK(ph) do {{}} while (0)
 #endif
+// assembly sub-phases (copy, single-entry rows, contact coefficients, groups): their own clock, not t0
+#if PROF
+#define SUBMARK(ph) do {{ __syncwarp(); long long _t = clock64(); if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + (ph)] += _t - ts; ts = _t; }} while (0)
+#else
+#define SUBMARK(ph) do {{}} while (0)
+#endif
 #define MGLOBAL {MGLOBAL}
 #define HSET {HSET}
 #define NSET {NSET}
 #define HSLOT {HSLOT}
+#define HSHFL {HSHFL}
 #define CPAIR {CPAIR}
 #define NV {NV}
 #define NH {NH}
@@ -266,6 +275,7 @@ __syncwarp();
 MARK(0);
 #if HSET
 static __constant__ unsigned int cHset[NSET] = {{{HSETS}}};  // a0 | a1 << 8 | a2 << 16 | b << 24 (255: none)
+static __constant__ unsigned char cHcnt[HK + 1] = {{{HCNT}}};  // sets taking part for a support of n dofs
 unsigned int rSet[HSLOT];
 #pragma unroll
 for (int s = 0; s < HSLOT; s++) rSet[s] = lane + 32 * s < NSET ? cHset[lane + 32 * s] : 0xffffffffu;
@@ -383,9 +393,13 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #if PROF
     if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + 8] += 1;
 #endif
+#if PROF
+    long long ts = clock64();
+#endif
     // H = M + the quadratic rows: single-entry rows on the diagonal, contacts per support group
     for (int e = lane; e < NTRI; e += 32) sL[e] = sM[e];
     __syncwarp();
+    SUBMARK(12);
     for (int t = 0; t < RT && 32 * t < nefc; t++) {{
       int r = lane + 32 * t;
       unsigned bits = __ballot_sync(FULL, r < nefc && sMap[r] < 0 && sZ[r] == S_QUAD);
@@ -399,6 +413,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
         }}
     }}
     __syncwarp();
+    SUBMARK(13);
     for (int hc0 = 0; hc0 < ncw; hc0 += 32) {{
       int hc = hc0 + lane;
       float k0 = 0.f, k1 = 0.f, k2 = 0.f, k3 = 0.f, k4 = 0.f;
@@ -417,6 +432,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
         k4 = m.w * m.w * (d2 + d3);
         hm = MASK[hc];
       }}
+      SUBMARK(14);
       bool hact = k0 != 0.f;
       unsigned grp = __match_any_sync(FULL, hact ? hm : ~0ull - (unsigned long long)lane);
       for (unsigned lead = __ballot_sync(FULL, hact && __ffs(grp) - 1 == lane); lead; lead &= lead - 1) {{
@@ -451,6 +467,30 @@ for (int it = 0; it <= opt_iterations; it++) {{
           float q0 = __shfl_sync(FULL, k0, ci), q1 = __shfl_sync(FULL, k1, ci), q2 = __shfl_sync(FULL, k2, ci);
           float q3 = __shfl_sync(FULL, k3, ci), q4 = __shfl_sync(FULL, k4, ci);
           const float* J = HJ + (hc0 + ci) * 3 * HK;
+#if HSET && HSHFL
+          const float cjn = pjn, cj1 = pj1, cj2 = pj2;  // this member's entry lane (lanes < nsup)
+          if (gm && lane < nsup) {{  // the next member's entries
+            const float* Jn = HJ + (hc0 + __ffs(gm) - 1) * 3 * HK;
+            pjn = Jn[lane];
+            pj1 = Jn[HK + lane];
+            pj2 = Jn[2 * HK + lane];
+          }}
+          const int nset = cHcnt[nsup];
+#pragma unroll
+          for (int s = 0; s < HSLOT; s++) {{
+            if (32 * s >= nset) break;  // (uniform)
+            int b = (rSet[s] >> 24) & 31;
+            float jb0 = __shfl_sync(FULL, cjn, b), jb1 = __shfl_sync(FULL, cj1, b), jb2 = __shfl_sync(FULL, cj2, b);
+            float g0 = q0 * jb0 + q1 * jb1 + q3 * jb2, g1 = q1 * jb0 + q2 * jb1, g2 = q3 * jb0 + q4 * jb2;
+#pragma unroll
+            for (int t = 0; t < 3; t++) {{
+              int a = (rSet[s] >> (8 * t)) & 255;
+              float ja0 = __shfl_sync(FULL, cjn, a & 31), ja1 = __shfl_sync(FULL, cj1, a & 31), ja2 = __shfl_sync(FULL, cj2, a & 31);
+              if (a < nsup && (rSet[s] >> 24) < nsup) hs[3 * s + t] += ja0 * g0 + ja1 * g1 + ja2 * g2;
+            }}
+          }}
+          (void)J;
+#else
           __syncwarp();
           for (int k = lane; k < nsup; k += 32) {{  // the member's J (and G = C J for the pair layout)
             float jn = pjn, j1 = pj1, j2 = pj2;
@@ -475,7 +515,8 @@ for (int it = 0; it <= opt_iterations; it++) {{
             pj1 = Jn[HK + lane];
             pj2 = Jn[2 * HK + lane];
           }}
-#if HSET
+#endif
+#if HSET && !HSHFL
 #pragma unroll
           for (int s = 0; s < HSLOT; s++) {{
             int b = rSet[s] >> 24;
@@ -489,7 +530,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
               }}
             }}
           }}
-#else
+#elif !HSET
 #pragma unroll
           for (int jj = 0; jj < HPAIRS; jj++) {{
             int q = lane + 32 * jj;
@@ -526,6 +567,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
         __syncwarp();
       }}
     }}
+    SUBMARK(15);
     MARK(2);
     // factorization in registers (lane r: row r < NH, shifted left one entry per step; the NT tail rows
     // transposed, their own block on every lane; column k broadcast through sbx), with the forward solve
@@ -801,12 +843,15 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
   # uses the first sets (one per lane while there are at most 32)
   sets.sort(key=lambda x: (x & 255, x >> 24))
   hslot = (len(sets) + 31) // 32
+  hcnt = [sum(1 for x in sets if (x & 255) < n) for n in range(hk + 1)]
   src = _SRC.format(
     MGLOBAL=int(_MGLOBAL),
     HSET=int(_HSET),
     NSET=len(sets),
     HSLOT=hslot,
     HSETS=", ".join(f"{x}u" for x in sets),
+    HSHFL=int(_HSHFL and hk <= 32),
+    HCNT=", ".join(map(str, hcnt)),
     CPAIR=int(_CPAIR),
     PAIRS=", ".join(map(str, pairs)),
     NH=nh,
