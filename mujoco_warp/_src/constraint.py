@@ -5881,9 +5881,9 @@ _NNZ_IN_NEXT_TIME = __import__("os").environ.get("MJW_NNZ_IN_NEXT_TIME", "1") ==
 _COUNTS = {}
 
 
-def counts_buffers(m: types.Model, d: types.Data):
+def counts_buffers(m: types.Model, d: types.Data, force: bool = False):
   """The counters make_constraint zeroes (experiment MJW_BP_ZERO: the per-world broadphase zeroes them), or None."""
-  if not _BP_ZERO:
+  if not (_BP_ZERO or force) or getattr(d, "_kin_rows", 0):  # (the native kinematics wrote rows and counters)
     return None
   key = id(d.nefc)
   if key not in _COUNTS or _COUNTS[key][0] is not d.nefc:
@@ -5897,8 +5897,11 @@ def make_constraint(m: types.Model, d: types.Data):
   """Creates constraint jacobians and other supporting data."""
   newton = m.opt.solver == types.SolverType.NEWTON
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
-  zeroed = getattr(d, "_counts_zeroed", False)  # (by this step's per-world broadphase: counts_buffers)
+  kin_rows = getattr(d, "_kin_rows", 0)  # (this step's native kinematics: counters, friction and limit rows)
+  d._kin_rows = 0
+  zeroed = getattr(d, "_counts_zeroed", False) or bool(kin_rows)  # (or by this step's per-world broadphase)
   d._counts_zeroed = False
+  d._kin_rows_done = kin_rows
   d._hand_zeroed = zeroed
   try:
     _make_constraint(m, d, newton, is_discrete, zeroed)
@@ -6268,7 +6271,7 @@ def _make_constraint(m: types.Model, d: types.Data, newton: bool, is_discrete: b
     if not (m.opt.disableflags & types.DisableBit.FRICTIONLOSS):
       wp.launch(
         _friction_dof(m.is_sparse, is_discrete),
-        dim=(d.nworld, m.nv),
+        dim=(d.nworld, 0 if getattr(d, "_kin_rows_done", 0) else m.nv),
         inputs=[
           m.nv,
           m.opt.timestep,
@@ -6388,7 +6391,7 @@ def _make_constraint(m: types.Model, d: types.Data, newton: bool, is_discrete: b
 
       wp.launch(
         _limit_slide_hinge(m.is_sparse, newton, is_discrete),
-        dim=(d.nworld, m.jnt_limited_slide_hinge_adr.size),
+        dim=(d.nworld, 0 if getattr(d, "_kin_rows_done", 0) else m.jnt_limited_slide_hinge_adr.size),
         inputs=[
           m.nv,
           m.opt.timestep,

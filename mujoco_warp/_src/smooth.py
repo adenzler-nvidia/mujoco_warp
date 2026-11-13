@@ -990,10 +990,12 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
 
   vel = False
   frc = False
+  rows = 0
   if kin_cn._KIN_NATIVE and _M_ELEM:
     # com_vel and rne in the same kernel (qvel does not change before fwd_velocity); com_vel_rne skips once
     vel = with_com and kin_cn._KIN_VEL and velocity_fused_supported(m, d) and not (m.opt.enableflags & EnableBit.SLEEP)
     frc = vel and getattr(d, "_in_forward", False) and kin_cn.frc_supported(m, d)
+    rows = kin_cn.rows_supported(m, d) if frc else 0
     kernel = kin_cn._kinematics_native(
       m.nbody,
       m.njnt if with_com else 0,
@@ -1009,6 +1011,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       not (m.opt.disableflags & DisableBit.CLAMPCTRL),
       not (m.opt.disableflags & DisableBit.SPRING),
       not (m.opt.disableflags & DisableBit.DAMPER),
+      rows,
     )
   d._kin_vel_done = vel
   d._kin_frc = frc
@@ -1060,6 +1063,39 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     m._jnt_act,
     _idiag_buffer(m, d) if frc else None,
   ]
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  cb = constraint.counts_buffers(m, d, force=True) if rows else None
+  extra += [
+    m.opt.timestep,
+    int(m.opt.disableflags),
+    d.njmax,
+    d.njmax_nnz,
+    m.dof_frictionloss,
+    m.dof_solref,
+    m.dof_solimp,
+    m.dof_invweight0,
+    m.jnt_limited_slide_hinge_adr,
+    m.jnt_range,
+    m.jnt_margin,
+    m.jnt_solref,
+    m.jnt_solimp,
+    *(cb if cb else (None,) * 7),
+    d.dof_frictionadr,
+    d.efc.J_rownnz,
+    d.efc.J_rowadr,
+    d.efc.J_colind,
+    d.efc.J,
+    d.efc.type,
+    d.efc.id,
+    d.efc.pos,
+    d.efc.margin,
+    d.efc.D,
+    d.efc.vel,
+    d.efc.aref,
+    d.efc.frictionloss,
+  ]
+  d._kin_rows = rows
   if not native:
     extra = []
   com_outputs = [d.subtree_com, d.cinert, d.cdof, d.crb, d.M] if with_com else [None, None, None, None, None]

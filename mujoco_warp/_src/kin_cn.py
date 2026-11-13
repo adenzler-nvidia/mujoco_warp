@@ -30,7 +30,37 @@ _KIN_NATIVE = os.environ.get("MJW_KIN_NATIVE", "1") == "1"
 _KIN_VEL = os.environ.get("MJW_KIN_VEL", "1") == "1"
 # actuation, passive forces and qfrc_smooth in the same kernel (inside forward._forward only; see frc_supported)
 _KIN_FRC = os.environ.get("MJW_KIN_FRC", "1") == "1"
-_KIN_SKIP = int(os.environ.get("MJW_KIN_SKIP", "53"))  # experiment (lean): outputs not to write, see SKIP
+_KIN_SKIP = int(os.environ.get("MJW_KIN_SKIP", "53"))
+_KIN_ROWS = os.environ.get("MJW_KIN_ROWS", "1") == "1"  # experiment: friction / limit rows here (rows_supported)
+
+
+def rows_supported(m: types.Model, d: types.Data) -> int:
+  """Bits of the rows the native kinematics writes (1 dof friction, 2 limits), 0: none (make_constraint's kernels)."""
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+  from mujoco_warp._src import solver  # noqa: PLC0415
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  dis = m.opt.disableflags
+  ok = (
+    _KIN_ROWS
+    and m.is_sparse
+    and m.neq == 0
+    and m.ntendon == 0
+    and m.nflex == 0
+    and m.jnt_limited_ball_adr.size == 0
+    and d.njmax > 0
+    and not (dis & types.DisableBit.CONSTRAINT)
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and m.opt.integrator != types.IntegratorType.DISCRETE
+    and solver._FUSED
+    and solver_fused.supported(m, d)
+    and constraint.contact_fused_supported(m, d)
+  )
+  if not ok:
+    return 0
+  return (
+    4 | int(not (dis & types.DisableBit.FRICTIONLOSS)) | (int(not (dis & types.DisableBit.LIMIT)) << 1)
+  )  # experiment (lean): outputs not to write, see SKIP
 
 
 def frc_supported(m: types.Model, d: types.Data) -> bool:
@@ -67,6 +97,16 @@ _SRC = r"""
 #define DAMPER @DAMPER@
 #define NU @NU@
 #define B_AFFINE @B_AFFINE@
+#define ROWS @ROWS@
+#define FULL 0xffffffffu
+#define RFRIC @RFRIC@
+#define RLIM @RLIM@
+#define DSBL_REFSAFE @DSBL_REFSAFE@
+#define MINVAL @MINVAL@f
+#define MINIMP @MINIMP@f
+#define MAXIMP @MAXIMP@f
+#define T_FRICDOF @T_FRICDOF@
+#define T_LIMJNT @T_LIMJNT@
 #define ABL @ABL@  // experiment (timing only, results wrong): 1 skip the velocity level loop, 2 forces, 4 bias sums
 #define O_VACC @O_VACC@
 #define NSH @NSH@
@@ -716,6 +756,126 @@ for (int s = lane; s < nsite; s += 32) {  // site frames
   st4(&AT(float, site_xquat_out, w, s), q);
 }
 #endif
+#if ROWS
+// constraint rows ahead of the contacts (kin_cn.rows_supported): the counters, then dof friction and hinge / slide limit
+// rows in that order (constraint._friction_dof, _limit_slide_hinge); every lane walks the active rows in the same
+// order, as the kernels' atomics would book them
+{
+  const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
+  auto kbimp = [&](const float* sr, const float* si, float pos, float& k, float& b, float& imp) {
+    float timeconst = sr[0];
+    if (!(r_disableflags & DSBL_REFSAFE)) timeconst = fmaxf(timeconst, 2.f * dt);
+    const float dmin = fminf(fmaxf(si[0], MINIMP), MAXIMP), dmax = fminf(fmaxf(si[1], MINIMP), MAXIMP);
+    const float width = fmaxf(MINVAL, si[2]), mid = fminf(fmaxf(si[3], MINIMP), MAXIMP), power = fmaxf(1.f, si[4]);
+    const float dmax_sq = dmax * dmax;
+    k = sr[0] <= 0.f ? -sr[0] / fmaxf(MINVAL, dmax_sq) : 1.f / fmaxf(MINVAL, dmax_sq * timeconst * timeconst * sr[1] * sr[1]);
+    b = sr[1] <= 0.f ? -sr[1] / fmaxf(MINVAL, dmax) : 2.f / fmaxf(MINVAL, dmax * timeconst);
+    const float x = fabsf(pos) / width;
+    if (dmin == dmax || si[2] <= MINVAL) imp = 0.5f * (dmin + dmax);
+    else if (x <= 0.f) imp = dmin;
+    else if (x >= 1.f) imp = dmax;
+    else if (power == 1.f) imp = dmin + x * (dmax - dmin);
+    else if (x <= mid) imp = fminf(fmaxf(dmin + (1.f / powf(mid, power - 1.f)) * powf(x, power) * (dmax - dmin), dmin), dmax);
+    else imp = fminf(fmaxf(dmin + (1.f - (1.f / powf(1.f - mid, power - 1.f)) * powf(1.f - x, power)) * (dmax - dmin), dmin), dmax);
+  };
+  int nefc = 0, nnz = 0, nf = 0, nl = 0;
+  // book the rows of the active lanes (bits) in lane order; this lane's row: efcid (-1: dropped), rowadr
+  auto book = [&](unsigned bits, int& cnt, int& efcid, int& rowadr) {
+    efcid = -1;
+    rowadr = 0;
+    for (; bits; bits &= bits - 1) {
+      const int l = __ffs(bits) - 1;
+      int ra = 0;
+      bool ok = true;
+      if (r_njmax - nefc > 0) {  // (_reserve_efc_nnz: storage for rows below njmax)
+        ra = nnz;
+        nnz += 1;
+        if (ra + 1 > r_njmax_nnz) ok = false;
+      }
+      if (!ok) continue;
+      cnt++;
+      const int e = nefc++;
+      if (l == lane && e < r_njmax) { efcid = e; rowadr = ra; }
+    }
+  };
+#if RFRIC
+  for (int d0 = 0; d0 < NV_REAL; d0 += 32) {
+    const int d = d0 + lane;
+    const float fl = d < NV_REAL ? BAT(float, dof_frictionloss, d) : 0.f;
+    int efcid, rowadr;
+    book(__ballot_sync(FULL, fl > 0.f), nf, efcid, rowadr);
+    if (d < NV_REAL) AT(int, dof_frictionadr_out, w, d) = efcid;
+    if (efcid >= 0) {
+      AT(int, efc_J_rownnz_out, w, efcid) = 1;
+      AT(int, efc_J_rowadr_out, w, efcid) = rowadr;
+      *(int*)((char*)efc_J_colind_out.data + (size_t)w * efc_J_colind_out.strides[0] + (size_t)rowadr * efc_J_colind_out.strides[2]) = d;
+      *(float*)((char*)efc_J_out.data + (size_t)w * efc_J_out.strides[0] + (size_t)rowadr * efc_J_out.strides[2]) = 1.f;
+      const float vel = AT(float, qvel_in, w, d);
+      float k, b, imp;
+      kbimp(&BAT(float, dof_solref, d), &BAT(float, dof_solimp, d), 0.f, k, b, imp);
+      const float invw = BAT(float, dof_invweight0, d);
+      AT(float, efc_D_out, w, efcid) = 1.f / fmaxf(invw * (1.f - imp) / imp, MINVAL);
+      AT(float, efc_aref_out, w, efcid) = -b * vel;  // (friction: no stiffness)
+      AT(float, efc_vel_out, w, efcid) = vel;
+      AT(float, efc_pos_out, w, efcid) = 0.f;
+      AT(float, efc_margin_out, w, efcid) = 0.f;
+      AT(float, efc_frictionloss_out, w, efcid) = fl;
+      AT(int, efc_type_out, w, efcid) = T_FRICDOF;
+      AT(int, efc_id_out, w, efcid) = d;
+    }
+  }
+#endif
+#if RLIM
+  for (int j0 = 0; j0 < jnt_limited_slide_hinge_adr.shape[0]; j0 += 32) {
+    const int jl = j0 + lane;
+    int jnt = 0;
+    float pos = 0.f, dmn = 0.f, dmx = 0.f, mg = 0.f;
+    bool act = false;
+    if (jl < jnt_limited_slide_hinge_adr.shape[0]) {
+      jnt = AT1(int, jnt_limited_slide_hinge_adr, jl);
+      const float* rg = &BAT(float, jnt_range, jnt);
+      const float q = AT(float, qpos_in, w, AT1(int, jnt_qposadr, jnt));
+      mg = BAT(float, jnt_margin, jnt);
+      dmn = q - rg[0];
+      dmx = rg[1] - q;
+      pos = fminf(dmn, dmx) - mg;
+      act = pos < 0.f;
+    }
+    int efcid, rowadr;
+    book(__ballot_sync(FULL, act), nl, efcid, rowadr);
+    if (efcid >= 0) {
+      const int dof = AT1(int, jnt_dofadr, jnt);
+      const float J = dmn < dmx ? 1.f : -1.f;
+      AT(int, efc_J_rownnz_out, w, efcid) = 1;
+      AT(int, efc_J_rowadr_out, w, efcid) = rowadr;
+      *(int*)((char*)efc_J_colind_out.data + (size_t)w * efc_J_colind_out.strides[0] + (size_t)rowadr * efc_J_colind_out.strides[2]) = dof;
+      *(float*)((char*)efc_J_out.data + (size_t)w * efc_J_out.strides[0] + (size_t)rowadr * efc_J_out.strides[2]) = J;
+      const float vel = J * AT(float, qvel_in, w, dof);
+      float k, b, imp;
+      kbimp(&BAT(float, jnt_solref, jnt), &BAT(float, jnt_solimp, jnt), pos, k, b, imp);
+      const float invw = BAT(float, dof_invweight0, dof);
+      AT(float, efc_D_out, w, efcid) = 1.f / fmaxf(invw * (1.f - imp) / imp, MINVAL);
+      AT(float, efc_aref_out, w, efcid) = -k * imp * pos - b * vel;
+      AT(float, efc_vel_out, w, efcid) = vel;
+      AT(float, efc_pos_out, w, efcid) = pos + mg;
+      AT(float, efc_margin_out, w, efcid) = mg;
+      AT(float, efc_frictionloss_out, w, efcid) = 0.f;
+      AT(int, efc_type_out, w, efcid) = T_LIMJNT;
+      AT(int, efc_id_out, w, efcid) = jnt;
+    }
+  }
+#endif
+  if (lane == 0) {
+    AT1(int, ne_out, w) = 0;
+    AT1(int, nf_out, w) = nf;
+    AT1(int, nl_out, w) = nl;
+    AT1(int, nefc_out, w) = nefc;
+    AT1(int, jtdaj_nblock_out, w) = 0;
+    AT1(int, efc_nnz_out, w) = nnz;
+    if (hcount_out.data) AT1(int, hcount_out, w) = 0;
+  }
+}
+#endif
 """
 
 
@@ -735,6 +895,7 @@ def _kinematics_native(
   clampctrl: bool = True,
   spring: bool = True,
   damper: bool = True,
+  rows: int = 0,
 ):
   njnt1 = max(njnt, 1)
   nv1 = max(nv, 1)
@@ -758,6 +919,15 @@ def _kinematics_native(
     "VWRITE": int(vwrite),
     "SKIP": _KIN_SKIP if lean else 0,
     "KPAD": int(os.environ.get("MJW_KIN_PAD", "0")),
+    "ROWS": int(rows > 0),
+    "RFRIC": int(rows & 1),
+    "RLIM": int((rows >> 1) & 1),
+    "DSBL_REFSAFE": int(types.DisableBit.REFSAFE),
+    "MINVAL": repr(float(types.MJ_MINVAL)),
+    "MINIMP": repr(float(types.MJ_MINIMP)),
+    "MAXIMP": repr(float(types.MJ_MAXIMP)),
+    "T_FRICDOF": int(types.ConstraintType.FRICTION_DOF),
+    "T_LIMJNT": int(types.ConstraintType.LIMIT_JOINT),
     "FRC": int(frc and vel and with_com),
     "ACT": int(act),
     "CLAMPCTRL": int(clampctrl),
@@ -890,6 +1060,39 @@ def _kinematics_native(
     vel_deriv_out: wp.array2d[float],
     jnt_act: wp.array[int],
     idiag_out: wp.array2d[float],
+    opt_timestep: wp.array[float],
+    r_disableflags: int,
+    r_njmax: int,
+    r_njmax_nnz: int,
+    dof_frictionloss: wp.array2d[float],
+    dof_solref: wp.array2d[wp.vec2],
+    dof_solimp: wp.array2d[types.vec5],
+    dof_invweight0: wp.array2d[float],
+    jnt_limited_slide_hinge_adr: wp.array[int],
+    jnt_range: wp.array2d[wp.vec2],
+    jnt_margin: wp.array2d[float],
+    jnt_solref: wp.array2d[wp.vec2],
+    jnt_solimp: wp.array2d[types.vec5],
+    ne_out: wp.array[int],
+    nf_out: wp.array[int],
+    nl_out: wp.array[int],
+    nefc_out: wp.array[int],
+    jtdaj_nblock_out: wp.array[int],
+    efc_nnz_out: wp.array[int],
+    hcount_out: wp.array[int],
+    dof_frictionadr_out: wp.array2d[int],
+    efc_J_rownnz_out: wp.array2d[int],
+    efc_J_rowadr_out: wp.array2d[int],
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+    efc_type_out: wp.array2d[int],
+    efc_id_out: wp.array2d[int],
+    efc_pos_out: wp.array2d[float],
+    efc_margin_out: wp.array2d[float],
+    efc_D_out: wp.array2d[float],
+    efc_vel_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
+    efc_frictionloss_out: wp.array2d[float],
   ): ...
 
   # no grid-stride loop: the compiler would keep loop-invariant addresses live through the whole body (222 vs 72
@@ -1001,6 +1204,39 @@ def _kinematics_native(
     vel_deriv_out: wp.array2d[float],
     jnt_act: wp.array[int],
     idiag_out: wp.array2d[float],
+    opt_timestep: wp.array[float],
+    r_disableflags: int,
+    r_njmax: int,
+    r_njmax_nnz: int,
+    dof_frictionloss: wp.array2d[float],
+    dof_solref: wp.array2d[wp.vec2],
+    dof_solimp: wp.array2d[types.vec5],
+    dof_invweight0: wp.array2d[float],
+    jnt_limited_slide_hinge_adr: wp.array[int],
+    jnt_range: wp.array2d[wp.vec2],
+    jnt_margin: wp.array2d[float],
+    jnt_solref: wp.array2d[wp.vec2],
+    jnt_solimp: wp.array2d[types.vec5],
+    ne_out: wp.array[int],
+    nf_out: wp.array[int],
+    nl_out: wp.array[int],
+    nefc_out: wp.array[int],
+    jtdaj_nblock_out: wp.array[int],
+    efc_nnz_out: wp.array[int],
+    hcount_out: wp.array[int],
+    dof_frictionadr_out: wp.array2d[int],
+    efc_J_rownnz_out: wp.array2d[int],
+    efc_J_rowadr_out: wp.array2d[int],
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+    efc_type_out: wp.array2d[int],
+    efc_id_out: wp.array2d[int],
+    efc_pos_out: wp.array2d[float],
+    efc_margin_out: wp.array2d[float],
+    efc_D_out: wp.array2d[float],
+    efc_vel_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
+    efc_frictionloss_out: wp.array2d[float],
   ):
     wid, lane = wp.tid()
     kin_world(
@@ -1110,6 +1346,39 @@ def _kinematics_native(
       vel_deriv_out,
       jnt_act,
       idiag_out,
+      opt_timestep,
+      r_disableflags,
+      r_njmax,
+      r_njmax_nnz,
+      dof_frictionloss,
+      dof_solref,
+      dof_solimp,
+      dof_invweight0,
+      jnt_limited_slide_hinge_adr,
+      jnt_range,
+      jnt_margin,
+      jnt_solref,
+      jnt_solimp,
+      ne_out,
+      nf_out,
+      nl_out,
+      nefc_out,
+      jtdaj_nblock_out,
+      efc_nnz_out,
+      hcount_out,
+      dof_frictionadr_out,
+      efc_J_rownnz_out,
+      efc_J_rowadr_out,
+      efc_J_colind_out,
+      efc_J_out,
+      efc_type_out,
+      efc_id_out,
+      efc_pos_out,
+      efc_margin_out,
+      efc_D_out,
+      efc_vel_out,
+      efc_aref_out,
+      efc_frictionloss_out,
     )
 
   return kernel
