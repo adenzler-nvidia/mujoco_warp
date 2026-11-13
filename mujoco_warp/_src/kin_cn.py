@@ -1,0 +1,642 @@
+# Copyright 2025 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""Experiment: smooth._kinematics_fused as native CUDA (MJW_KIN_NATIVE).
+
+The same stages, outputs and launch as the Warp kernel (one warp per world): body poses by tree level,
+inertial frames, subtree com, cinert, cdof, crb, M (one entry per lane), geom and site frames.
+"""
+
+import os
+
+import warp as wp
+
+from mujoco_warp._src import types
+from mujoco_warp._src.warp_util import cache_kernel
+
+_KIN_NATIVE = os.environ.get("MJW_KIN_NATIVE", "1") == "1"
+
+_SRC = r"""
+#define NBODY @NBODY@
+#define NBK @NBK@
+#define NJNT @NJNT@
+#define NV @NV@
+#define WITH_COM @WITH_COM@
+#define LEAN @LEAN@
+#define NSH @NSH@
+#define O_XIPOS 0
+#define O_XIQUAT (O_XIPOS + 3 * NBODY)
+#define O_SCOM (O_XIQUAT + 4 * NBODY)
+#define O_CIN (O_SCOM + 3 * NBODY)
+#define O_CRB (O_CIN + 10 * NBODY)
+#define O_CDOF (O_CRB + 10 * NBODY)
+#define O_XANC (O_CDOF + 6 * NV)
+#define O_XAX (O_XANC + 3 * NJNT)
+#define O_F @O_F@
+#define J_FREE @J_FREE@
+#define J_BALL @J_BALL@
+#define J_SLIDE @J_SLIDE@
+#define J_HINGE @J_HINGE@
+#define TRN_JOINT @TRN_JOINT@
+#define TRN_JOINTINPARENT @TRN_JOINTINPARENT@
+#define MINVAL @MINVAL@f
+#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
+#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+#define BAT(T, a, i) AT(T, a, w % (a).shape[0], i)  // batched model field
+
+__shared__ float sP[3 * NBODY], sQ[4 * NBODY];
+#if WITH_COM
+__shared__ float sh[NSH];
+#endif
+const int lane = threadIdx.x & 31;
+const int w = wid;
+const float* qpos = &AT(float, qpos_in, w, 0);
+
+// quaternions (w, x, y, z) as in mujoco_warp's math
+auto rot = [](const float* q, const float* v, float* r) {  // math.rot_vec_quat
+  float s = q[0], u0 = q[1], u1 = q[2], u2 = q[3];
+  float ud = u0 * v[0] + u1 * v[1] + u2 * v[2], uu = u0 * u0 + u1 * u1 + u2 * u2, c = s * s - uu;
+  float r0 = 2.f * (ud * u0) + c * v[0], r1 = 2.f * (ud * u1) + c * v[1], r2 = 2.f * (ud * u2) + c * v[2];
+  r[0] = r0 + 2.f * s * (u1 * v[2] - u2 * v[1]);
+  r[1] = r1 + 2.f * s * (u2 * v[0] - u0 * v[2]);
+  r[2] = r2 + 2.f * s * (u0 * v[1] - u1 * v[0]);
+};
+auto qmul = [](const float* u, const float* v, float* o) {  // math.mul_quat
+  float o0 = u[0] * v[0] - u[1] * v[1] - u[2] * v[2] - u[3] * v[3];
+  float o1 = u[0] * v[1] + u[1] * v[0] + u[2] * v[3] - u[3] * v[2];
+  float o2 = u[0] * v[2] - u[1] * v[3] + u[2] * v[0] + u[3] * v[1];
+  float o3 = u[0] * v[3] + u[1] * v[2] - u[2] * v[1] + u[3] * v[0];
+  o[0] = o0; o[1] = o1; o[2] = o2; o[3] = o3;
+};
+auto qnorm = [](float* q) {  // wp.normalize(quat)
+  float l = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+  if (l > 0.f) { float il = 1.f / l; q[0] *= il; q[1] *= il; q[2] *= il; q[3] *= il; }
+  else { q[0] = 0.f; q[1] = 0.f; q[2] = 0.f; q[3] = 1.f; }
+};
+auto qmat = [](const float* q, float* m) {  // math.quat_to_mat (row-major)
+  float q00 = q[0] * q[0], q01 = q[0] * q[1], q02 = q[0] * q[2], q03 = q[0] * q[3];
+  float q11 = q[1] * q[1], q12 = q[1] * q[2], q13 = q[1] * q[3], q22 = q[2] * q[2], q23 = q[2] * q[3], q33 = q[3] * q[3];
+  m[0] = q00 + q11 - q22 - q33; m[1] = 2.f * (q12 - q03); m[2] = 2.f * (q13 + q02);
+  m[3] = 2.f * (q12 + q03); m[4] = q00 - q11 + q22 - q33; m[5] = 2.f * (q23 - q01);
+  m[6] = 2.f * (q13 - q02); m[7] = 2.f * (q23 + q01); m[8] = q00 - q11 - q22 + q33;
+};
+auto st3 = [](float* d, const float* s) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; };
+auto st4 = [](float* d, const float* s) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3]; };
+
+if (lane == 0) {
+  st3(sP, &AT(float, xpos_out, w, 0));
+  st4(sQ, &AT(float, xquat_out, w, 0));
+}
+__syncwarp();
+
+// lane l owns bodies l + 32 k: model data and joint state up front, the level loop waits on parents only
+int o_pid[NBK], o_lev[NBK], o_kind[NBK], o_jntadr[NBK], o_jntnum[NBK], o_jtype[NBK];
+float o_pos[NBK][3], o_quat[NBK][4], o_jpos[NBK][3], o_jaxis[NBK][3], o_q[NBK][4], o_qp[NBK][3];
+#pragma unroll
+for (int kk = 0; kk < NBK; kk++) {
+  const int b = lane + 32 * kk;
+  o_lev[kk] = -1;
+  if (b > 0 && b < NBODY) {
+    o_lev[kk] = AT1(int, body_depth, b);
+    o_pid[kk] = AT1(int, body_parentid, b);
+    const int ja = AT1(int, body_jntadr, b), jn = AT1(int, body_jntnum, b);
+    o_jntadr[kk] = ja;
+    o_jntnum[kk] = jn;
+    o_kind[kk] = 0;
+    int jt = -1;
+    if (jn >= 1) {
+      jt = AT1(int, jnt_type, ja);
+      const int qa = AT1(int, jnt_qposadr, ja);
+      o_jtype[kk] = jt;
+      st3(o_jaxis[kk], &BAT(float, jnt_axis, ja));
+      st3(o_jpos[kk], &BAT(float, jnt_pos, ja));
+      if (jt == J_FREE) {
+        st3(o_qp[kk], qpos + qa);
+        st4(o_q[kk], qpos + qa + 3);
+      } else if (jt == J_BALL) {
+        st4(o_q[kk], qpos + qa);
+      } else {
+        o_q[kk][0] = qpos[qa] - BAT(float, qpos0, qa);
+        o_q[kk][1] = o_q[kk][2] = o_q[kk][3] = 0.f;
+      }
+    }
+    if (jn == 1 && jt == J_FREE) o_kind[kk] = 1;
+    else {
+      if (jn >= 1) o_kind[kk] = 2;
+      const int mid = AT1(int, body_mocapid, b);
+      if (mid >= 0) {
+        st3(o_pos[kk], &AT(float, mocap_pos_in, w, mid));
+        st4(o_quat[kk], &AT(float, mocap_quat_in, w, mid));
+      } else {
+        st3(o_pos[kk], &BAT(float, body_pos, b));
+        st4(o_quat[kk], &BAT(float, body_quat, b));
+      }
+    }
+  }
+}
+
+for (int lev = 1; lev < nlevel; lev++) {
+#pragma unroll
+  for (int kk = 0; kk < NBK; kk++) {
+    if (o_lev[kk] != lev) continue;
+    const int b = lane + 32 * kk;
+    const int ja = o_jntadr[kk];
+    float xpos[3], xquat[4];
+    if (o_kind[kk] == 1) {
+      st3(xpos, o_qp[kk]);
+      st4(xquat, o_q[kk]);
+      qnorm(xquat);
+#if !LEAN
+      st3(&AT(float, xanchor_out, w, ja), xpos);
+      st3(&AT(float, xaxis_out, w, ja), o_jaxis[kk]);
+#endif
+#if WITH_COM
+      st3(sh + O_XANC + 3 * ja, xpos);
+      st3(sh + O_XAX + 3 * ja, o_jaxis[kk]);
+#endif
+    } else {
+      const int pid = o_pid[kk];
+      const float* pq = sQ + 4 * pid;
+      rot(pq, o_pos[kk], xpos);
+      xpos[0] += sP[3 * pid]; xpos[1] += sP[3 * pid + 1]; xpos[2] += sP[3 * pid + 2];
+      qmul(pq, o_quat[kk], xquat);
+      for (int j = 0; j < o_jntnum[kk]; j++) {
+        int jt = o_jtype[kk];
+        float jaxis[3], jpos[3], q[4];
+        st3(jaxis, o_jaxis[kk]);
+        st3(jpos, o_jpos[kk]);
+        st4(q, o_q[kk]);
+        if (j > 0) {  // further joints of the body: not preloaded
+          const int jj = ja + j, qa = AT1(int, jnt_qposadr, jj);
+          jt = AT1(int, jnt_type, jj);
+          st3(jaxis, &BAT(float, jnt_axis, jj));
+          st3(jpos, &BAT(float, jnt_pos, jj));
+          if (jt == J_BALL) st4(q, qpos + qa);
+          else { q[0] = qpos[qa] - BAT(float, qpos0, qa); q[1] = q[2] = q[3] = 0.f; }
+        }
+        float xanchor[3], xaxis[3], t[3];
+        rot(xquat, jpos, xanchor);
+        xanchor[0] += xpos[0]; xanchor[1] += xpos[1]; xanchor[2] += xpos[2];
+        rot(xquat, jaxis, xaxis);
+        if (jt == J_BALL) {
+          qnorm(q);
+          qmul(xquat, q, xquat);
+          rot(xquat, jpos, t);
+          xpos[0] = xanchor[0] - t[0]; xpos[1] = xanchor[1] - t[1]; xpos[2] = xanchor[2] - t[2];
+        } else if (jt == J_SLIDE) {
+          xpos[0] += xaxis[0] * q[0]; xpos[1] += xaxis[1] * q[0]; xpos[2] += xaxis[2] * q[0];
+        } else if (jt == J_HINGE) {
+          float s = sinf(q[0] * 0.5f), c = cosf(q[0] * 0.5f);
+          float aq[4] = {c, jaxis[0] * s, jaxis[1] * s, jaxis[2] * s};
+          qmul(xquat, aq, xquat);
+          rot(xquat, jpos, t);
+          xpos[0] = xanchor[0] - t[0]; xpos[1] = xanchor[1] - t[1]; xpos[2] = xanchor[2] - t[2];
+        }
+#if !LEAN
+        st3(&AT(float, xanchor_out, w, ja + j), xanchor);
+        st3(&AT(float, xaxis_out, w, ja + j), xaxis);
+#endif
+#if WITH_COM
+        st3(sh + O_XANC + 3 * (ja + j), xanchor);
+        st3(sh + O_XAX + 3 * (ja + j), xaxis);
+#endif
+      }
+      qnorm(xquat);
+    }
+    st3(sP + 3 * b, xpos);
+    st4(sQ + 4 * b, xquat);
+    st3(&AT(float, xpos_out, w, b), xpos);
+    st4(&AT(float, xquat_out, w, b), xquat);
+  }
+  __syncwarp();
+}
+
+for (int b = lane; b < NBODY; b += 32) {  // inertial frames
+  float xipos[3], xiquat[4];
+  rot(sQ + 4 * b, &BAT(float, body_ipos, b), xipos);
+  xipos[0] += sP[3 * b]; xipos[1] += sP[3 * b + 1]; xipos[2] += sP[3 * b + 2];
+  qmul(sQ + 4 * b, &BAT(float, body_iquat, b), xiquat);
+  st3(&AT(float, xipos_out, w, b), xipos);
+#if !LEAN
+  st4(&AT(float, xiquat_out, w, b), xiquat);
+#endif
+#if WITH_COM
+  st3(sh + O_XIPOS + 3 * b, xipos);
+  st4(sh + O_XIQUAT + 4 * b, xiquat);
+#endif
+}
+
+#if WITH_COM
+{
+  const int mid = w % body_mass.shape[0], smid = w % body_subtreemass.shape[0];
+  __syncwarp();
+  for (int b = lane + 1; b < NBODY; b += 32) {  // subtree com over the contiguous subtree range
+    float com[3] = {0.f, 0.f, 0.f};
+    const int n = AT1(int, body_subtreenum, b);
+    for (int j = b; j < b + n; j++) {
+      float mj = AT(float, body_mass, mid, j);
+      com[0] += sh[O_XIPOS + 3 * j] * mj; com[1] += sh[O_XIPOS + 3 * j + 1] * mj; com[2] += sh[O_XIPOS + 3 * j + 2] * mj;
+    }
+    float sm = AT(float, body_subtreemass, smid, b);
+    if (sm < MINVAL) st3(com, sh + O_XIPOS + 3 * b);
+    else { com[0] /= sm; com[1] /= sm; com[2] /= sm; }
+    st3(sh + O_SCOM + 3 * b, com);
+    st3(&AT(float, subtree_com_out, w, b), com);
+  }
+  __syncwarp();
+  if (lane == 0) {
+    float m0 = AT(float, body_mass, mid, 0);
+    float com[3] = {sh[O_XIPOS] * m0, sh[O_XIPOS + 1] * m0, sh[O_XIPOS + 2] * m0};
+    for (int r = 1; r < NBODY; r += AT1(int, body_subtreenum, r)) {
+      float sm = AT(float, body_subtreemass, smid, r);
+      com[0] += sh[O_SCOM + 3 * r] * sm; com[1] += sh[O_SCOM + 3 * r + 1] * sm; com[2] += sh[O_SCOM + 3 * r + 2] * sm;
+    }
+    float sm = AT(float, body_subtreemass, smid, 0);
+    if (sm < MINVAL) st3(com, sh + O_XIPOS);
+    else { com[0] /= sm; com[1] /= sm; com[2] /= sm; }
+    st3(sh + O_SCOM, com);
+    st3(&AT(float, subtree_com_out, w, 0), com);
+  }
+  __syncwarp();
+  for (int b = lane; b < NBODY; b += 32) {  // cinert
+    float m[9];
+    qmat(sh + O_XIQUAT + 4 * b, m);
+    const float* in = &BAT(float, body_inertia, b);
+    float mass = AT(float, body_mass, mid, b);
+    const int root = AT1(int, body_rootid, b);
+    float dif[3] = {sh[O_XIPOS + 3 * b] - sh[O_SCOM + 3 * root], sh[O_XIPOS + 3 * b + 1] - sh[O_SCOM + 3 * root + 1],
+                    sh[O_XIPOS + 3 * b + 2] - sh[O_SCOM + 3 * root + 2]};
+    float r0[3] = {m[0] * in[0], m[1] * in[1], m[2] * in[2]};
+    float r1[3] = {m[3] * in[0], m[4] * in[1], m[5] * in[2]};
+    float r2[3] = {m[6] * in[0], m[7] * in[1], m[8] * in[2]};
+    float res[10];
+    res[0] = (r0[0] * m[0] + r0[1] * m[1] + r0[2] * m[2]) + mass * (dif[1] * dif[1] + dif[2] * dif[2]);
+    res[1] = (r1[0] * m[3] + r1[1] * m[4] + r1[2] * m[5]) + mass * (dif[0] * dif[0] + dif[2] * dif[2]);
+    res[2] = (r2[0] * m[6] + r2[1] * m[7] + r2[2] * m[8]) + mass * (dif[0] * dif[0] + dif[1] * dif[1]);
+    res[3] = (r0[0] * m[3] + r0[1] * m[4] + r0[2] * m[5]) - mass * dif[0] * dif[1];
+    res[4] = (r0[0] * m[6] + r0[1] * m[7] + r0[2] * m[8]) - mass * dif[0] * dif[2];
+    res[5] = (r1[0] * m[6] + r1[1] * m[7] + r1[2] * m[8]) - mass * dif[1] * dif[2];
+    res[6] = mass * dif[0];
+    res[7] = mass * dif[1];
+    res[8] = mass * dif[2];
+    res[9] = mass;
+    float* co = &AT(float, cinert_out, w, b);
+    for (int k = 0; k < 10; k++) { sh[O_CIN + 10 * b + k] = res[k]; co[k] = res[k]; }
+  }
+  for (int jn = lane; jn < NJNT_REAL; jn += 32) {  // cdof
+    const int b = AT1(int, jnt_bodyid, jn), dof = AT1(int, jnt_dofadr, jn), jt = AT1(int, jnt_type, jn);
+    const int root = AT1(int, body_rootid, b);
+    const float* xa = sh + O_XAX + 3 * jn;
+    float off[3] = {sh[O_SCOM + 3 * root] - sh[O_XANC + 3 * jn], sh[O_SCOM + 3 * root + 1] - sh[O_XANC + 3 * jn + 1],
+                    sh[O_SCOM + 3 * root + 2] - sh[O_XANC + 3 * jn + 2]};
+    auto cd = [&](int d, const float* a, const float* l) {
+      float* c = sh + O_CDOF + 6 * d;
+      c[0] = a[0]; c[1] = a[1]; c[2] = a[2]; c[3] = l[0]; c[4] = l[1]; c[5] = l[2];
+    };
+    auto crs = [](const float* a, const float* b, float* r) {
+      r[0] = a[1] * b[2] - a[2] * b[1]; r[1] = a[2] * b[0] - a[0] * b[2]; r[2] = a[0] * b[1] - a[1] * b[0];
+    };
+    if (jt == J_FREE || jt == J_BALL) {
+      float m[9], cols[3][3], cr[3];
+      qmat(sQ + 4 * b, m);  // rows of transpose(xmat): the columns of xmat
+      for (int k = 0; k < 3; k++) { cols[k][0] = m[k]; cols[k][1] = m[3 + k]; cols[k][2] = m[6 + k]; }
+      int d0 = dof;
+      if (jt == J_FREE) {
+        const float z[3] = {0.f, 0.f, 0.f}, e0[3] = {1.f, 0.f, 0.f}, e1[3] = {0.f, 1.f, 0.f}, e2[3] = {0.f, 0.f, 1.f};
+        cd(dof, z, e0); cd(dof + 1, z, e1); cd(dof + 2, z, e2);
+        d0 = dof + 3;
+      }
+      for (int k = 0; k < 3; k++) { crs(cols[k], off, cr); cd(d0 + k, cols[k], cr); }
+    } else if (jt == J_SLIDE) {
+      const float z[3] = {0.f, 0.f, 0.f};
+      cd(dof, z, xa);
+    } else if (jt == J_HINGE) {
+      float cr[3];
+      crs(xa, off, cr);
+      cd(dof, xa, cr);
+    }
+  }
+  __syncwarp();
+  for (int d = lane; d < NV_REAL; d += 32) {
+    float* co = &AT(float, cdof_out, w, d);
+    for (int k = 0; k < 6; k++) co[k] = sh[O_CDOF + 6 * d + k];
+  }
+  for (int b = lane; b < NBODY; b += 32) {  // crb
+    float crb[10];
+    for (int k = 0; k < 10; k++) crb[k] = sh[O_CIN + 10 * b + k];
+    if (b != 0) {
+      const int n = AT1(int, body_subtreenum, b);
+      for (int j = b + 1; j < b + n; j++)
+        for (int k = 0; k < 10; k++) crb[k] += sh[O_CIN + 10 * j + k];
+    }
+    float* co = &AT(float, crb_out, w, b);
+    for (int k = 0; k < 10; k++) { sh[O_CRB + 10 * b + k] = crb[k]; co[k] = crb[k]; }
+  }
+  __syncwarp();
+  // M: F_i = crb cdof_i per dof and the diagonal, then the other entries one per lane
+  for (int d = lane; d < NV_REAL; d += 32) {
+    const float* i = sh + O_CRB + 10 * AT1(int, dof_bodyid, d);
+    const float* v = sh + O_CDOF + 6 * d;
+    float f[6];
+    f[0] = i[0] * v[0] + i[3] * v[1] + i[4] * v[2] - i[8] * v[4] + i[7] * v[5];
+    f[1] = i[3] * v[0] + i[1] * v[1] + i[5] * v[2] + i[8] * v[3] - i[6] * v[5];
+    f[2] = i[4] * v[0] + i[5] * v[1] + i[2] * v[2] - i[7] * v[3] + i[6] * v[4];
+    f[3] = i[8] * v[1] - i[7] * v[2] + i[9] * v[3];
+    f[4] = i[6] * v[2] - i[8] * v[0] + i[9] * v[4];
+    f[5] = i[7] * v[0] - i[6] * v[1] + i[9] * v[5];
+    for (int k = 0; k < 6; k++) sh[O_F + 6 * d + k] = f[k];
+    // armature (util_misc.dof_armature_total)
+    const int jn = AT1(int, dof_jntid, d), act = AT1(int, jnt_actuatorid, jn);
+    float arm = 0.f;
+    if (act >= 0) {
+      float g = AT(float, actuator_gear, w % actuator_gear.shape[0], act);
+      arm = AT(float, actuator_armature, w % actuator_armature.shape[0], act) * g * g;
+    } else if (act < -1) {
+      for (int k = 0; k < actuator_trntype.shape[0]; k++) {
+        int tt = AT1(int, actuator_trntype, k);
+        if (AT1(int, actuator_trnid, k) != jn || !(tt == TRN_JOINT || tt == TRN_JOINTINPARENT)) continue;
+        float g = AT(float, actuator_gear, w % actuator_gear.shape[0], k);
+        arm += AT(float, actuator_armature, w % actuator_armature.shape[0], k) * g * g;
+      }
+    }
+    float dot = v[0] * f[0] + v[1] * f[1] + v[2] * f[2] + v[3] * f[3] + v[4] * f[4] + v[5] * f[5];
+    AT(float, M_out, w, AT1(int, M_rowadr, d) + AT1(int, M_rownnz, d) - 1) = (BAT(float, dof_armature, d) + arm) + dot;
+  }
+  __syncwarp();
+  for (int madr = lane; madr < M_colind.shape[0]; madr += 32) {
+    const int mi = AT1(int, M_hinit_i, madr), mj = AT1(int, M_colind, madr);
+    if (mj != mi) {
+      const float* a = sh + O_CDOF + 6 * mj;
+      const float* f = sh + O_F + 6 * mi;
+      AT(float, M_out, w, madr) = a[0] * f[0] + a[1] * f[1] + a[2] * f[2] + a[3] * f[3] + a[4] * f[4] + a[5] * f[5];
+    }
+  }
+}
+#endif
+
+for (int g = lane; g < ngeom; g += 32) {  // geom frames (bodies that move)
+  const int b = AT1(int, geom_bodyid, g);
+  if (AT1(int, body_weldid, b) != 0 || AT1(int, body_mocapid, AT1(int, body_rootid, b)) != -1) {
+    float p[3], q[4];
+    rot(sQ + 4 * b, &BAT(float, geom_pos, g), p);
+    p[0] += sP[3 * b]; p[1] += sP[3 * b + 1]; p[2] += sP[3 * b + 2];
+    qmul(sQ + 4 * b, &BAT(float, geom_quat, g), q);
+    st3(&AT(float, geom_xpos_out, w, g), p);
+    st4(&AT(float, geom_xquat_out, w, g), q);
+  }
+}
+#if !LEAN
+for (int s = lane; s < nsite; s += 32) {  // site frames
+  const int b = AT1(int, site_bodyid, s);
+  float p[3], q[4];
+  rot(sQ + 4 * b, &BAT(float, site_pos, s), p);
+  p[0] += sP[3 * b]; p[1] += sP[3 * b + 1]; p[2] += sP[3 * b + 2];
+  qmul(sQ + 4 * b, &BAT(float, site_quat, s), q);
+  st3(&AT(float, site_xpos_out, w, s), p);
+  st4(&AT(float, site_xquat_out, w, s), q);
+}
+#endif
+"""
+
+
+@cache_kernel
+def _kinematics_native(nbody: int, njnt: int, nv: int, with_com: bool, lean: bool):
+  njnt1 = max(njnt, 1)
+  nv1 = max(nv, 1)
+  o_xanc = 3 * nbody + 4 * nbody + 3 * nbody + 10 * nbody + 10 * nbody + 6 * nv1
+  o_xax = o_xanc + 3 * njnt1
+  o_f = 3 * nbody + 4 * nbody + 3 * nbody if 6 * nv1 <= 10 * nbody else o_xax + 3 * njnt1  # (the dead cinert scratch)
+  nsh = max(o_xax + 3 * njnt1, o_f + 6 * nv1)
+  subs = {
+    "NBODY": nbody,
+    "NBK": (nbody + 31) // 32,
+    "NJNT": njnt1,
+    "NV": nv1,
+    "WITH_COM": int(with_com),
+    "LEAN": int(lean),
+    "NSH": nsh,
+    "O_F": o_f,
+    "J_FREE": int(types.JointType.FREE),
+    "J_BALL": int(types.JointType.BALL),
+    "J_SLIDE": int(types.JointType.SLIDE),
+    "J_HINGE": int(types.JointType.HINGE),
+    "TRN_JOINT": int(types.TrnType.JOINT),
+    "TRN_JOINTINPARENT": int(types.TrnType.JOINTINPARENT),
+    "MINVAL": repr(float(types.MJ_MINVAL)),
+  }
+  src = _SRC.replace("NJNT_REAL", str(njnt)).replace("NV_REAL", str(nv))
+  for k, v in subs.items():
+    src = src.replace(f"@{k}@", str(v))
+  assert "@" not in src
+
+  @wp.func_native(src)
+  def kin_world(
+    wid: int,
+    ngeom: int,
+    nsite: int,
+    qpos0: wp.array2d[float],
+    body_parentid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_mocapid: wp.array[int],
+    body_jntnum: wp.array[int],
+    body_jntadr: wp.array[int],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    body_ipos: wp.array2d[wp.vec3],
+    body_iquat: wp.array2d[wp.quat],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_pos: wp.array2d[wp.vec3],
+    jnt_axis: wp.array2d[wp.vec3],
+    geom_bodyid: wp.array[int],
+    geom_pos: wp.array2d[wp.vec3],
+    geom_quat: wp.array2d[wp.quat],
+    site_bodyid: wp.array[int],
+    site_pos: wp.array2d[wp.vec3],
+    site_quat: wp.array2d[wp.quat],
+    body_depth: wp.array[int],
+    nlevel: int,
+    body_mass: wp.array2d[float],
+    body_subtreemass: wp.array2d[float],
+    body_subtreenum: wp.array[int],
+    body_inertia: wp.array2d[wp.vec3],
+    jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    dof_bodyid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_parentid: wp.array[int],
+    dof_armature: wp.array2d[float],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_armature: wp.array2d[float],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
+    M_hinit_i: wp.array[int],
+    qpos_in: wp.array2d[float],
+    mocap_pos_in: wp.array2d[wp.vec3],
+    mocap_quat_in: wp.array2d[wp.quat],
+    xpos_out: wp.array2d[wp.vec3],
+    xquat_out: wp.array2d[wp.quat],
+    xanchor_out: wp.array2d[wp.vec3],
+    xaxis_out: wp.array2d[wp.vec3],
+    xipos_out: wp.array2d[wp.vec3],
+    xiquat_out: wp.array2d[wp.quat],
+    geom_xpos_out: wp.array2d[wp.vec3],
+    geom_xquat_out: wp.array2d[wp.quat],
+    site_xpos_out: wp.array2d[wp.vec3],
+    site_xquat_out: wp.array2d[wp.quat],
+    subtree_com_out: wp.array2d[wp.vec3],
+    cinert_out: wp.array2d[types.vec10],
+    cdof_out: wp.array2d[wp.spatial_vector],
+    crb_out: wp.array2d[types.vec10],
+    M_out: wp.array2d[float],
+  ): ...
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    ngeom: int,
+    nsite: int,
+    qpos0: wp.array2d[float],
+    body_parentid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_mocapid: wp.array[int],
+    body_jntnum: wp.array[int],
+    body_jntadr: wp.array[int],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    body_ipos: wp.array2d[wp.vec3],
+    body_iquat: wp.array2d[wp.quat],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_pos: wp.array2d[wp.vec3],
+    jnt_axis: wp.array2d[wp.vec3],
+    geom_bodyid: wp.array[int],
+    geom_pos: wp.array2d[wp.vec3],
+    geom_quat: wp.array2d[wp.quat],
+    site_bodyid: wp.array[int],
+    site_pos: wp.array2d[wp.vec3],
+    site_quat: wp.array2d[wp.quat],
+    body_depth: wp.array[int],
+    nlevel: int,
+    body_mass: wp.array2d[float],
+    body_subtreemass: wp.array2d[float],
+    body_subtreenum: wp.array[int],
+    body_inertia: wp.array2d[wp.vec3],
+    jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    dof_bodyid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_parentid: wp.array[int],
+    dof_armature: wp.array2d[float],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_armature: wp.array2d[float],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
+    M_hinit_i: wp.array[int],
+    qpos_in: wp.array2d[float],
+    mocap_pos_in: wp.array2d[wp.vec3],
+    mocap_quat_in: wp.array2d[wp.quat],
+    xpos_out: wp.array2d[wp.vec3],
+    xquat_out: wp.array2d[wp.quat],
+    xanchor_out: wp.array2d[wp.vec3],
+    xaxis_out: wp.array2d[wp.vec3],
+    xipos_out: wp.array2d[wp.vec3],
+    xiquat_out: wp.array2d[wp.quat],
+    geom_xpos_out: wp.array2d[wp.vec3],
+    geom_xquat_out: wp.array2d[wp.quat],
+    site_xpos_out: wp.array2d[wp.vec3],
+    site_xquat_out: wp.array2d[wp.quat],
+    subtree_com_out: wp.array2d[wp.vec3],
+    cinert_out: wp.array2d[types.vec10],
+    cdof_out: wp.array2d[wp.spatial_vector],
+    crb_out: wp.array2d[types.vec10],
+    M_out: wp.array2d[float],
+  ):
+    wid, lane = wp.tid()
+    kin_world(
+      wid,
+      ngeom,
+      nsite,
+      qpos0,
+      body_parentid,
+      body_rootid,
+      body_weldid,
+      body_mocapid,
+      body_jntnum,
+      body_jntadr,
+      body_pos,
+      body_quat,
+      body_ipos,
+      body_iquat,
+      jnt_type,
+      jnt_qposadr,
+      jnt_pos,
+      jnt_axis,
+      geom_bodyid,
+      geom_pos,
+      geom_quat,
+      site_bodyid,
+      site_pos,
+      site_quat,
+      body_depth,
+      nlevel,
+      body_mass,
+      body_subtreemass,
+      body_subtreenum,
+      body_inertia,
+      jnt_dofadr,
+      jnt_bodyid,
+      jnt_actuatorid,
+      dof_bodyid,
+      dof_jntid,
+      dof_parentid,
+      dof_armature,
+      actuator_trntype,
+      actuator_trnid,
+      actuator_armature,
+      actuator_gear,
+      M_rownnz,
+      M_rowadr,
+      M_colind,
+      M_hinit_i,
+      qpos_in,
+      mocap_pos_in,
+      mocap_quat_in,
+      xpos_out,
+      xquat_out,
+      xanchor_out,
+      xaxis_out,
+      xipos_out,
+      xiquat_out,
+      geom_xpos_out,
+      geom_xquat_out,
+      site_xpos_out,
+      site_xquat_out,
+      subtree_com_out,
+      cinert_out,
+      cdof_out,
+      crb_out,
+      M_out,
+    )
+
+  return kernel

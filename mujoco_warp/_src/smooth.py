@@ -965,6 +965,10 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
 def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   _, _, nlevel, body_depth = _kin_levels(m)
   kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, _LEAN)
+  from mujoco_warp._src import kin_cn  # noqa: PLC0415
+
+  if kin_cn._KIN_NATIVE and _M_ELEM:
+    kernel = kin_cn._kinematics_native(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, _LEAN)
   com_outputs = [d.subtree_com, d.cinert, d.cdof, d.crb, d.M] if with_com else [None, None, None, None, None]
   wp.launch_tiled(
     kernel,
