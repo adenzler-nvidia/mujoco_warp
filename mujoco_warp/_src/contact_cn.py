@@ -59,18 +59,10 @@ for (int conid = tid >> 3; conid < ncon; conid += per_pass) {{
   const int gb1 = A1(int, geom_bodyid, gg[0]), gb2 = A1(int, geom_bodyid, gg[1]);
   const int body1 = A1(int, body_weldid, gb1), body2 = A1(int, body_weldid, gb2);
 
-  // the merged dof chains: count the nonzeros, this lane's first one
-  int da1 = A1(int, body_dofadr, body1) + A1(int, body_dofnum, body1) - 1;
-  int da2 = A1(int, body_dofadr, body2) + A1(int, body_dofnum, body2) - 1;
-  int s1 = -1, s2 = -1, rownnz = 0;
-  while (da1 >= 0 || da2 >= 0) {{
-    const int da = max(da1, da2);
-    if (da1 == da && da2 == da) break;
-    if (rownnz == lane) {{ s1 = da1; s2 = da2; }}
-    if (da1 == da) da1 = A1(int, dof_parentid, da1);
-    if (da2 == da) da2 = A1(int, dof_parentid, da2);
-    rownnz++;
-  }}
+  // the support: the dofs on exactly one of the two chains (ancestor dof masks), ascending
+  const unsigned long long bm2 = A1(unsigned long long, body_dofmask, body2);
+  const unsigned long long smask = A1(unsigned long long, body_dofmask, body1) ^ bm2;
+  const int rownnz = __popcll(smask);
 
   // storage, rows, record slot (constraint._reserve_efc_nnz; no jtdaj: the fused solvers do not read it)
   int rowadr = 0, base = 0, hs = -1;
@@ -115,12 +107,14 @@ for (int conid = tid >> 3; conid < ncon; conid += per_pass) {{
   const float* c1 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body1));
   const float* c2 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body2));
   float a0 = 0.f, a1 = 0.f, a2 = 0.f;
-  unsigned long long cm = 0ull;
-  int d1 = s1, d2 = s2;
-  for (int nnz = lane; nnz < rownnz; nnz += NL) {{
-    const int dof = max(d1, d2);
+  unsigned long long rest = smask;
+  for (int q = 0; q < lane && rest; q++) rest &= rest - 1;  // this lane's first entry
+  for (int kc = lane; kc < rownnz; kc += NL) {{  // kc: ascending index, nnz: the (descending) sparse order
+    const int nnz = rownnz - 1 - kc;
+    const int dof = __ffsll((long long)rest) - 1;
+    for (int q = 0; q < NL && rest; q++) rest &= rest - 1;
     const float* cd = &A2(float, cdof_in, w, dof);  // (angular, linear)
-    const bool on2 = dof == d2;
+    const bool on2 = (bm2 >> dof) & 1ull;
     const float* c = on2 ? c2 : c1;
     const float o0 = P[0] - c[0], o1 = P[1] - c[1], o2 = P[2] - c[2];
     const float sg = on2 ? 1.f : -1.f;
@@ -138,8 +132,7 @@ for (int conid = tid >> 3; conid < ncon; conid += per_pass) {{
     a1 += j1 * qv;
     a2 += j2 * qv;
     if (hs >= 0) {{
-      cm |= 1ull << dof;
-      float* hj = &A2(float, hJ_out, w, hs * 3 * HK + rownnz - 1 - nnz);  // ascending dof order
+      float* hj = &A2(float, hJ_out, w, hs * 3 * HK + kc);
       hj[0] = j0;
       hj[HK] = j1;
       hj[2 * HK] = j2;
@@ -155,23 +148,14 @@ for (int conid = tid >> 3; conid < ncon; conid += per_pass) {{
         A3(float, J_out, w, 0, sp) = J;
       }}
     }}
-    if (nnz + NL < rownnz) {{
-      for (int t = 0; t < NL; t++) {{  // constraint._dof_chain_advance
-        const int da = max(d1, d2);
-        if (da < 0 || d1 == d2) break;
-        if (d1 == da) d1 = A1(int, dof_parentid, d1);
-        if (d2 == da) d2 = A1(int, dof_parentid, d2);
-      }}
-    }}
   }}
   for (int o = 4; o > 0; o >>= 1) {{
     a0 += __shfl_xor_sync(gm, a0, o, 8);
     a1 += __shfl_xor_sync(gm, a1, o, 8);
     a2 += __shfl_xor_sync(gm, a2, o, 8);
-    cm |= __shfl_xor_sync(gm, cm, o, 8);
   }}
   if (hs >= 0 && lane == 0) {{
-    A2(unsigned long long, hmask_out, w, hs) = cm;
+    A2(unsigned long long, hmask_out, w, hs) = smask;
     A2(float4, hmeta_out, w, hs) = make_float4((float)base, (float)nrow, mu1, mu2);
   }}
 
@@ -254,7 +238,7 @@ def _contact_rows_native(hk: int, lean_rows: bool = False):
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
     body_invweight0: wp.array2d[wp.vec2],
-    dof_parentid: wp.array[int],
+    body_dofmask: wp.array[wp.uint64],
     geom_bodyid: wp.array[int],
     qvel_in: wp.array2d[float],
     subtree_com_in: wp.array2d[wp.vec3],
@@ -309,7 +293,7 @@ def _contact_rows_native(hk: int, lean_rows: bool = False):
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
     body_invweight0: wp.array2d[wp.vec2],
-    dof_parentid: wp.array[int],
+    body_dofmask: wp.array[wp.uint64],
     geom_bodyid: wp.array[int],
     qvel_in: wp.array2d[float],
     subtree_com_in: wp.array2d[wp.vec3],
@@ -364,7 +348,7 @@ def _contact_rows_native(hk: int, lean_rows: bool = False):
       body_dofnum,
       body_dofadr,
       body_invweight0,
-      dof_parentid,
+      body_dofmask,
       geom_bodyid,
       qvel_in,
       subtree_com_in,
@@ -427,7 +411,7 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
       m.body_dofnum,
       m.body_dofadr,
       m.body_invweight0,
-      m.dof_parentid,
+      m._body_dofmask,
       m.geom_bodyid,
       d.qvel,
       d.subtree_com,
