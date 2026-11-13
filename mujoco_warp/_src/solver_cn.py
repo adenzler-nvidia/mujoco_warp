@@ -112,6 +112,14 @@ _SRC = r"""
 #endif
 #define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
 #define ROW(T, a, i) ((T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
+#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+#define CROWS {CROWS}
+#define MINIMP {MINIMP}f
+#define MAXIMP {MAXIMP}f
+#define DSBL_REFSAFE {DSBL_REFSAFE}
+#define CT_PYRAMIDAL {CT_PYRAMIDAL}
+#define CT_FRICTIONLESS {CT_FRICTIONLESS}
 
 #if MGLOBAL
 #define sM Mrow
@@ -194,6 +202,148 @@ const float4* META = ROW(const float4, hmeta_in, w);
 const unsigned long long* MASK = ROW(const unsigned long long, hmask_in, w);
 const float* HJ = ROW(const float, hJ_in, w);
 
+#if CROWS
+// the contact records and rows (constraint._efc_contact_fused for pyramidal cones, condim <= 3, not discrete):
+// 8 lanes per contact; lane k of a group takes the support dofs k, k + 8, ... (descending along the chains)
+{{
+  float* HJw = ROW(float, hJ_in, w);
+  float4* METAw = ROW(float4, hmeta_in, w);
+  unsigned long long* MASKw = ROW(unsigned long long, hmask_in, w);
+  const int ncr = min(ncw, hncs);
+  const int grp = lane >> 3, sub = lane & 7;
+  const unsigned gmask = 0xffu << (lane & 24);
+  const float dtc = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
+  const float iri = AT1(float, opt_impratio_invsqrt, w % opt_impratio_invsqrt.shape[0]);
+  const float* qvw = ROW(const float, qvel_in, w);
+  for (int c0 = 0; c0 < ncr; c0 += 4) {{
+    const int c = c0 + grp;
+    if (c < ncr) {{  // (uniform within the group)
+      const int2 cb = ROW(const int2, hconid_in, w)[c];
+      const int conid = cb.x, base = cb.y;
+      const int condim = AT1(int, contact_dim_in, conid);
+      const int ndim = condim == 1 ? 1 : 2 * (condim - 1);
+      const int nrow = min(ndim, NJ - base);
+      const float incl = AT1(float, contact_includemargin_in, conid);
+      const float pos = AT1(float, contact_dist_in, conid) - incl;
+      const int2 gm = AT1(int2, contact_geom_in, conid);
+      const int gb1 = AT1(int, geom_bodyid, gm.x), gb2 = AT1(int, geom_bodyid, gm.y);
+      const int body1 = AT1(int, body_weldid, gb1), body2 = AT1(int, body_weldid, gb2);
+      int da1 = AT1(int, body_dofadr, body1) + AT1(int, body_dofnum, body1) - 1;
+      int da2 = AT1(int, body_dofadr, body2) + AT1(int, body_dofnum, body2) - 1;
+      int s1 = -1, s2 = -1, rownnz = 0;
+      while (da1 >= 0 || da2 >= 0) {{  // the merged chains: the support size and this lane's first dofs
+        int da = max(da1, da2);
+        if (da1 == da && da2 == da) break;
+        if (rownnz == sub) {{ s1 = da1; s2 = da2; }}
+        if (da1 == da) da1 = AT1(int, dof_parentid, da1);
+        if (da2 == da) da2 = AT1(int, dof_parentid, da2);
+        rownnz++;
+      }}
+      const float* cp = &AT1(float, contact_pos_in, conid);
+      const float* fr = &AT1(float, contact_frame_in, conid);  // 3 x 3, rows: normal, tangents
+      const int root1 = AT1(int, body_rootid, body1), root2 = AT1(int, body_rootid, body2);
+      const float* com1 = &AT(float, subtree_com_in, w, root1);
+      const float* com2 = &AT(float, subtree_com_in, w, root2);
+      float o1[3] = {{cp[0] - com1[0], cp[1] - com1[1], cp[2] - com1[2]}};
+      float o2[3] = {{cp[0] - com2[0], cp[1] - com2[1], cp[2] - com2[2]}};
+      float vn = 0.f, v1 = 0.f, v2 = 0.f;
+      unsigned long long cm = 0ull;
+      da1 = s1;
+      da2 = s2;
+      for (int nnz = sub; nnz < rownnz; nnz += 8) {{
+        const int dofid = max(da1, da2);
+        const float* cd = &AT(float, cdof_in, w, dofid);  // (angular, linear)
+        float jd[3] = {{0.f, 0.f, 0.f}};
+        if (AT(int, body_isdofancestor, body2, dofid)) {{
+          jd[0] += cd[3] + cd[1] * o2[2] - cd[2] * o2[1];
+          jd[1] += cd[4] + cd[2] * o2[0] - cd[0] * o2[2];
+          jd[2] += cd[5] + cd[0] * o2[1] - cd[1] * o2[0];
+        }}
+        if (AT(int, body_isdofancestor, body1, dofid)) {{
+          jd[0] -= cd[3] + cd[1] * o1[2] - cd[2] * o1[1];
+          jd[1] -= cd[4] + cd[2] * o1[0] - cd[0] * o1[2];
+          jd[2] -= cd[5] + cd[0] * o1[1] - cd[1] * o1[0];
+        }}
+        float a0 = fr[0] * jd[0] + fr[1] * jd[1] + fr[2] * jd[2], a1 = 0.f, a2 = 0.f;
+        if (condim > 1) {{
+          a1 = fr[3] * jd[0] + fr[4] * jd[1] + fr[5] * jd[2];
+          a2 = fr[6] * jd[0] + fr[7] * jd[1] + fr[8] * jd[2];
+        }}
+        const int kc = rownnz - 1 - nnz;  // ascending dof order
+        float* J = HJw + c * 3 * HK + kc;
+        J[0] = a0;
+        J[HK] = a1;
+        J[2 * HK] = a2;
+        cm |= 1ull << dofid;
+        const float qv = qvw[dofid];
+        vn += a0 * qv;
+        v1 += a1 * qv;
+        v2 += a2 * qv;
+        for (int st = 0; st < 8 && nnz + 8 < rownnz; st++) {{  // the next 8 nonzeros along the chains
+          int da = max(da1, da2);
+          if (da < 0 || da1 == da2) break;
+          if (da1 == da) da1 = AT1(int, dof_parentid, da1);
+          if (da2 == da) da2 = AT1(int, dof_parentid, da2);
+        }}
+      }}
+      for (int off = 4; off > 0; off >>= 1) {{
+        cm |= __shfl_xor_sync(gmask, cm, off, 8);
+        vn += __shfl_xor_sync(gmask, vn, off, 8);
+        v1 += __shfl_xor_sync(gmask, v1, off, 8);
+        v2 += __shfl_xor_sync(gmask, v2, off, 8);
+      }}
+      const float* fric = &AT1(float, contact_friction_in, conid);  // (5)
+      const float mu1 = condim > 1 ? fric[0] : 0.f, mu2 = condim > 1 ? fric[1] : 0.f;  // friction2d = friction
+      if (sub == 0) {{
+        MASKw[c] = rownnz > HK ? 0ull : cm;
+        METAw[c] = make_float4((float)base, (float)nrow, mu1, mu2);
+      }}
+      if (sub < nrow) {{  // row base + sub (_efc_row, not discrete)
+        float Jqv = vn;
+        if (condim > 1) {{
+          float vi = sub < 2 ? v1 : v2, mi = sub < 2 ? mu1 : mu2;
+          Jqv = (sub & 1) ? vn - mi * vi : vn + mi * vi;
+        }}
+        const float* iw = &AT(float, body_invweight0, w % body_invweight0.shape[0], gb1);
+        const float* iw2 = &AT(float, body_invweight0, w % body_invweight0.shape[0], gb2);
+        float invweight = iw[0] + iw2[0];
+        if (condim > 1) {{
+          float f0 = fric[0];
+          invweight = invweight + f0 * f0 * invweight;
+          invweight = invweight * 2.f * f0 * f0 * iri * iri;
+        }}
+        const float* sr = &AT1(float, contact_solref_in, conid);
+        const float* si = &AT1(float, contact_solimp_in, conid);
+        float tc = sr[0], dr = sr[1];
+        if (!(disableflags & DSBL_REFSAFE)) tc = fmaxf(tc, 2.f * dtc);
+        float dmin = fminf(fmaxf(si[0], MINIMP), MAXIMP), dmax = fminf(fmaxf(si[1], MINIMP), MAXIMP);
+        float width = fmaxf(MINVAL, si[2]), mid = fminf(fmaxf(si[3], MINIMP), MAXIMP), pw = fmaxf(1.f, si[4]);
+        float dmax_sq = dmax * dmax;
+        float k = sr[0] <= 0.f ? -sr[0] / fmaxf(MINVAL, dmax_sq) : 1.f / fmaxf(MINVAL, dmax_sq * tc * tc * dr * dr);
+        float b = sr[1] <= 0.f ? -sr[1] / fmaxf(MINVAL, dmax) : 2.f / fmaxf(MINVAL, dmax * tc);
+        float ix = fabsf(pos) / width, imp;
+        if (dmin == dmax || si[2] <= MINVAL) imp = 0.5f * (dmin + dmax);
+        else if (ix <= 0.f) imp = dmin;
+        else if (ix >= 1.f) imp = dmax;
+        else if (pw == 1.f) imp = dmin + ix * (dmax - dmin);
+        else if (ix <= mid) imp = fminf(fmaxf(dmin + (1.f / powf(mid, pw - 1.f)) * powf(ix, pw) * (dmax - dmin), dmin), dmax);
+        else imp = fminf(fmaxf(dmin + (1.f - (1.f / powf(1.f - mid, pw - 1.f)) * powf(1.f - ix, pw)) * (dmax - dmin), dmin), dmax);
+        const int efcid = base + sub;
+        AT(float, efc_D_out, w, efcid) = 1.f / fmaxf(invweight * (1.f - imp) / imp, MINVAL);
+        AT(float, efc_aref_out, w, efcid) = -k * imp * pos - b * Jqv;
+        AT(float, efc_Jqvel_out, w, efcid) = Jqv;
+        AT(float, efc_vel_out, w, efcid) = Jqv;
+        AT(float, efc_pos_out, w, efcid) = pos + incl;
+        AT(float, efc_margin_out, w, efcid) = incl;
+        AT(float, efc_frictionloss_out, w, efcid) = 0.f;
+        AT(int, efc_type_out, w, efcid) = condim == 1 ? CT_FRICTIONLESS : CT_PYRAMIDAL;
+        AT(int, efc_id_out, w, efcid) = conid;
+      }}
+    }}
+  }}
+  __syncwarp();
+}}
+#endif
 // rows: contact rows by their record's slot, the others must have one Jacobian entry
 int bad = nefc > NR || ncw > hncs;
 if (!bad) {{
@@ -896,7 +1046,17 @@ if (lane == 0) {{
 
 
 @cache_kernel
-def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, run_qacc_smooth: bool, prof: bool = False):
+def _solve_cn(
+  nv: int,
+  njmax: int,
+  nr: int,
+  hk: int,
+  ncs: int,
+  warmstart: bool,
+  run_qacc_smooth: bool,
+  prof: bool = False,
+  crows: bool = False,
+):
   npair = hk * (hk + 1) // 2
   nh = min(nv, 32)
   nt = nv - nh
@@ -914,6 +1074,12 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
   hslot = (len(sets) + 31) // 32
   hcnt = [sum(1 for x in sets if (x & 255) < n) for n in range(hk + 1)]
   src = _SRC.format(
+    CROWS=int(crows),
+    MINIMP=repr(float(types.MJ_MINIMP)),
+    MAXIMP=repr(float(types.MJ_MAXIMP)),
+    DSBL_REFSAFE=int(types.DisableBit.REFSAFE),
+    CT_PYRAMIDAL=int(types.ConstraintType.CONTACT_PYRAMIDAL),
+    CT_FRICTIONLESS=int(types.ConstraintType.CONTACT_FRICTIONLESS),
     MGLOBAL=int(_MGLOBAL),
     HSET=int(_HSET),
     NSET=len(sets),
@@ -991,6 +1157,39 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     any_fallback_out: wp.array[int],
     order_in: wp.array[int],
     prof_out: wp.array2d[wp.int64],
+    hconid_in: wp.array2d[wp.vec2i],
+    contact_dist_in: wp.array[float],
+    contact_dim_in: wp.array[int],
+    contact_includemargin_in: wp.array[float],
+    contact_geom_in: wp.array[wp.vec2i],
+    contact_pos_in: wp.array[wp.vec3],
+    contact_frame_in: wp.array[wp.mat33],
+    contact_friction_in: wp.array[types.vec5],
+    contact_solref_in: wp.array[wp.vec2],
+    contact_solimp_in: wp.array[types.vec5],
+    geom_bodyid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_rootid: wp.array[int],
+    dof_parentid: wp.array[int],
+    body_isdofancestor: wp.array2d[int],
+    body_invweight0: wp.array2d[wp.vec2],
+    opt_timestep: wp.array[float],
+    opt_impratio_invsqrt: wp.array[float],
+    disableflags: int,
+    qvel_in: wp.array2d[float],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    efc_type_out: wp.array2d[int],
+    efc_id_out: wp.array2d[int],
+    efc_pos_out: wp.array2d[float],
+    efc_margin_out: wp.array2d[float],
+    efc_vel_out: wp.array2d[float],
+    efc_Jqvel_out: wp.array2d[float],
+    efc_D_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
+    efc_frictionloss_out: wp.array2d[float],
   ): ...
 
   @wp.kernel(
@@ -1033,6 +1232,39 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     any_fallback_out: wp.array[int],
     order_in: wp.array[int],
     prof_out: wp.array2d[wp.int64],
+    hconid_in: wp.array2d[wp.vec2i],
+    contact_dist_in: wp.array[float],
+    contact_dim_in: wp.array[int],
+    contact_includemargin_in: wp.array[float],
+    contact_geom_in: wp.array[wp.vec2i],
+    contact_pos_in: wp.array[wp.vec3],
+    contact_frame_in: wp.array[wp.mat33],
+    contact_friction_in: wp.array[types.vec5],
+    contact_solref_in: wp.array[wp.vec2],
+    contact_solimp_in: wp.array[types.vec5],
+    geom_bodyid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_rootid: wp.array[int],
+    dof_parentid: wp.array[int],
+    body_isdofancestor: wp.array2d[int],
+    body_invweight0: wp.array2d[wp.vec2],
+    opt_timestep: wp.array[float],
+    opt_impratio_invsqrt: wp.array[float],
+    disableflags: int,
+    qvel_in: wp.array2d[float],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    efc_type_out: wp.array2d[int],
+    efc_id_out: wp.array2d[int],
+    efc_pos_out: wp.array2d[float],
+    efc_margin_out: wp.array2d[float],
+    efc_vel_out: wp.array2d[float],
+    efc_Jqvel_out: wp.array2d[float],
+    efc_D_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
+    efc_frictionloss_out: wp.array2d[float],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -1070,6 +1302,39 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
       any_fallback_out,
       order_in,
       prof_out,
+      hconid_in,
+      contact_dist_in,
+      contact_dim_in,
+      contact_includemargin_in,
+      contact_geom_in,
+      contact_pos_in,
+      contact_frame_in,
+      contact_friction_in,
+      contact_solref_in,
+      contact_solimp_in,
+      geom_bodyid,
+      body_weldid,
+      body_dofadr,
+      body_dofnum,
+      body_rootid,
+      dof_parentid,
+      body_isdofancestor,
+      body_invweight0,
+      opt_timestep,
+      opt_impratio_invsqrt,
+      disableflags,
+      qvel_in,
+      subtree_com_in,
+      cdof_in,
+      efc_type_out,
+      efc_id_out,
+      efc_pos_out,
+      efc_margin_out,
+      efc_vel_out,
+      efc_Jqvel_out,
+      efc_D_out,
+      efc_aref_out,
+      efc_frictionloss_out,
     )
 
   return kernel
@@ -1102,8 +1367,12 @@ def launch(
   order,
   prof=None,
 ):
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  crows = constraint.crows_active(m, d)
+  hconid = constraint.crows_buffers(d)[0] if crows else None
   wp.launch_tiled(
-    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None),
+    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows),
     dim=d.nworld,
     inputs=[
       m.opt.tolerance,
@@ -1138,6 +1407,39 @@ def launch(
       any_fallback,
       order,
       prof,
+      hconid,
+      d.contact.dist,
+      d.contact.dim,
+      d.contact.includemargin,
+      d.contact.geom,
+      d.contact.pos,
+      d.contact.frame,
+      d.contact.friction,
+      d.contact.solref,
+      d.contact.solimp,
+      m.geom_bodyid,
+      m.body_weldid,
+      m.body_dofadr,
+      m.body_dofnum,
+      m.body_rootid,
+      m.dof_parentid,
+      m.body_isdofancestor,
+      m.body_invweight0,
+      m.opt.timestep,
+      m.opt.impratio_invsqrt,
+      int(m.opt.disableflags),
+      d.qvel,
+      d.subtree_com,
+      d.cdof,
+      d.efc.type,
+      d.efc.id,
+      d.efc.pos,
+      d.efc.margin,
+      d.efc.vel,
+      d.efc.Jqvel,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.frictionloss,
     ],
     block_dim=32,
   )

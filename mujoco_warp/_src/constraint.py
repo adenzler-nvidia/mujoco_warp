@@ -4763,6 +4763,7 @@ def _efc_contact_fused(
   compact_k: int = 0,
   hand: bool = False,
   hand_lean: bool = False,
+  only_flagged: bool = False,
 ):
   """_efc_contact_init, _efc_contact_jac_sparse and _efc_contact_update in one kernel.
 
@@ -4847,6 +4848,7 @@ def _efc_contact_fused(
     hmask_out: wp.array2d[wp.uint64],
     hJ_out: wp.array2d[float],
     hncs_in: int,
+    flag_in: wp.array[int],
   ):
     tid = wp.tid()
     lane = tid % NL
@@ -4854,6 +4856,9 @@ def _efc_contact_fused(
     for conid in range(tid / NL, wp.min(nacon_in[0], naconmax_in), ncontact_per_pass):
       if not (type_in[conid] & ContactType.CONSTRAINT):
         continue
+      if wp.static(only_flagged):
+        if flag_in[conid] == 0:  # (folded: the native solver builds its rows)
+          continue
       condim = condim_in[conid]
       includemargin = includemargin_in[conid]
       pos = dist_in[conid] - includemargin
@@ -5110,8 +5115,136 @@ def _efc_contact_fused(
   return kernel
 
 
+# experiment: the contact rows of record-slot contacts built by the native solver (solver_cn); this
+# kernel only reserves their rows and slots (MJW_CN_CROWS=0: _efc_contact_fused builds them)
+_CROWS = __import__("os").environ.get("MJW_CN_CROWS", "1") == "1"
+_FOLD_BUF = {}
+
+
+def crows_active(m: types.Model, d: types.Data) -> bool:
+  from mujoco_warp._src import solver_c  # noqa: PLC0415
+
+  return (
+    _CROWS
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and not (m.opt.disableflags & types.DisableBit.CONTACT)
+    and d.njmax > 0
+    and 0 < m.nv <= 40
+    and m.opt.noslip_iterations == 0
+    and not m.flg_adhesion
+    and contact_fused_supported(m, d)
+    and hand_mode(m, d) == (True, True)
+    and solver_c.supported(m, d)
+    and solver_c._NATIVE
+  )
+
+
+def crows_buffers(d: types.Data):
+  """(slot -> (contact id, first row), contacts left to the row path, any of them)."""
+  key = id(d.contact.dist)
+  if key not in _FOLD_BUF or _FOLD_BUF[key][0] is not d.contact.dist:
+    dev = d.contact.dist.device
+    _FOLD_BUF[key] = (
+      d.contact.dist,
+      wp.zeros((d.nworld, HAND_NCS), dtype=wp.vec2i, device=dev),
+      wp.zeros(d.naconmax, dtype=int, device=dev),
+      wp.zeros(1, dtype=int, device=dev),
+    )
+  return _FOLD_BUF[key][1:]
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _contact_fold_reserve(
+  # Model:
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  dof_parentid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  # Data in:
+  njmax_in: int,
+  njmax_nnz_in: int,
+  naconmax_in: int,
+  nacon_in: wp.array[int],
+  # In:
+  dist_in: wp.array[float],
+  condim_in: wp.array[int],
+  includemargin_in: wp.array[float],
+  worldid_in: wp.array[int],
+  type_in: wp.array[int],
+  geom_in: wp.array[wp.vec2i],
+  newton: int,
+  hncs_in: int,
+  # Data out:
+  nefc_out: wp.array[int],
+  contact_efc_address_out: wp.array2d[int],
+  efc_J_rownnz_out: wp.array2d[int],
+  efc_J_rowadr_out: wp.array2d[int],
+  efc_jtdaj_adr_out: wp.array2d[int],
+  efc_jtdaj_nrow_out: wp.array2d[int],
+  efc_jtdaj_nblock_out: wp.array[int],
+  # Out:
+  efc_nnz_out: wp.array[int],
+  hcount_out: wp.array[int],
+  hconid_out: wp.array2d[wp.vec2i],
+  flag_out: wp.array[int],
+  any_flag_out: wp.array[int],
+):
+  conid = wp.tid()
+  if conid >= wp.min(nacon_in[0], naconmax_in):
+    return
+  flag_out[conid] = 0
+  if not (type_in[conid] & ContactType.CONSTRAINT):
+    return
+  if not (dist_in[conid] - includemargin_in[conid] < 0.0):
+    return
+  condim = condim_in[conid]
+  ndim = 1
+  if condim > 1:
+    ndim = 2 * (condim - 1)
+  worldid = worldid_in[conid]
+  # the support size (the merged dof chains, as _efc_contact_fused) and its sparse storage
+  geom = geom_in[conid]
+  da1 = int(body_dofadr[body_weldid[geom_bodyid[geom[0]]]] + body_dofnum[body_weldid[geom_bodyid[geom[0]]]] - 1)
+  da2 = int(body_dofadr[body_weldid[geom_bodyid[geom[1]]]] + body_dofnum[body_weldid[geom_bodyid[geom[1]]]] - 1)
+  rownnz = int(0)
+  while da1 >= 0 or da2 >= 0:
+    da = wp.max(da1, da2)
+    if da1 == da and da2 == da:
+      break
+    if da1 == da:
+      da1 = dof_parentid[da1]
+    if da2 == da:
+      da2 = dof_parentid[da2]
+    rownnz += 1
+  rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, ndim, rownnz, efc_nnz_out)
+  if rowadr < 0:
+    for dim in range(ndim):
+      contact_efc_address_out[conid, dim] = -1
+    return
+  hs = wp.atomic_add(hcount_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+  if hs >= hncs_in:
+    flag_out[conid] = 1  # no record slot: _efc_contact_fused's row path
+    any_flag_out[0] = 1
+    return
+  base = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
+  nrow = wp.min(ndim, njmax_in - base)
+  for dim in range(ndim):
+    if dim < nrow:
+      contact_efc_address_out[conid, dim] = base + dim
+      efc_J_rowadr_out[worldid, base + dim] = rowadr + dim * rownnz
+      efc_J_rownnz_out[worldid, base + dim] = rownnz
+    else:
+      contact_efc_address_out[conid, dim] = -1
+  if newton != 0 and nrow > 0:
+    jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+    efc_jtdaj_adr_out[worldid, jgid] = base
+    efc_jtdaj_nrow_out[worldid, jgid] = nrow
+  hconid_out[worldid, hs] = wp.vec2i(conid, base)
+
+
 def _contact_fused_launch(
-  m: types.Model, d: types.Data, newton: bool, is_discrete: bool, nmaxdim: int, efc_nnz, frame2d, friction2d
+  m: types.Model, d: types.Data, newton: bool, is_discrete: bool, nmaxdim: int, efc_nnz, frame2d, friction2d, flagged=None
 ):
   # experiment (MJW_CONTACT_PASS): contacts per grid pass, as a multiple of 1024 per SM; 0: all
   per_sm = int(__import__("os").environ.get("MJW_CONTACT_PASS", "512"))
@@ -5120,7 +5253,7 @@ def _contact_fused_launch(
   compact = contact_compact(m, d)
   hand = contact_hand(m, d)
   hand_lean = hand is not None and hand_mode(m, d)[1]
-  if hand:
+  if hand and flagged is None:
     hand[0].zero_()
   ck = compact[0].shape[2] if compact else (_CONTACT_K[id(m.body_tree)][0] if hand else 0)
   wp.launch(
@@ -5133,6 +5266,7 @@ def _contact_fused_launch(
       ck,
       hand is not None,
       hand_lean,
+      flagged is not None,
     ),
     dim=ncontact_per_pass * _CONTACT_JAC_LANES,
     inputs=[
@@ -5197,6 +5331,7 @@ def _contact_fused_launch(
       compact[2] if compact else None,
       *(hand if hand else (None, None, None, None)),
       hand_slots(d),
+      flagged,
     ],
   )
 
@@ -6214,7 +6349,55 @@ def make_constraint(m: types.Model, d: types.Data):
 
       has_flex = m.nflex > 0
       contact_fused = contact_fused_supported(m, d)
-      if contact_fused:
+      if contact_fused and crows_active(m, d):
+        hand = contact_hand(m, d)
+        hconid, flagged, any_flagged = crows_buffers(d)
+        hand[0].zero_()
+        any_flagged.zero_()
+        wp.launch(
+          _contact_fold_reserve,
+          dim=d.naconmax,
+          inputs=[
+            m.body_weldid,
+            m.body_dofnum,
+            m.body_dofadr,
+            m.dof_parentid,
+            m.geom_bodyid,
+            d.njmax,
+            d.njmax_nnz,
+            d.naconmax,
+            d.nacon,
+            d.contact.dist,
+            d.contact.dim,
+            d.contact.includemargin,
+            d.contact.worldid,
+            d.contact.type,
+            d.contact.geom,
+            int(newton),
+            hand_slots(d),
+          ],
+          outputs=[
+            d.nefc,
+            d.contact.efc_address,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.jtdaj_adr,
+            d.efc.jtdaj_nrow,
+            d.efc.jtdaj_nblock,
+            efc_nnz,
+            hand[0],
+            hconid,
+            flagged,
+            any_flagged,
+          ],
+        )
+        wp.capture_if(
+          any_flagged,
+          on_true=lambda: _contact_fused_launch(
+            m, d, newton, is_discrete, nmaxdim, efc_nnz, contact_frame_2d, contact_friction_2d, flagged=flagged
+          ),
+        )
+      elif contact_fused:
         _contact_fused_launch(m, d, newton, is_discrete, nmaxdim, efc_nnz, contact_frame_2d, contact_friction_2d)
       elif has_flex:
         wp.launch(
