@@ -2039,9 +2039,47 @@ def _order_scatter(
   order_out[offset + wp.atomic_add(cursor_out, b, 1)] = w
 
 
+_ORDER1 = os.environ.get("MJW_ORDER1", "1") == "1"
+_ORDER_BLOCK = 1024
+
+
+@wp.func_native(
+  """
+  __shared__ int cnt[16], cur[16];
+  const int t = threadIdx.x, n = nefc_in.shape[0];
+  if (t < 16) cnt[t] = 0;
+  __syncthreads();
+  for (int w = t; w < n; w += blockDim.x) {
+    const int b = 15 - min(nefc_in.data[w] * 16 / (njmax + 1), 15);
+    atomicAdd(&cnt[b], 1);
+  }
+  __syncthreads();
+  if (t == 0) {
+    int o = 0;
+    for (int b = 0; b < 16; b++) { cur[b] = o; o += cnt[b]; }
+  }
+  __syncthreads();
+  for (int w = t; w < n; w += blockDim.x) {
+    const int b = 15 - min(nefc_in.data[w] * 16 / (njmax + 1), 15);
+    order_out.data[atomicAdd(&cur[b], 1)] = w;
+  }
+  """
+)
+def _order_block(njmax: int, nefc_in: wp.array[int], order_out: wp.array[int]): ...
+
+
+@wp.kernel(enable_backward=False)
+def _order_one(njmax: int, nefc_in: wp.array[int], order_out: wp.array[int]):
+  _order_block(njmax, nefc_in, order_out)
+
+
 def _order(d: types.Data) -> wp.array:
   """Worlds in buckets of decreasing nefc: the longest solves start first."""
   n = d.nworld
+  if _ORDER1 and d.nefc.device.is_cuda:  # (one block: shared-memory histogram, no global atomics or memset)
+    order = wp.empty(n, dtype=int)
+    wp.launch(_order_one, dim=_ORDER_BLOCK, inputs=[d.njmax, d.nefc], outputs=[order], block_dim=_ORDER_BLOCK)
+    return order
   counts = wp.zeros(2 * _NBUCKET, dtype=int)
   order = wp.empty(n, dtype=int)
   wp.launch(_order_count, dim=n, inputs=[d.njmax, d.nefc], outputs=[counts[:_NBUCKET]])
