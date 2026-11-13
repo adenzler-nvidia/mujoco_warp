@@ -74,7 +74,11 @@ _COPY_UNROLL = os.environ.get("MJW_C_COPY_UNROLL", "1") == "1"
 _LINEINFO = os.environ.get("MJW_C_LINEINFO") == "1"
 _OPQ = set(os.environ.get("MJW_C_OPQ", "").split(","))  # where w / lane are made opaque (experiment, neutral)
 _NCSH = int(os.environ.get("MJW_C_NCSH", "0"))
-_PAD = int(os.environ.get("MJW_C_PAD", "0"))  # experiment: extra shared bytes per world (fewer worlds per SM)  # contact records cached in shared memory per world
+_SEAL = set(os.environ.get("MJW_C_SEAL", "").split(","))  # experiment: opaque loop state at phase boundaries
+_LSREG = os.environ.get("MJW_C_LSREG", "1") == "1"  # experiment: line search rows cached in registers
+_PAD = int(
+  os.environ.get("MJW_C_PAD", "0")
+)  # experiment: extra shared bytes per world (fewer worlds per SM)  # contact records cached in shared memory per world
 _FACTOR_INLINE = False if os.environ.get("MJW_C_FACTOR_INLINE") == "0" else None
 _HESS_INLINE = False if os.environ.get("MJW_C_HESS_INLINE") == "0" else None
 
@@ -88,6 +92,10 @@ NPROF = 16  # 12..15: assembly sub-phases (M copy, single-entry rows, contact co
 
 @wp.func_native('int r; asm volatile("mov.b32 %0, %1;" : "=r"(r) : "r"(x)); return r;')
 def _opq(x: int) -> int: ...
+
+
+@wp.func_native('float r; asm volatile("mov.b32 %0, %1;" : "=f"(r) : "f"(x)); return r;')
+def _opqf(x: float) -> float: ...
 
 
 @cache_kernel
@@ -902,6 +910,27 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
           break
 
       t0 = mark(prof_out, w, lane, 1, t0)
+      if wp.static("pre" in _SEAL):
+        w = _opq(w)
+        lane = _opq(lane)
+        nefc = _opq(nefc)
+        ne = _opq(ne)
+        nf = _opq(nf)
+        ncw = _opq(ncw)
+        nv = _opq(nv)
+        nh = _opq(nh)
+        niter = _opq(niter)
+        first = _opq(first)
+        changed = _opq(changed)
+        i0 = _opq(i0)
+        i1 = _opq(i1)
+        tol = _opqf(tol)
+        ls_tol = _opqf(ls_tol)
+        scale = _opqf(scale)
+        improvement = _opqf(improvement)
+        alpha = _opqf(alpha)
+        id0 = _opqf(id0)
+        id1 = _opqf(id1)
       x0 = float(0.0)
       x1 = float(0.0)
       if changed != 0 or first != 0:
@@ -959,6 +988,29 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
             x0 = xk
           if i1 == kb:
             x1 = xk
+      if wp.static("post" in _SEAL):
+        w = _opq(w)
+        lane = _opq(lane)
+        nefc = _opq(nefc)
+        ne = _opq(ne)
+        nf = _opq(nf)
+        ncw = _opq(ncw)
+        nv = _opq(nv)
+        nh = _opq(nh)
+        niter = _opq(niter)
+        first = _opq(first)
+        changed = _opq(changed)
+        i0 = _opq(i0)
+        i1 = _opq(i1)
+        tol = _opqf(tol)
+        ls_tol = _opqf(ls_tol)
+        scale = _opqf(scale)
+        improvement = _opqf(improvement)
+        alpha = _opqf(alpha)
+        id0 = _opqf(id0)
+        id1 = _opqf(id1)
+        x0 = _opqf(x0)
+        x1 = _opqf(x1)
       dec = float(0.0)
       sn = float(0.0)
       if i0 < NV:
@@ -1001,13 +1053,15 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
       for t in range(wp.static(RT)):
         r = lane + 32 * t
         if r < nefc:
-          rx[t] = sJar(0, r, 0.0)
-          rj[t] = sJv(0, r, 0.0)
-          rD[t] = ldr(efc_D_in, w, r)
+          if wp.static(_LSREG):
+            rx[t] = sJar(0, r, 0.0)
+            rj[t] = sJv(0, r, 0.0)
+            rD[t] = ldr(efc_D_in, w, r)
           if r < ne:  # equality rows: always quadratic, part of the Gauss term
-            jvD = rj[t] * rD[t]
-            lg1 += jvD * rx[t]
-            lg2 += 0.5 * rj[t] * jvD
+            jve = sJv(0, r, 0.0)
+            jvD = jve * ldr(efc_D_in, w, r)
+            lg1 += jvD * sJar(0, r, 0.0)
+            lg2 += 0.5 * jve * jvD
       t0 = mark(prof_out, w, lane, 5, t0)
 
       # NablaEngine's exact line search: 1-D Newton with bisection fallback on the bracket, stopping when
@@ -1027,8 +1081,18 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
         for t in range(wp.static(RT)):
           r = lane + 32 * t
           if r >= ne and r < nefc:
-            jv = rj[t]
-            lpc = piece(rx[t] + alpha_ls * jv, rD[t], ldr(efc_frictionloss_in, w, r), row_kind(r, ne, nf))
+            jv = float(0.0)
+            xv = float(0.0)
+            dv = float(0.0)
+            if wp.static(_LSREG):
+              jv = rj[t]
+              xv = rx[t]
+              dv = rD[t]
+            else:
+              jv = sJv(0, r, 0.0)
+              xv = sJar(0, r, 0.0)
+              dv = ldr(efc_D_in, w, r)
+            lpc = piece(xv + alpha_ls * jv, dv, ldr(efc_frictionloss_in, w, r), row_kind(r, ne, nf))
             z = z | (int(lpc[0]) << (3 * t))
             fd += lpc[1] * jv
             fdd += lpc[2] * jv * jv
@@ -1064,7 +1128,18 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
         if r >= ne and r < nefc:
           fl = ldr(efc_frictionloss_in, w, r)
           kr = row_kind(r, ne, nf)
-          dc += cost(rx[t] + alpha_ls * rj[t], rD[t], fl, kr) - cost(rx[t], rD[t], fl, kr)
+          jv = float(0.0)
+          xv = float(0.0)
+          dv = float(0.0)
+          if wp.static(_LSREG):
+            jv = rj[t]
+            xv = rx[t]
+            dv = rD[t]
+          else:
+            jv = sJv(0, r, 0.0)
+            xv = sJar(0, r, 0.0)
+            dv = ldr(efc_D_in, w, r)
+          dc += cost(xv + alpha_ls * jv, dv, fl, kr) - cost(xv, dv, fl, kr)
       improvement = -(_warp_sum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls)
       alpha = alpha_ls
       if improvement <= 0.0:
@@ -1077,7 +1152,10 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
       for t in range(wp.static(RT)):
         r = lane + 32 * t
         if r < nefc:
-          sJar(1, r, rx[t] + alpha * rj[t])
+          if wp.static(_LSREG):
+            sJar(1, r, rx[t] + alpha * rj[t])
+          else:
+            sJar(1, r, sJar(0, r, 0.0) + alpha * sJv(0, r, 0.0))
       _syncwarp()
       t0 = mark(prof_out, w, lane, 7, t0)
 
