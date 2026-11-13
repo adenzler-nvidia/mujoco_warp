@@ -96,7 +96,7 @@ __shared__ float qv[NV];  // (the velocity and force stages)
 #if WITH_COM
 __shared__ float sh[NSH];
 #if KPAD
-__shared__ float kpad[KPAD];  // experiment (MJW_KIN_PAD): occupancy sensitivity
+volatile __shared__ float kpad[KPAD];  // experiment (MJW_KIN_PAD): occupancy sensitivity
 #endif
 #endif
 const int lane = threadIdx.x & 31;
