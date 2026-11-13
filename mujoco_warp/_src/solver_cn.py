@@ -37,6 +37,7 @@ _HSET = os.environ.get("MJW_CN_HSET", "1") == "1"
 # per-world values made provably warp-uniform by votes (no divergence checks around the shuffles they guard)
 _UNI = os.environ.get("MJW_CN_UNI") == "1"  # (measured +1%: off)
 _PREFETCH = os.environ.get("MJW_CN_PREFETCH", "1") == "1"  # the assembly loads the next member's J ahead
+_INITOPT = int(os.environ.get("MJW_CN_INITOPT", "0"))  # bits: 1 matvec accumulators, 2 M gather unroll, 4 row loads
 _UNROLL = int(os.environ.get("MJW_CN_UNROLL", "4"))  # unroll of the J loads in rows_jv and the J'f gather
 _HSHFL = os.environ.get("MJW_CN_HSHFL", "1") == "1"
 _LS_MAX = 40
@@ -64,6 +65,7 @@ _SRC = r"""
 #define HSLOT {HSLOT}
 #define HSHFL {HSHFL}
 #define UNROLL {UNROLL}
+#define INITOPT {INITOPT}
 #define PREFETCH {PREFETCH}
 #if {UNI}
 #define UNI(c) __all_sync(FULL, (c))
@@ -214,7 +216,11 @@ if (!bad) {{
   const int* Jadr = ROW(const int, efc_J_rowadr_in, w);
   const int* Jcol = ROW(const int, efc_J_colind_in, w);
   const float* Jval = ROW(const float, efc_J_in, w);
+#if INITOPT & 4
 #pragma unroll
+#else
+#pragma unroll 1
+#endif
   for (int t = 0; t < RT; t++) {{  // (unrolled: the load chains of a lane's rows in flight together)
     int r = lane + 32 * t;
     if (r < nefc && sMap[r] < 0) {{
@@ -237,7 +243,9 @@ if (lane == 0) fallback_out.data[w] = 0;
 // M (packed) and the inverse trace that scales the termination tests
 float tr = 0.f;
 const float* Mw = ROW(const float, M_in, w);
+#if INITOPT & 2
 #pragma unroll 4
+#endif
 for (int e = lane; e < NTRI; e += 32) {{
   int madr = tri_madr.data[e];
   float v = 0.f;
@@ -255,6 +263,15 @@ for (int i = lane; i < NV; i += 32) {{
 }}
 __syncwarp();
 
+#if !(INITOPT & 1)
+auto matvec = [&](int off, int out) {{
+  for (int i = lane; i < NV; i += 32) {{
+    float s = 0.f;
+    for (int j = 0; j < NV; j++) s += sM[j <= i ? TRI(i, j) : TRI(j, i)] * sV[off + j];
+    sV[out + i] = s;
+  }}
+}};
+#else
 auto matvec = [&](int off, int out) {{
   for (int i = lane; i < NV; i += 32) {{  // row i (contiguous) left of the diagonal, column i below it
     const float* Mi = sM + TRI(i, 0);
@@ -273,6 +290,7 @@ auto matvec = [&](int off, int out) {{
     sV[out + i] = (s0 + s1) + (s2 + s3);
   }}
 }};
+#endif
 auto rows_jv = [&](int off) {{  // J v for every row into sJv
   for (int c = lane; c < ncw; c += 32) {{
     float4 m = META[c];
@@ -903,6 +921,7 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     HSETS=", ".join(f"{x}u" for x in sets),
     HSHFL=int(_HSHFL and hk <= 32),
     UNROLL=_UNROLL,
+    INITOPT=_INITOPT,
     PREFETCH=int(_PREFETCH),
     UNI=int(_UNI),
     HCNT=", ".join(map(str, hcnt)),
