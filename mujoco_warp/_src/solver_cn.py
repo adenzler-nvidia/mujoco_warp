@@ -1693,6 +1693,10 @@ for (int a = lane; a < vel_in.shape[1]; a += 32) {{
 }}
 __syncwarp();
 #endif
+#if {IDIAG}
+__syncwarp();
+for (int k = lane; k < M_in.shape[1]; k += 32) sL[AT1(int, madr_tri, k)] = AT(float, M_in, w, k);  // (zeros above)
+#else
 // A = M - h qDeriv on the sparsity of M (tri_madr: -1 none, diagonal -2 - address)
 for (int e = lane; e < NTRI; e += 32) {{
   int madr = AT1(int, tri_madr, e);
@@ -1703,6 +1707,7 @@ for (int e = lane; e < NTRI; e += 32) {{
   }}
   sL[e] = av;
 }}
+#endif
 #if {IDIAG}
 __syncwarp();
 for (int i = lane; i < NV; i += 32) sL[TRI(i, i)] += dt * AT(float, idiag_in, w, i);  // (smooth: native kinematics)
@@ -1831,6 +1836,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     qvel: wp.array2d[float],
     qpos: wp.array2d[float],
     idiag_in: wp.array2d[float],
+    madr_tri: wp.array[int],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
@@ -1863,6 +1869,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     qvel_next: wp.array2d[float],
     qpos_next: wp.array2d[float],
     idiag_in: wp.array2d[float],
+    madr_tri: wp.array[int],
   ):
     wid, lane = wp.tid()
     if wp.static(masked):  # (the solve's tail integrated the worlds it kept: copy those)
@@ -1899,6 +1906,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
       qvel,
       qpos,
       idiag_in,
+      madr_tri,
     )
 
   return kernel

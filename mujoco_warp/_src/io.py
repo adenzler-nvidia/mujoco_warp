@@ -1727,6 +1727,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
   m._tri_madr = wp.array(m._tri_madr_host, dtype=int)  # (experiment, see above)
+  madr_tri = np.zeros(max(mjm.nM, 1), dtype=np.int32)  # the inverse: packed lower-triangle index of each M address
+  for e, ma in enumerate(m._tri_madr_host):
+    if ma != -1:
+      madr_tri[-2 - ma if ma < -1 else ma] = e
+  m._madr_tri = wp.array(madr_tri, dtype=int)
   # experiment: whether a position-stage sensor reads actuator lengths (forward's merged transmission)
   m._sensor_actpos = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_ACTUATORPOS))
   # experiment: per body the dofs of its chain as bits (nv <= 64; contact supports by xor, solver_cn)

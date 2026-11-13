@@ -2802,7 +2802,7 @@ def _implicitfast_fused_launch(m: Model, d: Data):
     d._kin_idiag = None
     kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, tail is not None, idiag is not None)
     extra = [tail[2], tail[0], tail[1]] if tail is not None else [None, None, None]
-    extra.append(idiag)
+    extra += [idiag, m._madr_tri]
   wp.launch_tiled(
     kernel,
     dim=d.nworld,
