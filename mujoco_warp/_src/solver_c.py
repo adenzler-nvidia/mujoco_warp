@@ -75,6 +75,7 @@ _LINEINFO = os.environ.get("MJW_C_LINEINFO") == "1"
 _OPQ = set(os.environ.get("MJW_C_OPQ", "").split(","))  # where w / lane are made opaque (experiment, neutral)
 _NCSH = int(os.environ.get("MJW_C_NCSH", "0"))
 _SEAL = set(os.environ.get("MJW_C_SEAL", "").split(","))  # experiment: opaque loop state at phase boundaries
+_NATIVE = os.environ.get("MJW_C_NATIVE") == "1"  # experiment: the kernel body as native CUDA (solver_cn)
 _LSREG = os.environ.get("MJW_C_LSREG", "1") == "1"  # experiment: line search rows cached in registers
 _PAD = int(
   os.environ.get("MJW_C_PAD", "0")
@@ -1219,6 +1220,26 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   # heaviest worlds first when they take several waves (solver_fused._order)
   waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
   order = solver_fused._order(d) if _ORDER and waves > 2.0 else None
+  if _NATIVE:
+    from mujoco_warp._src import solver_cn  # noqa: PLC0415
+
+    solver_cn.launch(
+      m,
+      d,
+      nr,
+      hk,
+      constraint.HAND_NCS,
+      warmstart,
+      not smooth.skip_qacc_smooth(m, d),
+      hand,
+      constraint.hand_slots(d),
+      fallback,
+      any_fallback,
+      order,
+      prof,
+    )
+    wp.capture_if(any_fallback, on_true=lambda: solver_fused.solve_fused(m, d, worlds=fallback, order=False))
+    return
   kernel = _solve_c(m.nv, njmax, nr, hk, constraint.HAND_NCS, warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None)
   wp.launch_tiled(
     kernel,

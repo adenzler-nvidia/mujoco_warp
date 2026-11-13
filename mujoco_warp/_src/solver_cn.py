@@ -1,0 +1,869 @@
+# Copyright 2025 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""Experiment: solver_c's per-world Newton solve as native CUDA (MJW_C_NATIVE=1).
+
+Same rows, records, fallback and launch as solver_c; the kernel body is one func_native function so
+that the register allocation follows the source (NablaEngine's k_post fits 168 registers). The
+factorization is left-looking in shared memory (few registers) instead of the broadcast variant.
+"""
+
+import os
+
+import warp as wp
+
+from mujoco_warp._src import types
+from mujoco_warp._src.warp_util import cache_kernel
+
+_MAXREG = int(os.environ.get("MJW_CN_MAXREG", "0"))
+_LS_MAX = 40
+
+_SRC = r"""
+#define PROF {PROF}
+#if PROF
+#define MARK(ph) do {{ __syncwarp(); long long _t = clock64(); if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + (ph)] += _t - t0; t0 = _t; }} while (0)
+#else
+#define MARK(ph) do {{}} while (0)
+#endif
+#define NV {NV}
+#define NH {NH}
+#define NT {NT}
+#define NT1 {NT1}
+#define NTB1 {NTB1}
+#define HV {HV}
+#define HS {HS}
+#define NTRI {NTRI}
+#define NR {NR}
+#define RT {RT}
+#define HK {HK}
+#define NPAIR {NPAIR}
+#define HPAIRS {HPAIRS}
+#define NJ {NJ}
+#define HJW {HJW}
+#define LS_MAX {LS_MAX}
+#define WARMSTART {WARMSTART}
+#define RUN_QS {RUN_QS}
+#define MINVAL {MINVAL}f
+#define S_QUAD {S_QUAD}
+#define S_SAT {S_SAT}
+#define S_LNEG {S_LNEG}
+#define S_LPOS {S_LPOS}
+#define V_QACC 0
+#define V_MA (NV)
+#define V_QSM (2 * NV)
+#define V_GRAD (3 * NV)
+#define V_P (4 * NV)
+#define V_MP (5 * NV)
+#define V_JTF (5 * NV)
+#define FULL 0xffffffffu
+#define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
+#define ROW(T, a, i) ((T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+
+__shared__ float sM[NTRI], sL[NTRI], sV[6 * NV], sJar[NR], sJv[NR], sCoef[NR], sGJ[6 * HK];
+__shared__ signed char sZ[NR], sMap[NR];
+__shared__ unsigned char sDof[NR], sGd[HK];
+__shared__ unsigned short sPair[NPAIR];
+__shared__ __align__(16) float sbx[2 * (HS + 32)];
+
+auto wsum = [](float v) {{
+  v += __shfl_xor_sync(FULL, v, 16);
+  v += __shfl_xor_sync(FULL, v, 8);
+  v += __shfl_xor_sync(FULL, v, 4);
+  v += __shfl_xor_sync(FULL, v, 2);
+  v += __shfl_xor_sync(FULL, v, 1);
+  return v;
+}};
+// (state, cost derivative, curvature) of a row at x (kind 0: equality, 1: friction, 2: inequality)
+auto piece = [](float x, float D, float f, int kind, float& ds, float& dd) {{
+  if (kind == 1) {{
+    float rf = f / fmaxf(D, MINVAL);
+    if (x <= -rf) {{ ds = -f; dd = 0.f; return S_LNEG; }}
+    if (x >= rf) {{ ds = f; dd = 0.f; return S_LPOS; }}
+  }} else if (kind == 2) {{
+    if (x >= 0.f) {{ ds = 0.f; dd = 0.f; return S_SAT; }}
+  }}
+  ds = D * x; dd = D;
+  return S_QUAD;
+}};
+auto cost = [](float x, float D, float f, int kind) {{
+  if (kind == 1) {{
+    float rf = f / fmaxf(D, MINVAL);
+    if (x <= -rf) return -f * x - 0.5f * rf * f;
+    if (x >= rf) return f * x - 0.5f * rf * f;
+  }} else if (kind == 2) {{
+    if (x >= 0.f) return 0.f;
+  }}
+  return 0.5f * D * x * x;
+}};
+
+const int lane = threadIdx.x & 31;
+long long t0 = clock64(), t_start = t0;
+int w = wid;
+if (order_in.data) w = order_in.data[wid];
+const int nefc = min(nefc_in.data[w], NJ);
+const int ne = min(ne_in.data[w], NJ);
+const int nf = min(nf_in.data[w], NJ);
+const int ncw = hcount_in.data[w];
+const float tol = opt_tolerance.data[w % opt_tolerance.shape[0]];
+auto kind = [&](int r) {{ return r < ne ? 0 : (r < ne + nf ? 1 : 2); }};
+
+const float* D = ROW(const float, efc_D_in, w);
+const float* FL = ROW(const float, efc_frictionloss_in, w);
+const float4* META = ROW(const float4, hmeta_in, w);
+const unsigned long long* MASK = ROW(const unsigned long long, hmask_in, w);
+const float* HJ = ROW(const float, hJ_in, w);
+
+// rows: contact rows by their record's slot, the others must have one Jacobian entry
+int bad = nefc > NR || ncw > hncs;
+if (!bad) {{
+  for (int r = lane; r < NR; r += 32) sMap[r] = -1;
+  for (int q = lane; q < NPAIR; q += 32) {{  // support pair q -> (a, b), a >= b
+    int a = (int)((sqrtf((float)(8 * q + 1)) - 1.f) * 0.5f);
+    if ((a + 1) * (a + 2) / 2 <= q) a++;
+    if (a * (a + 1) / 2 > q) a--;
+    sPair[q] = (unsigned short)(a | (q - a * (a + 1) / 2) << 8);
+  }}
+  __syncwarp();
+  for (int c = lane; c < ncw; c += 32) {{
+    float4 m = META[c];
+    for (int i = 0; i < (int)m.y; i++) sMap[(int)m.x + i] = c;
+  }}
+  __syncwarp();
+  const int* Jnnz = ROW(const int, efc_J_rownnz_in, w);
+  const int* Jadr = ROW(const int, efc_J_rowadr_in, w);
+  const int* Jcol = ROW(const int, efc_J_colind_in, w);
+  const float* Jval = ROW(const float, efc_J_in, w);
+  for (int r = lane; r < nefc; r += 32)
+    if (sMap[r] < 0) {{
+      if (Jnnz[r] != 1) bad = 1;
+      else {{
+        int adr = Jadr[r];
+        sDof[r] = (unsigned char)Jcol[adr];
+        sCoef[r] = Jval[adr];
+      }}
+    }}
+}}
+if (__any_sync(FULL, bad)) {{
+  if (lane == 0) {{ fallback_out.data[w] = 1; any_fallback_out.data[0] = 1; }}
+  return;
+}}
+if (lane == 0) fallback_out.data[w] = 0;
+
+// M (packed) and the inverse trace that scales the termination tests
+float tr = 0.f;
+const float* Mw = ROW(const float, M_in, w);
+for (int e = lane; e < NTRI; e += 32) {{
+  int madr = tri_madr.data[e];
+  float v = 0.f;
+  if (madr != -1) {{
+    if (madr < -1) {{ v = Mw[-2 - madr]; tr += v; }}
+    else v = Mw[madr];
+  }}
+  sM[e] = v;
+}}
+const float scale = 1.f / fmaxf(MINVAL, wsum(tr));
+for (int i = lane; i < NV; i += 32) {{
+  float q = ROW(const float, qacc_warmstart_in, w)[i];
+  if (RUN_QS && (nefc == 0 || !WARMSTART)) q = ROW(const float, qacc_smooth_in, w)[i];
+  sV[V_QACC + i] = q;
+  sV[V_QSM + i] = ROW(const float, qfrc_smooth_in, w)[i];
+}}
+__syncwarp();
+
+auto matvec = [&](int off, int out) {{
+  for (int i = lane; i < NV; i += 32) {{
+    float s = 0.f;
+    for (int j = 0; j < NV; j++) s += sM[j <= i ? TRI(i, j) : TRI(j, i)] * sV[off + j];
+    sV[out + i] = s;
+  }}
+}};
+auto rows_jv = [&](int off) {{  // J v for every row into sJv
+  for (int c = lane; c < ncw; c += 32) {{
+    float4 m = META[c];
+    unsigned long long mk = MASK[c];
+    const float* J = HJ + 3 * c * HK;
+    float un = 0.f, u1 = 0.f, u2 = 0.f;
+    for (int k = 0; mk; k++) {{
+      float v = sV[off + __ffsll(mk) - 1];
+      mk &= mk - 1;
+      un += J[k] * v;
+      u1 += J[HK + k] * v;
+      u2 += J[2 * HK + k] * v;
+    }}
+    int r0 = (int)m.x, nr = (int)m.y;
+    u1 *= m.z;
+    u2 *= m.w;
+    sJv[r0] = un + u1;
+    if (nr > 1) sJv[r0 + 1] = un - u1;
+    if (nr > 2) sJv[r0 + 2] = un + u2;
+    if (nr > 3) sJv[r0 + 3] = un - u2;
+  }}
+  for (int r = lane; r < nefc; r += 32)
+    if (sMap[r] < 0) sJv[r] = sCoef[r] * sV[off + sDof[r]];
+  __syncwarp();
+}};
+
+matvec(V_QACC, V_MA);
+rows_jv(V_QACC);
+const float* AREF = ROW(const float, efc_aref_in, w);
+for (int r = lane; r < nefc; r += 32) {{
+  sJar[r] = sJv[r] - AREF[r];
+  sZ[r] = -1;
+}}
+__syncwarp();
+
+MARK(0);
+const int i0 = lane, i1 = lane + 32;
+int niter = 0, first = 1;
+float id0 = 1.f, id1 = 1.f;
+float improvement = 0.f, alpha = 1.f;
+for (int it = 0; it <= opt_iterations; it++) {{
+  // zones and forces at the current point (forces to sJv), J' f, whether a zone changed
+  int chg = 0;
+  for (int r = lane; r < nefc; r += 32) {{
+    float ds, dd;
+    int z = piece(sJar[r], D[r], FL[r], kind(r), ds, dd);
+    if (z != sZ[r]) chg = 1;
+    sZ[r] = (signed char)z;
+    sJv[r] = -ds;
+  }}
+  const int changed = __any_sync(FULL, chg);
+  for (int i = lane; i < NV; i += 32) sV[V_JTF + i] = 0.f;
+  __syncwarp();
+  // single-entry rows (few active: one at a time on lane 0)
+  for (int t = 0; t < RT && 32 * t < nefc; t++) {{
+    int r = lane + 32 * t;
+    unsigned bits = __ballot_sync(FULL, r < nefc && sMap[r] < 0 && sJv[r] != 0.f);
+    if (lane == 0)
+      while (bits) {{
+        int rr = __ffs(bits) - 1 + 32 * t;
+        bits &= bits - 1;
+        sV[V_JTF + sDof[rr]] += sCoef[rr] * sJv[rr];
+      }}
+  }}
+  __syncwarp();
+  // contacts: gathered per dof over the supports
+  float acc0 = 0.f, acc1 = 0.f;
+  for (int c0 = 0; c0 < ncw; c0 += 32) {{
+    int hc = c0 + lane;
+    unsigned glo = 0, ghi = 0;
+    float g0 = 0.f, g1 = 0.f, g2 = 0.f;
+    if (hc < ncw) {{
+      float4 m = META[hc];
+      int r0 = (int)m.x, nr = (int)m.y;
+      float f0 = sJv[r0], f1 = nr > 1 ? sJv[r0 + 1] : 0.f, f2 = nr > 2 ? sJv[r0 + 2] : 0.f, f3 = nr > 3 ? sJv[r0 + 3] : 0.f;
+      g0 = f0 + f1 + f2 + f3;
+      g1 = m.z * (f0 - f1);
+      g2 = m.w * (f2 - f3);
+      unsigned long long hm = MASK[hc];
+      glo = (unsigned)hm;
+      ghi = (unsigned)(hm >> 32);
+    }}
+    int nblk = min(32, ncw - c0);
+    for (int i = 0; i < nblk; i++) {{
+      unsigned lo = __shfl_sync(FULL, glo, i);
+      float h0 = __shfl_sync(FULL, g0, i), h1 = __shfl_sync(FULL, g1, i), h2 = __shfl_sync(FULL, g2, i);
+      if ((lo >> lane) & 1u) {{
+        const float* J = HJ + (c0 + i) * 3 * HK + __popc(lo & ((1u << lane) - 1u));
+        acc0 += h0 * J[0] + h1 * J[HK] + h2 * J[2 * HK];
+      }}
+    }}
+#if NV > 32
+    for (unsigned hb = __ballot_sync(FULL, ghi != 0u); hb; hb &= hb - 1) {{
+      int i = __ffs(hb) - 1;
+      unsigned lo = __shfl_sync(FULL, glo, i), hi = __shfl_sync(FULL, ghi, i);
+      float h0 = __shfl_sync(FULL, g0, i), h1 = __shfl_sync(FULL, g1, i), h2 = __shfl_sync(FULL, g2, i);
+      if ((hi >> lane) & 1u) {{
+        const float* J = HJ + (c0 + i) * 3 * HK + __popc(lo) + __popc(hi & ((1u << lane) - 1u));
+        acc1 += h0 * J[0] + h1 * J[HK] + h2 * J[2 * HK];
+      }}
+    }}
+#endif
+  }}
+  float gd = 0.f;
+  if (i0 < NV) {{
+    float jtf = sV[V_JTF + i0] + acc0;
+    sV[V_JTF + i0] = jtf;
+    float g = sV[V_MA + i0] - sV[V_QSM + i0] - jtf;
+    sV[V_GRAD + i0] = g;
+    gd += g * g;
+  }}
+  if (i1 < NV) {{
+    float jtf = sV[V_JTF + i1] + acc1;
+    sV[V_JTF + i1] = jtf;
+    float g = sV[V_MA + i1] - sV[V_QSM + i1] - jtf;
+    sV[V_GRAD + i1] = g;
+    gd += g * g;
+  }}
+  const float grad_dot = wsum(gd);
+  MARK(1);
+  if (opt_iterations == 0) break;
+  if (!first) {{
+    niter++;
+    if (alpha == 0.f) break;
+    if (improvement > 0.f && scale * improvement < tol) break;
+    if (scale * sqrtf(grad_dot) < tol) break;
+    if (niter >= opt_iterations) break;
+  }}
+
+  float x0, x1;
+  if (changed || first) {{
+#if PROF
+    if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + 8] += 1;
+#endif
+    // H = M + the quadratic rows: single-entry rows on the diagonal, contacts per support group
+    for (int e = lane; e < NTRI; e += 32) sL[e] = sM[e];
+    __syncwarp();
+    for (int t = 0; t < RT && 32 * t < nefc; t++) {{
+      int r = lane + 32 * t;
+      unsigned bits = __ballot_sync(FULL, r < nefc && sMap[r] < 0 && sZ[r] == S_QUAD);
+      if (lane == 0)
+        while (bits) {{
+          int rr = __ffs(bits) - 1 + 32 * t;
+          bits &= bits - 1;
+          float cf = sCoef[rr];
+          int de = TRI(sDof[rr], sDof[rr]);
+          sL[de] += D[rr] * cf * cf;
+        }}
+    }}
+    __syncwarp();
+    for (int hc0 = 0; hc0 < ncw; hc0 += 32) {{
+      int hc = hc0 + lane;
+      float k0 = 0.f, k1 = 0.f, k2 = 0.f, k3 = 0.f, k4 = 0.f;
+      unsigned long long hm = 0ull;
+      if (hc < ncw) {{
+        float4 m = META[hc];
+        int r0 = (int)m.x, nr = (int)m.y;
+        float d0 = sZ[r0] == S_QUAD ? D[r0] : 0.f;
+        float d1 = nr > 1 && sZ[r0 + 1] == S_QUAD ? D[r0 + 1] : 0.f;
+        float d2 = nr > 2 && sZ[r0 + 2] == S_QUAD ? D[r0 + 2] : 0.f;
+        float d3 = nr > 3 && sZ[r0 + 3] == S_QUAD ? D[r0 + 3] : 0.f;
+        k0 = d0 + d1 + d2 + d3;
+        k1 = m.z * (d0 - d1);
+        k2 = m.z * m.z * (d0 + d1);
+        k3 = m.w * (d2 - d3);
+        k4 = m.w * m.w * (d2 + d3);
+        hm = MASK[hc];
+      }}
+      bool hact = k0 != 0.f;
+      unsigned grp = __match_any_sync(FULL, hact ? hm : ~0ull - (unsigned long long)lane);
+      for (unsigned lead = __ballot_sync(FULL, hact && __ffs(grp) - 1 == lane); lead; lead &= lead - 1) {{
+        int hgl = __ffs(lead) - 1;
+        unsigned gm = __shfl_sync(FULL, grp, hgl);
+        unsigned long long mk = (unsigned long long)__shfl_sync(FULL, (unsigned)(hm >> 32), hgl) << 32 |
+                                __shfl_sync(FULL, (unsigned)hm, hgl);
+        int nsup = __popcll(mk), npairs = nsup * (nsup + 1) / 2;
+        for (int dd = lane; dd < NV; dd += 32)  // the support's dofs, ascending
+          if ((mk >> dd) & 1ull) sGd[__popcll(mk & ((1ull << dd) - 1ull))] = (unsigned char)dd;
+        float hv[HPAIRS];
+#pragma unroll
+        for (int jj = 0; jj < HPAIRS; jj++) hv[jj] = 0.f;
+        for (; gm; gm &= gm - 1) {{
+          int ci = __ffs(gm) - 1;
+          float q0 = __shfl_sync(FULL, k0, ci), q1 = __shfl_sync(FULL, k1, ci), q2 = __shfl_sync(FULL, k2, ci);
+          float q3 = __shfl_sync(FULL, k3, ci), q4 = __shfl_sync(FULL, k4, ci);
+          const float* J = HJ + (hc0 + ci) * 3 * HK;
+          __syncwarp();
+          for (int k = lane; k < nsup; k += 32) {{  // the member's J and G = C J
+            float jn = J[k], j1 = J[HK + k], j2 = J[2 * HK + k];
+            sGJ[k] = jn;
+            sGJ[HK + k] = j1;
+            sGJ[2 * HK + k] = j2;
+            sGJ[3 * HK + k] = q0 * jn + q1 * j1 + q3 * j2;
+            sGJ[4 * HK + k] = q1 * jn + q2 * j1;
+            sGJ[5 * HK + k] = q3 * jn + q4 * j2;
+          }}
+          __syncwarp();
+#pragma unroll
+          for (int jj = 0; jj < HPAIRS; jj++) {{
+            int q = lane + 32 * jj;
+            if (q < npairs) {{
+              int pp = sPair[q], pa = pp & 255, pb = pp >> 8;
+              hv[jj] += sGJ[pa] * sGJ[3 * HK + pb] + sGJ[HK + pa] * sGJ[4 * HK + pb] + sGJ[2 * HK + pa] * sGJ[5 * HK + pb];
+            }}
+          }}
+        }}
+#pragma unroll
+        for (int jj = 0; jj < HPAIRS; jj++) {{
+          int q = lane + 32 * jj;
+          if (q < npairs) {{
+            int pp = sPair[q];
+            int he = TRI(sGd[pp & 255], sGd[pp >> 8]);
+            sL[he] += hv[jj];
+          }}
+        }}
+        __syncwarp();
+      }}
+    }}
+    MARK(2);
+    // factorization in registers (lane r: row r < NH, shifted left one entry per step; the NT tail rows
+    // transposed, their own block on every lane; column k broadcast through sbx), with the forward solve
+    float win[NH];
+#pragma unroll
+    for (int m = 0; m < NH; m++) win[m] = m <= lane && lane < NH ? sL[TRI(lane, m)] : 0.f;
+    float T[NT1], TB[NTB1], bt[NT1];
+#pragma unroll
+    for (int tt = 0; tt < NT; tt++) {{
+      T[tt] = lane < NH ? sL[TRI(NH + tt, lane)] : 0.f;
+      bt[tt] = sV[V_GRAD + NH + tt];
+#pragma unroll
+      for (int tu = 0; tu <= tt; tu++) TB[TRI(tt, tu)] = sL[TRI(NH + tt, NH + tu)];
+    }}
+    float y = lane < NH ? sV[V_GRAD + lane] : 0.f;
+    __syncwarp();
+    float dn = win[0];
+    for (int k = 0; k < NH; k++) {{
+      const int bo = (k & 1) * (HS + 32);
+      float dkk = fmaxf(__shfl_sync(FULL, dn, k), MINVAL);
+      float inv = 1.f / sqrtf(dkk);
+      float l = 0.f;
+      if (lane > k && lane < NH) {{
+        l = win[0] * inv;
+        sL[TRI(lane, k)] = l;
+        sbx[bo + HS + lane - k - 1] = l;
+      }}
+      if (lane == k) {{
+        id0 = inv;
+        y *= inv;
+        sbx[bo + NT] = y;
+#pragma unroll
+        for (int tt = 0; tt < NT; tt++) {{
+          float lt = T[tt] * inv;
+          T[tt] = lt;
+          sL[TRI(NH + tt, k)] = lt;
+          sbx[bo + tt] = lt;
+        }}
+      }}
+#if NH > 1
+      dn = win[1] - l * l;
+#endif
+      __syncwarp();
+      float hdr[HS];
+#pragma unroll
+      for (int hv = 0; hv < HV; hv++) {{
+        float4 c4 = *reinterpret_cast<const float4*>(&sbx[bo + 4 * hv]);
+        hdr[4 * hv] = c4.x; hdr[4 * hv + 1] = c4.y; hdr[4 * hv + 2] = c4.z; hdr[4 * hv + 3] = c4.w;
+      }}
+      float yk = hdr[NT];
+      y -= l * yk;
+#pragma unroll
+      for (int tt = 0; tt < NT; tt++) {{
+        T[tt] -= hdr[tt] * l;
+        bt[tt] -= hdr[tt] * yk;
+#pragma unroll
+        for (int tu = 0; tu <= tt; tu++) TB[TRI(tt, tu)] -= hdr[tt] * hdr[tu];
+      }}
+#pragma unroll
+      for (int grp = 0; grp < (NH + 2) / 4; grp++) {{
+        float4 c = *reinterpret_cast<const float4*>(&sbx[bo + HS + 4 * grp]);
+        float cc[4] = {{c.x, c.y, c.z, c.w}};
+#pragma unroll
+        for (int jj = 0; jj < 4; jj++)
+          if (4 * grp + jj < NH - 1) win[4 * grp + jj] = win[4 * grp + jj + 1] - l * cc[jj];
+      }}
+      win[NH - 1] = 0.f;
+    }}
+    // the tail block (every lane), forward and backward
+    float xt[NT1];
+#pragma unroll
+    for (int tt = 0; tt < NT; tt++) {{
+      float isq = 1.f / sqrtf(fmaxf(TB[TRI(tt, tt)], MINVAL));
+      if (lane == tt) id1 = isq;
+#pragma unroll
+      for (int tv = tt + 1; tv < NT; tv++) {{
+        float lv = TB[TRI(tv, tt)] * isq;
+        TB[TRI(tv, tt)] = lv;
+        if (lane == 0) sL[TRI(NH + tv, NH + tt)] = lv;
+      }}
+#pragma unroll
+      for (int tv = tt + 1; tv < NT; tv++)
+#pragma unroll
+        for (int tu = tt + 1; tu <= tv; tu++) TB[TRI(tv, tu)] -= TB[TRI(tv, tt)] * TB[TRI(tu, tt)];
+      float yt = bt[tt];
+#pragma unroll
+      for (int tu = 0; tu < tt; tu++) yt -= TB[TRI(tt, tu)] * xt[tu];
+      xt[tt] = yt * isq;
+      bt[tt] = isq;
+    }}
+#pragma unroll
+    for (int ttb = 0; ttb < NT; ttb++) {{
+      int tt = NT - 1 - ttb;
+      float xv = xt[tt];
+#pragma unroll
+      for (int tv = tt + 1; tv < NT; tv++) xv -= TB[TRI(tv, tt)] * xt[tv];
+      xt[tt] = xv * bt[tt];
+    }}
+#pragma unroll
+    for (int tt = 0; tt < NT; tt++) y -= T[tt] * xt[tt];
+    __syncwarp();
+    for (int kb = NH - 1; kb >= 0; kb--) {{
+      float xk = __shfl_sync(FULL, y * id0, kb);
+      if (lane == kb) y = xk;
+      else if (lane < kb) y -= sL[TRI(kb, lane)] * xk;
+    }}
+    x0 = lane < NH ? y : 0.f;
+    x1 = 0.f;
+#pragma unroll
+    for (int tt = 0; tt < NT; tt++)
+      if (lane == tt) x1 = xt[tt];
+    __syncwarp();
+    MARK(3);
+  }} else {{
+    // unchanged zones: the same H, reuse its factor
+    x0 = i0 < NV ? sV[V_GRAD + i0] : 0.f;
+    x1 = i1 < NV ? sV[V_GRAD + i1] : 0.f;
+    for (int k = 0; k < NV; k++) {{
+      float xk = k < 32 ? __shfl_sync(FULL, x0 * id0, k) : __shfl_sync(FULL, x1 * id1, k - 32);
+      if (i0 > k && i0 < NV) x0 -= sL[TRI(i0, k)] * xk;
+      if (i1 > k && i1 < NV) x1 -= sL[TRI(i1, k)] * xk;
+      if (i0 == k) x0 = xk;
+      if (i1 == k) x1 = xk;
+    }}
+    for (int kb = NV - 1; kb >= 0; kb--) {{
+      float xk = kb < 32 ? __shfl_sync(FULL, x0 * id0, kb) : __shfl_sync(FULL, x1 * id1, kb - 32);
+      if (i0 < kb) x0 -= sL[TRI(kb, i0)] * xk;
+      if (i1 < kb) x1 -= sL[TRI(kb, i1)] * xk;
+      if (i0 == kb) x0 = xk;
+      if (i1 == kb) x1 = xk;
+    }}
+    MARK(3);
+  }}
+  float dec = 0.f;
+  if (i0 < NV) {{ sV[V_P + i0] = -x0; dec += sV[V_GRAD + i0] * x0; }}
+  if (i1 < NV) {{ sV[V_P + i1] = -x1; dec += sV[V_GRAD + i1] * x1; }}
+  const float decrement = wsum(dec);
+  MARK(4);
+  if (!first && scale * 0.5f * decrement < tol) break;
+  first = 0;
+  __syncwarp();
+
+  // line search setup: M p, J p, the quadratic terms along p
+  matvec(V_P, V_MP);
+  rows_jv(V_P);
+  float lg1 = 0.f, lg2 = 0.f;
+  for (int i = lane; i < NV; i += 32) {{
+    float p = sV[V_P + i];
+    lg1 += p * (sV[V_MA + i] - sV[V_QSM + i]);
+    lg2 += 0.5f * p * sV[V_MP + i];
+  }}
+  float rx[RT], rj[RT], rD[RT];
+#pragma unroll
+  for (int t = 0; t < RT; t++) {{
+    int r = lane + 32 * t;
+    rx[t] = rj[t] = rD[t] = 0.f;
+    if (r < nefc) {{
+      rx[t] = sJar[r];
+      rj[t] = sJv[r];
+      rD[t] = D[r];
+      if (r < ne) {{  // equality rows: always quadratic, part of the Gauss term
+        float jvD = rj[t] * rD[t];
+        lg1 += jvD * rx[t];
+        lg2 += 0.5f * rj[t] * jvD;
+      }}
+    }}
+  }}
+  const float qa1 = wsum(lg1), qa2 = wsum(lg2);
+  MARK(5);
+  // exact line search: 1-D Newton with bisection fallback on the bracket, stopping when a Newton step
+  // kept every row on its piece
+  float alpha_ls = 0.f, a_lo = 0.f, a_hi = 1.0e30f, d0 = 0.f;
+  int zprev = 0, newton = 0;
+  for (int k = 0; k <= LS_MAX; k++) {{
+    float fd = 0.f, fdd = 0.f;
+    int z = 0;
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      int r = lane + 32 * t;
+      if (r >= ne && r < nefc) {{
+        float ds, dd;
+        int s = piece(rx[t] + alpha_ls * rj[t], rD[t], FL[r], kind(r), ds, dd);
+        z |= s << (3 * t);
+        fd += ds * rj[t];
+        fdd += dd * rj[t] * rj[t];
+      }}
+    }}
+    if (__all_sync(FULL, newton && z == zprev)) break;
+    if (k == LS_MAX) break;
+    fd = wsum(fd) + qa1 + 2.f * qa2 * alpha_ls;
+    fdd = wsum(fdd) + 2.f * qa2;
+    if (k == 0) {{
+      d0 = fd;
+      if (d0 >= 0.f) break;
+    }}
+    if (fabsf(fd) <= 1.0e-7f * fabsf(d0)) break;
+    if (fd < 0.f) a_lo = alpha_ls;
+    else a_hi = alpha_ls;
+    float nx = alpha_ls - fd / fmaxf(fdd, MINVAL);
+    newton = nx > a_lo && nx < a_hi;
+    if (!newton) nx = a_hi < 1.0e29f ? 0.5f * (a_lo + a_hi) : 2.f * fmaxf(alpha_ls, 1.0e-6f);
+    zprev = z;
+    alpha_ls = nx;
+  }}
+  MARK(6);
+  float dc = 0.f;
+#pragma unroll
+  for (int t = 0; t < RT; t++) {{
+    int r = lane + 32 * t;
+    if (r >= ne && r < nefc) {{
+      float fl = FL[r];
+      int kr = kind(r);
+      dc += cost(rx[t] + alpha_ls * rj[t], rD[t], fl, kr) - cost(rx[t], rD[t], fl, kr);
+    }}
+  }}
+  improvement = -(wsum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls);
+  alpha = alpha_ls;
+  if (improvement <= 0.f) {{
+    alpha = 0.f;
+    improvement = 0.f;
+  }}
+  for (int i = lane; i < NV; i += 32) {{
+    sV[V_QACC + i] += alpha * sV[V_P + i];
+    sV[V_MA + i] += alpha * sV[V_MP + i];
+  }}
+#pragma unroll
+  for (int t = 0; t < RT; t++) {{
+    int r = lane + 32 * t;
+    if (r < nefc) sJar[r] = rx[t] + alpha * rj[t];
+  }}
+  __syncwarp();
+  MARK(7);
+}}
+
+// outputs
+for (int i = lane; i < NV; i += 32) {{
+  ROW(float, qacc_out, w)[i] = sV[V_QACC + i];
+  ROW(float, efc_Ma_out, w)[i] = sV[V_MA + i];
+  ROW(float, qfrc_constraint_out, w)[i] = sV[V_JTF + i];
+}}
+int* ST = ROW(int, efc_state_out, w);
+float* FO = ROW(float, efc_force_out, w);
+for (int r = lane; r < nefc; r += 32) {{
+  float ds, dd;
+  ST[r] = piece(sJar[r], D[r], FL[r], kind(r), ds, dd);
+  FO[r] = -ds;
+}}
+if (lane == 0) solver_niter_out.data[w] = niter;
+#if PROF
+if (lane == 0) {{
+  prof_out.data[(size_t)w * prof_out.shape[1] + 9] = clock64() - t_start;
+  prof_out.data[(size_t)w * prof_out.shape[1] + 10] = nefc;
+  prof_out.data[(size_t)w * prof_out.shape[1] + 11] = niter;
+}}
+#endif
+"""
+
+
+@cache_kernel
+def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, run_qacc_smooth: bool, prof: bool = False):
+  npair = hk * (hk + 1) // 2
+  nh = min(nv, 32)
+  nt = nv - nh
+  hv = (nt + 1 + 3) // 4
+  src = _SRC.format(
+    NH=nh,
+    NT=nt,
+    NT1=max(nt, 1),
+    NTB1=max(nt * (nt + 1) // 2, 1),
+    HV=hv,
+    HS=4 * hv,
+    PROF=int(prof),
+    NV=nv,
+    NTRI=nv * (nv + 1) // 2,
+    NR=nr,
+    RT=nr // 32,
+    HK=hk,
+    NPAIR=npair,
+    HPAIRS=(npair + 31) // 32,
+    NJ=njmax,
+    HJW=ncs * 3 * hk,
+    LS_MAX=_LS_MAX,
+    WARMSTART=int(warmstart),
+    RUN_QS=int(run_qacc_smooth),
+    MINVAL=repr(float(types.MJ_MINVAL)),
+    S_QUAD=int(types.ConstraintState.QUADRATIC.value),
+    S_SAT=int(types.ConstraintState.SATISFIED.value),
+    S_LNEG=int(types.ConstraintState.LINEARNEG.value),
+    S_LPOS=int(types.ConstraintState.LINEARPOS.value),
+  )
+
+  @wp.func_native(src)
+  def solve_world(
+    wid: int,
+    opt_tolerance: wp.array[float],
+    opt_iterations: int,
+    tri_madr: wp.array[int],
+    M_in: wp.array2d[float],
+    ne_in: wp.array[int],
+    nf_in: wp.array[int],
+    nefc_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_aref_in: wp.array2d[float],
+    efc_frictionloss_in: wp.array2d[float],
+    hcount_in: wp.array[int],
+    hmeta_in: wp.array2d[wp.vec4],
+    hmask_in: wp.array2d[wp.uint64],
+    hJ_in: wp.array2d[float],
+    hncs: int,
+    qfrc_smooth_in: wp.array2d[float],
+    qacc_warmstart_in: wp.array2d[float],
+    qacc_smooth_in: wp.array2d[float],
+    qacc_out: wp.array2d[float],
+    efc_Ma_out: wp.array2d[float],
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    qfrc_constraint_out: wp.array2d[float],
+    solver_niter_out: wp.array[int],
+    fallback_out: wp.array[int],
+    any_fallback_out: wp.array[int],
+    order_in: wp.array[int],
+    prof_out: wp.array2d[wp.int64],
+  ): ...
+
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"fast_math": True},
+    cuda_max_registers=_MAXREG or None,
+  )
+  def kernel(
+    opt_tolerance: wp.array[float],
+    opt_iterations: int,
+    tri_madr: wp.array[int],
+    M_in: wp.array2d[float],
+    ne_in: wp.array[int],
+    nf_in: wp.array[int],
+    nefc_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_aref_in: wp.array2d[float],
+    efc_frictionloss_in: wp.array2d[float],
+    hcount_in: wp.array[int],
+    hmeta_in: wp.array2d[wp.vec4],
+    hmask_in: wp.array2d[wp.uint64],
+    hJ_in: wp.array2d[float],
+    hncs: int,
+    qfrc_smooth_in: wp.array2d[float],
+    qacc_warmstart_in: wp.array2d[float],
+    qacc_smooth_in: wp.array2d[float],
+    qacc_out: wp.array2d[float],
+    efc_Ma_out: wp.array2d[float],
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    qfrc_constraint_out: wp.array2d[float],
+    solver_niter_out: wp.array[int],
+    fallback_out: wp.array[int],
+    any_fallback_out: wp.array[int],
+    order_in: wp.array[int],
+    prof_out: wp.array2d[wp.int64],
+  ):
+    wid, lane = wp.tid()
+    solve_world(
+      wid,
+      opt_tolerance,
+      opt_iterations,
+      tri_madr,
+      M_in,
+      ne_in,
+      nf_in,
+      nefc_in,
+      efc_J_rownnz_in,
+      efc_J_rowadr_in,
+      efc_J_colind_in,
+      efc_J_in,
+      efc_D_in,
+      efc_aref_in,
+      efc_frictionloss_in,
+      hcount_in,
+      hmeta_in,
+      hmask_in,
+      hJ_in,
+      hncs,
+      qfrc_smooth_in,
+      qacc_warmstart_in,
+      qacc_smooth_in,
+      qacc_out,
+      efc_Ma_out,
+      efc_force_out,
+      efc_state_out,
+      qfrc_constraint_out,
+      solver_niter_out,
+      fallback_out,
+      any_fallback_out,
+      order_in,
+      prof_out,
+    )
+
+  return kernel
+
+
+def launch(
+  m: types.Model,
+  d: types.Data,
+  nr: int,
+  hk: int,
+  ncs: int,
+  warmstart: bool,
+  run_qacc_smooth: bool,
+  hand,
+  slots,
+  fallback,
+  any_fallback,
+  order,
+  prof=None,
+):
+  wp.launch_tiled(
+    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None),
+    dim=d.nworld,
+    inputs=[
+      m.opt.tolerance,
+      m.opt.iterations,
+      m._tri_madr,
+      d.M,
+      d.ne,
+      d.nf,
+      d.nefc,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.frictionloss,
+      *hand,
+      slots,
+      d.qfrc_smooth,
+      d.qacc_warmstart,
+      d.qacc_smooth,
+    ],
+    outputs=[
+      d.qacc,
+      d.efc.Ma,
+      d.efc.force,
+      d.efc.state,
+      d.qfrc_constraint,
+      d.solver_niter,
+      fallback,
+      any_fallback,
+      order,
+      prof,
+    ],
+    block_dim=32,
+  )
