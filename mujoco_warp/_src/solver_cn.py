@@ -31,6 +31,8 @@ _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "0"))
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
 # the support pair table: 0 shared memory, 1 constant memory (divergent reads: slow), 2 per-lane registers
 _CPAIR = int(os.environ.get("MJW_CN_CPAIR", "0"))
+# the assembly's pairs in sets of 3 sharing a column b (NablaEngine's layout): G_b once per set, J rows staged only
+_HSET = os.environ.get("MJW_CN_HSET", "1") == "1"
 _LS_MAX = 40
 
 _SRC = r"""
@@ -41,6 +43,9 @@ _SRC = r"""
 #define MARK(ph) do {{}} while (0)
 #endif
 #define MGLOBAL {MGLOBAL}
+#define HSET {HSET}
+#define NSET {NSET}
+#define HSLOT {HSLOT}
 #define CPAIR {CPAIR}
 #define NV {NV}
 #define NH {NH}
@@ -86,7 +91,8 @@ __shared__ float sM[NTRI];
 #endif
 __shared__ float sL[NTRI], sV[6 * NV], sJar[NR], sJv[NR];
 // the assembly's staging (sGJ) and the factorization's column broadcast (sbx) never live together
-__shared__ __align__(16) float sGJbx[(6 * HK > 2 * (HS + 32)) ? 6 * HK : 2 * (HS + 32)];
+#define NGJ ((HSET ? 3 : 6) * HK)
+__shared__ __align__(16) float sGJbx[(NGJ > 2 * (HS + 32)) ? NGJ : 2 * (HS + 32)];
 #define sGJ sGJbx
 #define sbx sGJbx
 // sMap: the contact slot (>= 0), or a single-entry row: -1 - dof (entry +1), -65 - dof (entry -1)
@@ -258,6 +264,12 @@ for (int r = lane; r < nefc; r += 32) {{
 __syncwarp();
 
 MARK(0);
+#if HSET
+static __constant__ unsigned int cHset[NSET] = {{{HSETS}}};  // a0 | a1 << 8 | a2 << 16 | b << 24 (255: none)
+unsigned int rSet[HSLOT];
+#pragma unroll
+for (int s = 0; s < HSLOT; s++) rSet[s] = lane + 32 * s < NSET ? cHset[lane + 32 * s] : 0xffffffffu;
+#endif
 #if CPAIR == 2
 unsigned short rPair[HPAIRS];  // this lane's support pairs q = lane + 32 jj -> (a, b), a >= b
 #pragma unroll
@@ -415,9 +427,15 @@ for (int it = 0; it <= opt_iterations; it++) {{
         int nsup = __popcll(mk), npairs = nsup * (nsup + 1) / 2;
         for (int dd = lane; dd < NV; dd += 32)  // the support's dofs, ascending
           if ((mk >> dd) & 1ull) sGd[__popcll(mk & ((1ull << dd) - 1ull))] = (unsigned char)dd;
+#if HSET
+        float hs[3 * HSLOT];
+#pragma unroll
+        for (int jj = 0; jj < 3 * HSLOT; jj++) hs[jj] = 0.f;
+#else
         float hv[HPAIRS];
 #pragma unroll
         for (int jj = 0; jj < HPAIRS; jj++) hv[jj] = 0.f;
+#endif
         // the member's J rows: lane k < 32 holds entry k, loaded one member ahead (hides the L2 latency
         // behind the previous member's pairs); entries past 32 load in place
         float pjn = 0.f, pj1 = 0.f, pj2 = 0.f;
@@ -434,7 +452,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
           float q3 = __shfl_sync(FULL, k3, ci), q4 = __shfl_sync(FULL, k4, ci);
           const float* J = HJ + (hc0 + ci) * 3 * HK;
           __syncwarp();
-          for (int k = lane; k < nsup; k += 32) {{  // the member's J and G = C J
+          for (int k = lane; k < nsup; k += 32) {{  // the member's J (and G = C J for the pair layout)
             float jn = pjn, j1 = pj1, j2 = pj2;
             if (k >= 32) {{
               jn = J[k];
@@ -444,9 +462,11 @@ for (int it = 0; it <= opt_iterations; it++) {{
             sGJ[k] = jn;
             sGJ[HK + k] = j1;
             sGJ[2 * HK + k] = j2;
+#if !HSET
             sGJ[3 * HK + k] = q0 * jn + q1 * j1 + q3 * j2;
             sGJ[4 * HK + k] = q1 * jn + q2 * j1;
             sGJ[5 * HK + k] = q3 * jn + q4 * j2;
+#endif
           }}
           __syncwarp();
           if (gm && lane < nsup) {{  // the next member's entries
@@ -455,6 +475,21 @@ for (int it = 0; it <= opt_iterations; it++) {{
             pj1 = Jn[HK + lane];
             pj2 = Jn[2 * HK + lane];
           }}
+#if HSET
+#pragma unroll
+          for (int s = 0; s < HSLOT; s++) {{
+            int b = rSet[s] >> 24;
+            if (b < nsup) {{
+              float jb0 = sGJ[b], jb1 = sGJ[HK + b], jb2 = sGJ[2 * HK + b];
+              float g0 = q0 * jb0 + q1 * jb1 + q3 * jb2, g1 = q1 * jb0 + q2 * jb1, g2 = q3 * jb0 + q4 * jb2;
+#pragma unroll
+              for (int t = 0; t < 3; t++) {{
+                int a = (rSet[s] >> (8 * t)) & 255;
+                if (a < nsup) hs[3 * s + t] += sGJ[a] * g0 + sGJ[HK + a] * g1 + sGJ[2 * HK + a] * g2;
+              }}
+            }}
+          }}
+#else
 #pragma unroll
           for (int jj = 0; jj < HPAIRS; jj++) {{
             int q = lane + 32 * jj;
@@ -463,7 +498,21 @@ for (int it = 0; it <= opt_iterations; it++) {{
               hv[jj] += sGJ[pa] * sGJ[3 * HK + pb] + sGJ[HK + pa] * sGJ[4 * HK + pb] + sGJ[2 * HK + pa] * sGJ[5 * HK + pb];
             }}
           }}
+#endif
         }}
+#if HSET
+#pragma unroll
+        for (int s = 0; s < HSLOT; s++) {{
+          int b = rSet[s] >> 24;
+          if (b < nsup) {{
+#pragma unroll
+            for (int t = 0; t < 3; t++) {{
+              int a = (rSet[s] >> (8 * t)) & 255;
+              if (a < nsup) sL[TRI(sGd[a], sGd[b])] += hs[3 * s + t];
+            }}
+          }}
+        }}
+#else
 #pragma unroll
         for (int jj = 0; jj < HPAIRS; jj++) {{
           int q = lane + 32 * jj;
@@ -473,6 +522,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
             sL[he] += hv[jj];
           }}
         }}
+#endif
         __syncwarp();
       }}
     }}
@@ -741,8 +791,19 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
   nt = nv - nh
   hv = (nt + 1 + 3) // 4
   pairs = [a | (b << 8) for a in range(hk) for b in range(a + 1)]
+  sets = []  # (a0, a1, a2, b): rows a >= b of column b in threes (255: none)
+  for b in range(hk):
+    rows = list(range(b, hk))
+    for i in range(0, len(rows), 3):
+      chunk = (rows[i : i + 3] + [255, 255])[:3]
+      sets.append(chunk[0] | chunk[1] << 8 | chunk[2] << 16 | b << 24)
+  hslot = (len(sets) + 31) // 32
   src = _SRC.format(
     MGLOBAL=int(_MGLOBAL),
+    HSET=int(_HSET),
+    NSET=len(sets),
+    HSLOT=hslot,
+    HSETS=", ".join(f"{x}u" for x in sets),
     CPAIR=int(_CPAIR),
     PAIRS=", ".join(map(str, pairs)),
     NH=nh,
