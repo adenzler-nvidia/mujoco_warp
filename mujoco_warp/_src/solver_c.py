@@ -72,6 +72,7 @@ _HCHUNK = int(os.environ.get("MJW_C_HCHUNK", "1"))  # group members staged toget
 _COPY_UNROLL = os.environ.get("MJW_C_COPY_UNROLL", "1") == "1"
 # the Hessian assembly inlined (MJW_C_HESS_INLINE=0: a separate function)
 _LINEINFO = os.environ.get("MJW_C_LINEINFO") == "1"
+_OPQ = set(os.environ.get("MJW_C_OPQ", "top,ls,out").split(","))  # where w is made opaque (no hoisted addresses)
 _NCSH = int(os.environ.get("MJW_C_NCSH", "0"))  # contact records cached in shared memory per world
 _FACTOR_INLINE = False if os.environ.get("MJW_C_FACTOR_INLINE") == "0" else None
 _HESS_INLINE = False if os.environ.get("MJW_C_HESS_INLINE") == "0" else None
@@ -82,6 +83,10 @@ _P_TOTAL = 9
 _P_NEFC = 10
 _P_NITER = 11
 NPROF = 16  # 12..15: assembly sub-phases (M copy, single-entry rows, contact coefficients, groups)
+
+
+@wp.func_native('int r; asm volatile("mov.b32 %0, %1;" : "=r"(r) : "r"(x)); return r;')
+def _opq(x: int) -> int: ...
 
 
 @cache_kernel
@@ -772,6 +777,11 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     i0 = lane
     i1 = lane + 32
     for it in range(opt_iterations + 1):
+      if wp.static("top" in _OPQ):
+        w = _opq(w)
+      if wp.static("lane" in _OPQ):
+        lane = _opq(lane)
+        nefc = _opq(nefc)
       # zones and forces at the current point (forces to sJv), J' f, whether a zone changed
       chg = int(0)
       for r in range(lane, nefc, 32):
@@ -891,11 +901,17 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
         if wp.static(PROF):
           if lane == 0:
             prof_out[w, _P_FACTORS] = prof_out[w, _P_FACTORS] + wp.int64(1)
-        hessian(Mg, lane, w, nefc, ncw, efc_D_in, hmeta_in, hmask_in, hJ_in, prof_out)
+        if wp.static("hess" in _OPQ):
+          hessian(Mg, _opq(lane), _opq(w), _opq(nefc), _opq(ncw), efc_D_in, hmeta_in, hmask_in, hJ_in, prof_out)
+        else:
+          hessian(Mg, lane, w, nefc, ncw, efc_D_in, hmeta_in, hmask_in, hJ_in, prof_out)
         t0 = mark(prof_out, w, lane, 2, t0)
         fs = wp.vec4(0.0, 0.0, 1.0, 1.0)
         if wp.static("factor" not in STUB):
-          fs = factor_solve(lane, nh)
+          if wp.static("fac" in _OPQ):
+            fs = factor_solve(_opq(lane), _opq(nh))
+          else:
+            fs = factor_solve(lane, nh)
         x0 = fs[0]
         x1 = fs[1]
         id0 = fs[2]
@@ -954,6 +970,14 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
       _syncwarp()
 
       t0 = mark(prof_out, w, lane, 4, t0)
+      if wp.static("ls" in _OPQ):
+        w = _opq(w)
+      if wp.static("lsl" in _OPQ):
+        lane = _opq(lane)
+        nefc = _opq(nefc)
+        ne = _opq(ne)
+        nf = _opq(nf)
+        ncw = _opq(ncw)
       # line search setup: M p, J p, the quadratic terms along p
       matvec(Mg, w, lane, nv, V_P, V_MP)
       if wp.static("rowsjv" not in STUB):
@@ -1051,6 +1075,8 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
       t0 = mark(prof_out, w, lane, 7, t0)
 
     # outputs
+    if wp.static("out" in _OPQ):
+      w = _opq(w)
     for i in range(lane, NV, 32):
       qacc_out[w, i] = sV(0, V_QACC + i, 0.0)
       efc_Ma_out[w, i] = sV(0, V_MA + i, 0.0)
