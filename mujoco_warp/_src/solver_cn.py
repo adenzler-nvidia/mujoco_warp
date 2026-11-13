@@ -27,6 +27,9 @@ from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "0"))
+# M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
+_MGLOBAL = os.environ.get("MJW_CN_MGLOBAL", "1") == "1"
+_CPAIR = os.environ.get("MJW_CN_CPAIR", "1") == "1"  # the support pair table in constant memory
 _LS_MAX = 40
 
 _SRC = r"""
@@ -36,6 +39,8 @@ _SRC = r"""
 #else
 #define MARK(ph) do {{}} while (0)
 #endif
+#define MGLOBAL {MGLOBAL}
+#define CPAIR {CPAIR}
 #define NV {NV}
 #define NH {NH}
 #define NT {NT}
@@ -67,13 +72,23 @@ _SRC = r"""
 #define V_MP (5 * NV)
 #define V_JTF (5 * NV)
 #define FULL 0xffffffffu
+#if CPAIR
+#define sPair cPair
+#endif
 #define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
 #define ROW(T, a, i) ((T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 
-__shared__ float sM[NTRI], sL[NTRI], sV[6 * NV], sJar[NR], sJv[NR], sCoef[NR], sGJ[6 * HK];
+#if MGLOBAL
+#define sM Mrow
+#else
+__shared__ float sM[NTRI];
+#endif
+__shared__ float sL[NTRI], sV[6 * NV], sJar[NR], sJv[NR], sCoef[NR], sGJ[6 * HK];
 __shared__ signed char sZ[NR], sMap[NR];
 __shared__ unsigned char sDof[NR], sGd[HK];
+#if !CPAIR
 __shared__ unsigned short sPair[NPAIR];
+#endif
 __shared__ __align__(16) float sbx[2 * (HS + 32)];
 
 auto wsum = [](float v) {{
@@ -107,6 +122,9 @@ auto cost = [](float x, float D, float f, int kind) {{
   return 0.5f * D * x * x;
 }};
 
+#if CPAIR
+static __constant__ unsigned short cPair[NPAIR] = {{{PAIRS}}};
+#endif
 const int lane = threadIdx.x & 31;
 long long t0 = clock64(), t_start = t0;
 int w = wid;
@@ -118,6 +136,9 @@ const int ncw = hcount_in.data[w];
 const float tol = opt_tolerance.data[w % opt_tolerance.shape[0]];
 auto kind = [&](int r) {{ return r < ne ? 0 : (r < ne + nf ? 1 : 2); }};
 
+#if MGLOBAL
+float* Mrow = ROW(float, Mg, w);
+#endif
 const float* D = ROW(const float, efc_D_in, w);
 const float* FL = ROW(const float, efc_frictionloss_in, w);
 const float4* META = ROW(const float4, hmeta_in, w);
@@ -128,12 +149,14 @@ const float* HJ = ROW(const float, hJ_in, w);
 int bad = nefc > NR || ncw > hncs;
 if (!bad) {{
   for (int r = lane; r < NR; r += 32) sMap[r] = -1;
+#if !CPAIR
   for (int q = lane; q < NPAIR; q += 32) {{  // support pair q -> (a, b), a >= b
     int a = (int)((sqrtf((float)(8 * q + 1)) - 1.f) * 0.5f);
     if ((a + 1) * (a + 2) / 2 <= q) a++;
     if (a * (a + 1) / 2 > q) a--;
     sPair[q] = (unsigned short)(a | (q - a * (a + 1) / 2) << 8);
   }}
+#endif
   __syncwarp();
   for (int c = lane; c < ncw; c += 32) {{
     float4 m = META[c];
@@ -670,7 +693,11 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
   nh = min(nv, 32)
   nt = nv - nh
   hv = (nt + 1 + 3) // 4
+  pairs = [a | (b << 8) for a in range(hk) for b in range(a + 1)]
   src = _SRC.format(
+    MGLOBAL=int(_MGLOBAL),
+    CPAIR=int(_CPAIR),
+    PAIRS=", ".join(map(str, pairs)),
     NH=nh,
     NT=nt,
     NT1=max(nt, 1),
@@ -703,6 +730,7 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     opt_tolerance: wp.array[float],
     opt_iterations: int,
     tri_madr: wp.array[int],
+    Mg: wp.array2d[float],
     M_in: wp.array2d[float],
     ne_in: wp.array[int],
     nf_in: wp.array[int],
@@ -744,6 +772,7 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     opt_tolerance: wp.array[float],
     opt_iterations: int,
     tri_madr: wp.array[int],
+    Mg: wp.array2d[float],
     M_in: wp.array2d[float],
     ne_in: wp.array[int],
     nf_in: wp.array[int],
@@ -780,6 +809,7 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
       opt_tolerance,
       opt_iterations,
       tri_madr,
+      Mg,
       M_in,
       ne_in,
       nf_in,
@@ -814,6 +844,18 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
   return kernel
 
 
+_MG = {}
+
+
+def _mg(m: types.Model, d: types.Data):
+  if not _MGLOBAL:
+    return None
+  key = id(d.qacc)
+  if key not in _MG or _MG[key][0] is not d.qacc:
+    _MG[key] = (d.qacc, wp.empty((d.nworld, m.nv * (m.nv + 1) // 2), dtype=float, device=d.qacc.device))
+  return _MG[key][1]
+
+
 def launch(
   m: types.Model,
   d: types.Data,
@@ -836,6 +878,7 @@ def launch(
       m.opt.tolerance,
       m.opt.iterations,
       m._tri_madr,
+      _mg(m, d),
       d.M,
       d.ne,
       d.nf,
