@@ -101,11 +101,10 @@ _SRC = r"""
 #define S_LPOS {S_LPOS}
 #define V_QACC 0
 #define V_MA (NV)
-#define V_QSM (2 * NV)  // (unused: qfrc_smooth from global)
-#define V_GRAD (3 * NV)
-#define V_P (4 * NV)
-#define V_MP (5 * NV)
-#define V_JTF (5 * NV)
+#define V_GRAD (2 * NV)  // (qfrc_smooth from global)
+#define V_P (3 * NV)
+#define V_MP (4 * NV)
+#define V_JTF (4 * NV)
 #define FULL 0xffffffffu
 #if CPAIR == 1
 #define sPair cPair
@@ -126,7 +125,7 @@ _SRC = r"""
 #else
 __shared__ float sM[NTRI];
 #endif
-__shared__ float sL[NTRI], sV[6 * NV], sJar[NR], sJv[NR];
+__shared__ float sL[NTRI], sV[5 * NV], sJar[NR], sJv[NR];
 // the assembly's staging (sGJ) and the factorization's column broadcast (sbx) never live together
 #define NGJ ((HSET ? 3 : 6) * HK)
 __shared__ __align__(16) float sGJbx[(NGJ > 2 * (HS + 32)) ? NGJ : 2 * (HS + 32)];
