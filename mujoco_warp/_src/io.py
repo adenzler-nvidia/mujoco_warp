@@ -1727,6 +1727,47 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
   m._tri_madr = wp.array(m._tri_madr_host, dtype=int)  # (experiment, see above)
+  # experiment: schedule of the tree LDL' (solver_cn TREE): descendants of dof i are i + 1 .. tend[i] - 1 in
+  # MuJoCo's dof order; factor items (i, j in ancestors-or-self of i) by height level; nodes by height and by depth
+  par = [int(p) for p in mjm.dof_parentid]
+  nsub = [1] * mjm.nv
+  for i in range(mjm.nv - 1, -1, -1):
+    if par[i] >= 0:
+      nsub[par[i]] += nsub[i]
+  tend = [i + nsub[i] for i in range(mjm.nv)]
+  anc = []
+  for i in range(mjm.nv):
+    c, j = [], par[i]
+    while j >= 0:
+      c.append(j)
+      j = par[j]
+    anc.append(c[::-1])
+  tree_ok = mjm.nv > 0 and all(a < k < tend[a] for k in range(mjm.nv) for a in anc[k])
+  tree_ok = tree_ok and sum(nsub[a] for a in range(mjm.nv)) - mjm.nv == sum(len(c) for c in anc)
+  hgt, dep = [0] * mjm.nv, [len(c) for c in anc]
+  for i in range(mjm.nv - 1, -1, -1):
+    if par[i] >= 0:
+      hgt[par[i]] = max(hgt[par[i]], hgt[i] + 1)
+  nlv, ndv = (max(hgt) + 1, max(dep) + 1) if mjm.nv else (0, 0)
+  items, ilv, hnodes, hlv, dnodes, dlv = [], [0], [], [0], [], [0]
+  for lv in range(nlv):
+    for i in range(mjm.nv):
+      if hgt[i] == lv:
+        items += [i | (j << 8) for j in anc[i] + [i]]
+        hnodes.append(i)
+    ilv.append(len(items))
+    hlv.append(len(hnodes))
+  for lv in range(ndv):
+    dnodes += [i for i in range(mjm.nv) if dep[i] == lv]
+    dlv.append(len(dnodes))
+  m._tree = (bool(tree_ok), nlv, ndv)
+  m._tree_end = wp.array(np.array(tend or [0], dtype=np.int32), dtype=int)
+  m._tree_items = wp.array(np.array(items or [0], dtype=np.int32), dtype=int)
+  m._tree_ilv = wp.array(np.array(ilv, dtype=np.int32), dtype=int)
+  m._tree_hnodes = wp.array(np.array(hnodes or [0], dtype=np.int32), dtype=int)
+  m._tree_hlv = wp.array(np.array(hlv, dtype=np.int32), dtype=int)
+  m._tree_dnodes = wp.array(np.array(dnodes or [0], dtype=np.int32), dtype=int)
+  m._tree_dlv = wp.array(np.array(dlv, dtype=np.int32), dtype=int)
   # experiment: whether a position-stage sensor reads actuator lengths (forward's merged transmission)
   m._sensor_actpos = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_ACTUATORPOS))
   # experiment: per body the dofs of its chain as bits (nv <= 64; contact supports by xor, solver_cn)
