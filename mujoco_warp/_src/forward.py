@@ -1315,6 +1315,26 @@ def _advance_activation(m: Model, d: Data):
   )
 
 
+def launch_next_time(m: Model, d: Data, efc_nnz):
+  wp.launch(
+    _next_time_builder(int(m.opt.warn_overflow)),
+    dim=d.nworld,
+    inputs=[
+      m.opt.timestep,
+      d.nefc,
+      d.time,
+      d.nworld,
+      d.naconmax,
+      d.njmax,
+      d.nacon,
+      d.ncollision,
+      d.njmax_nnz,
+      efc_nnz,
+    ],
+    outputs=[d.time, d.overflow],
+  )
+
+
 def _take_nnz_check(d: Data):
   c = getattr(d, "_nnz_check", None)
   d._nnz_check = None
@@ -1538,23 +1558,12 @@ def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.arra
   # advance history buffers before time advance
   history.insert_ctrl_history(m, d)
 
-  wp.launch(
-    _next_time_builder(int(m.opt.warn_overflow)),
-    dim=d.nworld,
-    inputs=[
-      m.opt.timestep,
-      d.nefc,
-      d.time,
-      d.nworld,
-      d.naconmax,
-      d.njmax,
-      d.nacon,
-      d.ncollision,
-      d.njmax_nnz,
-      _take_nnz_check(d),
-    ],
-    outputs=[d.time, d.overflow],
-  )
+  side = getattr(d, "_side_time", None)  # (already running on a side stream since make_constraint: join it)
+  d._side_time = None
+  if side is not None:
+    wp.get_stream(d.qvel.device).wait_stream(side)
+  else:
+    launch_next_time(m, d, _take_nnz_check(d))
 
   wp.copy(d.qacc_warmstart, d.qacc)
 
@@ -5036,6 +5045,12 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
     fwd_acceleration(m, d, factorize=True)
 
   solver.solve(m, d)
+  d._side_time = None
+  if constraint._side_time_ok(m, d):  # (time and the overflow flags concurrent with the integration: _advance joins)
+    side = smooth._side_stream(d.nefc.device, 1)
+    with wp.ScopedStream(side, sync_enter=True):
+      launch_next_time(m, d, _take_nnz_check(d))
+    d._side_time = side
   if m.opt.integrator == IntegratorType.DISCRETE:
     _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   if m.opt.run_rne_postconstraint or (

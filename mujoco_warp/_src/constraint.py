@@ -5878,6 +5878,26 @@ def _sort_constraints(m: types.Model, d: types.Data):
 
 _BP_ZERO = __import__("os").environ.get("MJW_BP_ZERO", "1") == "1"
 _NNZ_IN_NEXT_TIME = __import__("os").environ.get("MJW_NNZ_IN_NEXT_TIME", "1") == "1"
+_SIDE_TIME = __import__("os").environ.get("MJW_SIDE_TIME", "1") == "1"
+
+
+def _side_time_ok(m: types.Model, d: types.Data) -> bool:
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  cb = m.callback
+  return (
+    _SIDE_TIME
+    and solver_fused._STEP
+    and getattr(d, "_in_forward", False)
+    and d.nefc.device.is_cuda
+    and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
+    and m.nhistory == 0
+    and m.nplastic == 0
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and not (cb.control or cb.passive or cb.act_dyn or cb.act_gain or cb.act_bias)
+  )
+
+
 _COUNTS = {}
 
 
@@ -6972,6 +6992,7 @@ def _make_constraint(m: types.Model, d: types.Data, newton: bool, is_discrete: b
 
   if m.is_sparse and _NNZ_IN_NEXT_TIME and getattr(d, "_in_forward", False) and solver_fused._STEP:
     d._nnz_check = efc_nnz  # (checked by this step's forward._next_time)
+
   elif m.is_sparse:
     wp.launch(
       _efc_nnz_overflow(int(m.opt.warn_overflow)),

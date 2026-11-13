@@ -967,10 +967,10 @@ _SIDE_FT = __import__("os").environ.get("MJW_SIDE_FT", "1") == "1"  # experiment
 _SIDE = {}
 
 
-def _side_stream(device):
-  if device.ordinal not in _SIDE:
-    _SIDE[device.ordinal] = wp.Stream(device)
-  return _SIDE[device.ordinal]
+def _side_stream(device, i: int = 0):
+  if (device.ordinal, i) not in _SIDE:
+    _SIDE[(device.ordinal, i)] = wp.Stream(device)
+  return _SIDE[(device.ordinal, i)]
 
 
 _IDIAG = {}
