@@ -29,7 +29,6 @@ from mujoco_warp._src.warp_util import cache_kernel
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "0"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
-_MSPARSE = os.environ.get("MJW_CN_MSPARSE", "1") == "1"  # experiment: M in shared in its sparse layout
 # the support pair table: 0 shared memory, 1 constant memory (divergent reads: slow), 2 per-lane registers
 _CPAIR = int(os.environ.get("MJW_CN_CPAIR", "0"))
 # the assembly's pairs in sets of 3 sharing a column b (NablaEngine's layout): G_b once per set, J rows staged only
@@ -115,8 +114,6 @@ _SRC = r"""
 #define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define CROWS {CROWS}
-#define MSPARSE {MSPARSE}
-#define NM {NM}
 #define MINIMP {MINIMP}f
 #define MAXIMP {MAXIMP}f
 #define DSBL_REFSAFE {DSBL_REFSAFE}
@@ -125,8 +122,6 @@ _SRC = r"""
 
 #if MGLOBAL
 #define sM Mrow
-#elif MSPARSE
-__shared__ float sM[NM];  // (M_in's sparse layout; rows through M_rowptr / M_rowent)
 #else
 __shared__ float sM[NTRI];
 #endif
@@ -346,10 +341,6 @@ const float* Mw = ROW(const float, M_in, w);
 #if INITOPT & 2
 #pragma unroll 4
 #endif
-#if MSPARSE
-for (int e = lane; e < NM; e += 32) sM[e] = Mw[e];
-for (int i = lane; i < NV; i += 32) tr += Mw[-2 - tri_madr.data[TRI(i, i)]];
-#else
 for (int e = lane; e < NTRI; e += 32) {{
   int madr = tri_madr.data[e];
   float v = 0.f;
@@ -359,7 +350,6 @@ for (int e = lane; e < NTRI; e += 32) {{
   }}
   sM[e] = v;
 }}
-#endif
 const float scale = 1.f / fmaxf(MINVAL, wsum(tr));
 for (int i = lane; i < NV; i += 32) {{
   float q = ROW(const float, qacc_warmstart_in, w)[i];
@@ -368,22 +358,7 @@ for (int i = lane; i < NV; i += 32) {{
 }}
 __syncwarp();
 
-#if MSPARSE
-auto matvec = [&](int off, int out) {{
-  for (int i = lane; i < NV; i += 32) {{
-    const int k1 = M_rowptr.data[i + 1];
-    float s0 = 0.f, s1 = 0.f;
-    int k = M_rowptr.data[i];
-    for (; k + 2 <= k1; k += 2) {{
-      const int p0 = M_rowent.data[k], p1 = M_rowent.data[k + 1];
-      s0 += sM[p0 & 0xffff] * sV[off + (p0 >> 16)];
-      s1 += sM[p1 & 0xffff] * sV[off + (p1 >> 16)];
-    }}
-    if (k < k1) {{ const int p0 = M_rowent.data[k]; s0 += sM[p0 & 0xffff] * sV[off + (p0 >> 16)]; }}
-    sV[out + i] = s0 + s1;
-  }}
-}};
-#elif !(INITOPT & 1)
+#if !(INITOPT & 1)
 auto matvec = [&](int off, int out) {{
   for (int i = lane; i < NV; i += 32) {{
     float s = 0.f;
@@ -579,15 +554,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
     long long ts = clock64();
 #endif
     // H = M + the quadratic rows: single-entry rows on the diagonal, contacts per support group
-#if MSPARSE
-    for (int e = lane; e < NTRI; e += 32) {{
-      int madr = tri_madr.data[e];
-      madr = madr < -1 ? -2 - madr : madr;
-      sL[e] = madr >= 0 ? sM[madr] : 0.f;
-    }}
-#else
     for (int e = lane; e < NTRI; e += 32) sL[e] = sM[e];
-#endif
     __syncwarp();
     SUBMARK(12);
     for (int t = 0; t < RT && 32 * t < nefc; t++) {{
@@ -1034,7 +1001,6 @@ def _solve_cn(
   run_qacc_smooth: bool,
   prof: bool = False,
   crows: bool = False,
-  nm: int = 0,
 ):
   npair = hk * (hk + 1) // 2
   nh = min(nv, 32)
@@ -1054,8 +1020,6 @@ def _solve_cn(
   hcnt = [sum(1 for x in sets if (x & 255) < n) for n in range(hk + 1)]
   src = _SRC.format(
     CROWS=int(crows),
-    MSPARSE=int(nm > 0),
-    NM=max(nm, 1),
     MINIMP=repr(float(types.MJ_MINIMP)),
     MAXIMP=repr(float(types.MJ_MAXIMP)),
     DSBL_REFSAFE=int(types.DisableBit.REFSAFE),
@@ -1108,8 +1072,6 @@ def _solve_cn(
     opt_tolerance: wp.array[float],
     opt_iterations: int,
     tri_madr: wp.array[int],
-    M_rowptr: wp.array[int],
-    M_rowent: wp.array[int],
     Mg: wp.array2d[float],
     M_in: wp.array2d[float],
     ne_in: wp.array[int],
@@ -1187,8 +1149,6 @@ def _solve_cn(
     opt_tolerance: wp.array[float],
     opt_iterations: int,
     tri_madr: wp.array[int],
-    M_rowptr: wp.array[int],
-    M_rowent: wp.array[int],
     Mg: wp.array2d[float],
     M_in: wp.array2d[float],
     ne_in: wp.array[int],
@@ -1261,8 +1221,6 @@ def _solve_cn(
       opt_tolerance,
       opt_iterations,
       tri_madr,
-      M_rowptr,
-      M_rowent,
       Mg,
       M_in,
       ne_in,
@@ -1365,25 +1323,12 @@ def launch(
   crows = constraint.crows_active(m, d)
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   wp.launch_tiled(
-    _solve_cn(
-      m.nv,
-      d.njmax,
-      nr,
-      hk,
-      ncs,
-      warmstart,
-      run_qacc_smooth,
-      prof is not None,
-      crows,
-      m.nM if (_MSPARSE and not _MGLOBAL) else 0,
-    ),
+    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows),
     dim=d.nworld,
     inputs=[
       m.opt.tolerance,
       m.opt.iterations,
       m._tri_madr,
-      m._M_rowptr,
-      m._M_rowent,
       _mg(m, d),
       d.M,
       d.ne,
