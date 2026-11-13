@@ -992,9 +992,6 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     d.cacc,
     d.cfrc_int,
     d.qfrc_bias,
-    m._body_child_adr,
-    m._body_child_num,
-    m._body_child,
   ]
   if not native:
     extra = []
