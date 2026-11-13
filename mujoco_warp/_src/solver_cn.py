@@ -1574,7 +1574,7 @@ def launch(
   )
 
 
-_TAIL = os.environ.get("MJW_CN_TAIL", "1") == "1"  # experiment: implicitfast in the solve's tail when stepping
+_TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"  # experiment: implicitfast in the solve's tail when stepping
 _TAIL_BUF = {}
 
 
