@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import os
 from typing import Optional
 
 import warp as wp
@@ -96,6 +97,10 @@ MJ_FLEX_COLLISION_TABLE = {
   (GeomType.MESH, GeomType.FLEX): CollisionType.CONVEX,
   (GeomType.ELLIPSOID, GeomType.FLEX): CollisionType.CONVEX,
 }
+
+
+# experiment: no grid-stride loop for the per-world broadphase and the primitive narrowphase
+_NOGS_COL = False if os.environ.get("MJW_NOGS_COL", "1") == "1" else None
 
 
 @wp.func
@@ -1137,7 +1142,7 @@ def _nxn_broadphase_world(
       return 1
     return 0
 
-  @wp.kernel(module="unique", enable_backward=False)
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=_NOGS_COL)
   def kernel(
     # Model:
     geom_type: wp.array[int],

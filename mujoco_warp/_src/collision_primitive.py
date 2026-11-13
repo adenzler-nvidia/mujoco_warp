@@ -1286,7 +1286,9 @@ _PRIMITIVE_COLLISIONS = {
 
 @cache_kernel
 def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func):
-  @wp.kernel(module="unique", enable_backward=False)
+  from mujoco_warp._src.collision_driver import _NOGS_COL  # noqa: PLC0415
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=_NOGS_COL)
   def primitive_narrowphase(
     # Model:
     geom_type: wp.array[int],

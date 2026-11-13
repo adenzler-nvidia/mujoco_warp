@@ -845,7 +845,9 @@ def _kinematics_native(
     jnt_act: wp.array[int],
   ): ...
 
-  @wp.kernel(module="unique", enable_backward=False)
+  # no grid-stride loop: the compiler would keep loop-invariant addresses live through the whole body (222 vs 72
+  # registers on sm_89 with the force stage)
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     ngeom: int,
     nsite: int,
