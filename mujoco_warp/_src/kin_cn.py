@@ -30,7 +30,14 @@ _KIN_NATIVE = os.environ.get("MJW_KIN_NATIVE", "1") == "1"
 _KIN_VEL = os.environ.get("MJW_KIN_VEL", "1") == "1"
 # actuation, passive forces and qfrc_smooth in the same kernel (inside forward._forward only; see frc_supported)
 _KIN_FRC = os.environ.get("MJW_KIN_FRC", "1") == "1"
-_KIN_SKIP = int(os.environ.get("MJW_KIN_SKIP", "53"))
+_KIN_SKIP = int(os.environ.get("MJW_KIN_SKIP", "117"))
+
+
+def skip64_ok() -> bool:
+  """SKIP bit 64 needs implicitfast's diagonal from here and the native implicitfast (no moments, no vel_deriv)."""
+  return os.environ.get("MJW_IDIAG", "1") == "1" and os.environ.get("MJW_IMPL_NATIVE", "1") == "1"
+
+
 _KIN_ROWS = os.environ.get("MJW_KIN_ROWS", "1") == "1"  # experiment: friction / limit rows here (rows_supported)
 
 
@@ -89,7 +96,8 @@ _SRC = r"""
 #define VEL @VEL@
 #define GRAV @GRAV@
 #define VWRITE @VWRITE@
-#define SKIP @SKIP@  // experiment (MJW_KIN_SKIP): outputs not to write, bits 1 crb, 4 cinert, 16 force-stage extras, 32 xpos / xquat
+#define SKIP @SKIP@  // experiment (MJW_KIN_SKIP): outputs not to write, bits 1 crb, 4 cinert, 16 force-stage extras, 32 xpos / xquat, 64
+// actuator moments, vel_deriv, dof_frictionadr, qfrc_bias with the force stage (implicitfast takes IDIAG)
 #define FRC @FRC@
 #define ACT @ACT@
 #define CLAMPCTRL @CLAMPCTRL@
@@ -131,6 +139,7 @@ _SRC = r"""
 #define BAT(T, a, i) AT(T, a, w % (a).shape[0], i)  // batched model field
 
 __shared__ float sP[3 * NBODY], sQ[4 * NBODY];
+float rbias[(NV + 31) / 32];  // qfrc_bias of this lane's dofs (bias sums -> force stage)
 #if VEL
 __shared__ float qv[NV];  // (the velocity and force stages)
 #endif
@@ -552,7 +561,9 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
         for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
       const float* c = sh + O_CDOF + 6 * d;
-      AT(float, qfrc_bias_out, w, d) = c[0] * t6[0] + c[1] * t6[1] + c[2] * t6[2] + c[3] * t6[3] + c[4] * t6[4] + c[5] * t6[5];
+      const float bias = c[0] * t6[0] + c[1] * t6[1] + c[2] * t6[2] + c[3] * t6[3] + c[4] * t6[4] + c[5] * t6[5];
+      rbias[d >> 5] = bias;  // (the force stage's lane for dof d is this one)
+      if (!(SKIP & 64) || !FRC) AT(float, qfrc_bias_out, w, d) = bias;
     }
     __syncwarp();
   }
@@ -572,10 +583,12 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       if (!(SKIP & 16)) {
       AT(float, actuator_length_out, w, a) = len;
       }
-      AT(int, moment_rownnz_out, w, a) = 1;
-      AT(int, moment_rowadr_out, w, a) = a;
-      AT(int, moment_colind_out, w, a) = dof;
-      AT(float, actuator_moment_out, w, a) = gear;
+      if (!(SKIP & 64)) {
+        AT(int, moment_rownnz_out, w, a) = 1;
+        AT(int, moment_rowadr_out, w, a) = a;
+        AT(int, moment_colind_out, w, a) = dof;
+        AT(float, actuator_moment_out, w, a) = gear;
+      }
       if (!(SKIP & 16)) {
       AT(float, actuator_velocity_out, w, a) = vel;
       }
@@ -672,7 +685,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       if (!(SKIP & 16)) {
       AT(float, qfrc_passive_out, w, d) = passive;
       }
-      AT(float, qfrc_smooth_out, w, d) = passive - AT(float, qfrc_bias_out, w, d) + qa + AT(float, qfrc_applied_in, w, d);
+      AT(float, qfrc_smooth_out, w, d) = passive - rbias[d >> 5] + qa + AT(float, qfrc_applied_in, w, d);
     }
     __syncwarp();
 #if ACT
@@ -688,7 +701,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         const float qa = BAT(float, actuator_gear, a) * sAF[a];  // (the joint's only actuator; clamped at a bound iff this is)
         if (qa <= fr[0] || qa >= fr[1]) vd = 0.f;
       }
-      AT(float, vel_deriv_out, w, a) = vd;
+      if (!(SKIP & 64)) AT(float, vel_deriv_out, w, a) = vd;
     }
 #endif
   }
@@ -804,7 +817,7 @@ for (int s = lane; s < nsite; s += 32) {  // site frames
     const float fl = d < NV_REAL ? BAT(float, dof_frictionloss, d) : 0.f;
     int efcid, rowadr;
     book(__ballot_sync(FULL, fl > 0.f), nf, efcid, rowadr);
-    if (d < NV_REAL) AT(int, dof_frictionadr_out, w, d) = efcid;
+    if (d < NV_REAL && !(SKIP & 64)) AT(int, dof_frictionadr_out, w, d) = efcid;
     if (efcid >= 0) {
       AT(int, efc_J_rownnz_out, w, efcid) = 1;
       AT(int, efc_J_rowadr_out, w, efcid) = rowadr;
@@ -917,7 +930,7 @@ def _kinematics_native(
     "VEL": int(vel and with_com),
     "GRAV": int(grav),
     "VWRITE": int(vwrite),
-    "SKIP": _KIN_SKIP if lean else 0,
+    "SKIP": (_KIN_SKIP & ~(0 if skip64_ok() else 64)) if lean else 0,
     "KPAD": int(os.environ.get("MJW_KIN_PAD", "0")),
     "ROWS": int(rows > 0),
     "RFRIC": int(rows & 1),

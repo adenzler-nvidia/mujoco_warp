@@ -1015,7 +1015,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     )
   d._kin_vel_done = vel
   d._kin_frc = frc
-  d._kin_velderiv = _velderiv_buffer(m, d) if frc else None
+  d._kin_velderiv = _velderiv_buffer(m, d) if (frc and not (_LEAN and kin_cn._KIN_SKIP & 64 and kin_cn.skip64_ok())) else None
   d._kin_idiag = _idiag_buffer(m, d) if frc else None
   native = kin_cn._KIN_NATIVE and _M_ELEM
   extra = [

@@ -27,9 +27,11 @@ from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
 _NATIVE = os.environ.get("MJW_CF_NATIVE", "1") == "1"
+_LEANROWS = os.environ.get("MJW_CF_LEANROWS", "1") == "1"
 
 _SRC = r"""
 #define NL 8
+#define LEANROWS {LEANROWS}
 #define HK {HK}
 #define CON_CONSTRAINT {CON_CONSTRAINT}
 #define T_PYR {T_PYR}
@@ -211,13 +213,15 @@ for (int conid = tid >> 3; conid < ncon; conid += per_pass) {{
       const float t = dimid < 2 ? a1 * mu1 : a2 * mu2;
       jqv = (dimid & 1) ? a0 - t : a0 + t;
     }}
+#if !LEANROWS
     A2(float, Jqvel_out, w, efcid) = jqv;
-    A2(int, type_out, w, efcid) = type;
-    A2(int, id_out, w, efcid) = conid;
     A2(float, pos_out, w, efcid) = pos + incl;
     A2(float, margin_out, w, efcid) = incl;
-    A2(float, D_out, w, efcid) = D;
     A2(float, vel_out, w, efcid) = jqv;
+#endif
+    A2(int, type_out, w, efcid) = type;
+    A2(int, id_out, w, efcid) = conid;
+    A2(float, D_out, w, efcid) = D;
     A2(float, aref_out, w, efcid) = -k * imp * pos - b * jqv;
     A2(float, frictionloss_out, w, efcid) = 0.f;
   }}
@@ -226,9 +230,10 @@ for (int conid = tid >> 3; conid < ncon; conid += per_pass) {{
 
 
 @cache_kernel
-def _contact_rows_native(hk: int):
+def _contact_rows_native(hk: int, lean_rows: bool = False):
   src = _SRC.format(
     HK=hk,
+    LEANROWS=int(lean_rows),
     CON_CONSTRAINT=int(types.ContactType.CONSTRAINT),
     T_PYR=int(types.ConstraintType.CONTACT_PYRAMIDAL),
     T_FL=int(types.ConstraintType.CONTACT_FRICTIONLESS),
@@ -408,8 +413,10 @@ def _contact_rows_native(hk: int):
 
 
 def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame2d, friction2d, hand, hncs: int, dim: int):
+  # lean (MJW_CF_LEANROWS): no efc pos / margin / vel / Jqvel for the contact rows (no solver reads them; sensors can)
+  lean_rows = _LEANROWS and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
   wp.launch(
-    _contact_rows_native(hk),
+    _contact_rows_native(hk, lean_rows),
     dim=dim,
     inputs=[
       m.opt.timestep,
