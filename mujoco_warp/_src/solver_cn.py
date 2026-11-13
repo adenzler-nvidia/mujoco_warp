@@ -34,6 +34,7 @@ _CPAIR = int(os.environ.get("MJW_CN_CPAIR", "0"))
 # the assembly's pairs in sets of 3 sharing a column b (NablaEngine's layout): G_b once per set, J rows staged only
 _HSET = os.environ.get("MJW_CN_HSET", "1") == "1"
 # with _HSET and hk <= 32: the member's J entries by shuffle from the lanes that loaded them (no staging, no syncs)
+_UNROLL = int(os.environ.get("MJW_CN_UNROLL", "4"))  # unroll of the J loads in rows_jv and the J'f gather
 _HSHFL = os.environ.get("MJW_CN_HSHFL", "1") == "1"
 _LS_MAX = 40
 
@@ -55,6 +56,7 @@ _SRC = r"""
 #define NSET {NSET}
 #define HSLOT {HSLOT}
 #define HSHFL {HSHFL}
+#define UNROLL {UNROLL}
 #define CPAIR {CPAIR}
 #define NV {NV}
 #define NH {NH}
@@ -242,7 +244,7 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
     const float* J = HJ + 3 * c * HK;
     float un = 0.f, u1 = 0.f, u2 = 0.f;
     const int nsup = __popcll(mk);
-#pragma unroll 4
+#pragma unroll UNROLL
     for (int k = 0; k < nsup; k++) {{  // (unrolled: the J loads of several dofs in flight)
       float v = sV[off + __ffsll(mk) - 1];
       mk &= mk - 1;
@@ -341,7 +343,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
       ghi = (unsigned)(hm >> 32);
     }}
     int nblk = min(32, ncw - c0);
-#pragma unroll 4
+#pragma unroll UNROLL
     for (int i = 0; i < nblk; i++) {{
       unsigned lo = __shfl_sync(FULL, glo, i);
       float h0 = __shfl_sync(FULL, g0, i), h1 = __shfl_sync(FULL, g1, i), h2 = __shfl_sync(FULL, g2, i);
@@ -851,6 +853,7 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     HSLOT=hslot,
     HSETS=", ".join(f"{x}u" for x in sets),
     HSHFL=int(_HSHFL and hk <= 32),
+    UNROLL=_UNROLL,
     HCNT=", ".join(map(str, hcnt)),
     CPAIR=int(_CPAIR),
     PAIRS=", ".join(map(str, pairs)),
