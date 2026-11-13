@@ -95,9 +95,15 @@ __shared__ float qv[NV];  // (the velocity and force stages)
 #endif
 #if WITH_COM
 __shared__ float sh[NSH];
+#if KPAD
+__shared__ float kpad[KPAD];  // experiment (MJW_KIN_PAD): occupancy sensitivity
+#endif
 #endif
 const int lane = threadIdx.x & 31;
 const int w = wid;
+#if KPAD
+if (w < 0) kpad[lane] = 0.f;  // (keeps the padding)
+#endif
 const float* qpos = &AT(float, qpos_in, w, 0);
 
 // quaternions (w, x, y, z) as in mujoco_warp's math
@@ -735,6 +741,7 @@ def _kinematics_native(
     "GRAV": int(grav),
     "VWRITE": int(vwrite),
     "SKIP": _KIN_SKIP if lean else 0,
+    "KPAD": int(os.environ.get("MJW_KIN_PAD", "0")),
     "FRC": int(frc and vel and with_com),
     "ACT": int(act),
     "CLAMPCTRL": int(clampctrl),
