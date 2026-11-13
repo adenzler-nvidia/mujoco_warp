@@ -58,7 +58,7 @@ _SRC = r"""
 #define VEL @VEL@
 #define GRAV @GRAV@
 #define VWRITE @VWRITE@
-#define SKIP @SKIP@  // experiment (MJW_KIN_SKIP): outputs not to write, bits 1 crb, 4 cinert, 16 force-stage extras
+#define SKIP @SKIP@  // experiment (MJW_KIN_SKIP): outputs not to write, bits 1 crb, 4 cinert, 16 force-stage extras, 32 xpos / xquat
 #define FRC @FRC@
 #define ACT @ACT@
 #define CLAMPCTRL @CLAMPCTRL@
@@ -132,7 +132,7 @@ auto st3 = [](float* d, const float* s) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
 auto st4 = [](float* d, const float* s) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3]; };
 
 if (lane == 0) {
-  st3(sP, &AT(float, xpos_out, w, 0));
+  st3(sP, &AT(float, xpos_out, w, 0));  // (the world body's pose)
   st4(sQ, &AT(float, xquat_out, w, 0));
 }
 __syncwarp();
@@ -256,8 +256,10 @@ for (int lev = 1; lev < nlevel; lev++) {
     }
     st3(sP + 3 * b, xpos);
     st4(sQ + 4 * b, xquat);
-    st3(&AT(float, xpos_out, w, b), xpos);
-    st4(&AT(float, xquat_out, w, b), xquat);
+    if (!(SKIP & 32)) {
+      st3(&AT(float, xpos_out, w, b), xpos);
+      st4(&AT(float, xquat_out, w, b), xquat);
+    }
   }
   __syncwarp();
 }
