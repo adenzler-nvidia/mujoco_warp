@@ -4764,7 +4764,6 @@ def _efc_contact_fused(
   hand: bool = False,
   hand_lean: bool = False,
   only_flagged: bool = False,
-  noloop: bool = False,
 ):
   """_efc_contact_init, _efc_contact_jac_sparse and _efc_contact_update in one kernel.
 
@@ -4854,10 +4853,7 @@ def _efc_contact_fused(
     tid = wp.tid()
     lane = tid % NL
 
-    cend = wp.min(nacon_in[0], naconmax_in)
-    if wp.static(noloop):  # (one contact per lane group: no loop for the compiler to hoist invariants out of)
-      cend = wp.min(cend, tid / NL + 1)
-    for conid in range(tid / NL, cend, ncontact_per_pass):
+    for conid in range(tid / NL, wp.min(nacon_in[0], naconmax_in), ncontact_per_pass):
       if not (type_in[conid] & ContactType.CONSTRAINT):
         continue
       if wp.static(only_flagged):
@@ -5294,8 +5290,7 @@ def _contact_fused_launch(
 ):
   # experiment (MJW_CONTACT_PASS): contacts per grid pass, as a multiple of 1024 per SM; 0: all
   per_sm = int(__import__("os").environ.get("MJW_CONTACT_PASS", "512"))
-  noloop = __import__("os").environ.get("MJW_CONTACT_NOLOOP", "1") == "1"
-  ncontact_per_pass = d.naconmax if (per_sm == 0 or noloop) else min(d.naconmax, per_sm * wp.get_device().sm_count)
+  ncontact_per_pass = d.naconmax if per_sm == 0 else min(d.naconmax, per_sm * wp.get_device().sm_count)
   ncontact_per_pass = max((ncontact_per_pass + 3) // 4 * 4, 4)  # whole warps
   compact = contact_compact(m, d)
   hand = contact_hand(m, d)
@@ -5314,7 +5309,6 @@ def _contact_fused_launch(
       hand is not None,
       hand_lean,
       flagged is not None,
-      noloop,
     ),
     dim=ncontact_per_pass * _CONTACT_JAC_LANES,
     inputs=[
