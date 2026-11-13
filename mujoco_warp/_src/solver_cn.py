@@ -34,6 +34,8 @@ _CPAIR = int(os.environ.get("MJW_CN_CPAIR", "0"))
 # the assembly's pairs in sets of 3 sharing a column b (NablaEngine's layout): G_b once per set, J rows staged only
 _HSET = os.environ.get("MJW_CN_HSET", "1") == "1"
 # with _HSET and hk <= 32: the member's J entries by shuffle from the lanes that loaded them (no staging, no syncs)
+# per-world values made provably warp-uniform by votes (no divergence checks around the shuffles they guard)
+_UNI = os.environ.get("MJW_CN_UNI", "1") == "1"
 _UNROLL = int(os.environ.get("MJW_CN_UNROLL", "4"))  # unroll of the J loads in rows_jv and the J'f gather
 _HSHFL = os.environ.get("MJW_CN_HSHFL", "1") == "1"
 _LS_MAX = 40
@@ -61,6 +63,13 @@ _SRC = r"""
 #define HSLOT {HSLOT}
 #define HSHFL {HSHFL}
 #define UNROLL {UNROLL}
+#if {UNI}
+#define UNI(c) __all_sync(FULL, (c))
+#define UNI_INT(x, bits) uni_int((x), (bits))
+#else
+#define UNI(c) (c)
+#define UNI_INT(x, bits) (x)
+#endif
 #define CPAIR {CPAIR}
 #define NV {NV}
 #define NH {NH}
@@ -76,6 +85,7 @@ _SRC = r"""
 #define NPAIR {NPAIR}
 #define HPAIRS {HPAIRS}
 #define NJ {NJ}
+#define NJBITS {NJBITS}
 #define HJW {HJW}
 #define LS_MAX {LS_MAX}
 #define WARMSTART {WARMSTART}
@@ -156,12 +166,17 @@ static __constant__ unsigned short cPair[NPAIR] = {{{PAIRS}}};
 #endif
 const int lane = threadIdx.x & 31;
 long long t0 = clock64(), t_start = t0;
+auto uni_int = [](int x, int bits) {{
+  int u = 0;
+  for (int b = 0; b < bits; b++) u |= (int)(__any_sync(FULL, (x >> b) & 1) != 0) << b;
+  return u;
+}};
 int w = wid;
 if (order_in.data) w = order_in.data[wid];
-const int nefc = min(nefc_in.data[w], NJ);
-const int ne = min(ne_in.data[w], NJ);
-const int nf = min(nf_in.data[w], NJ);
-const int ncw = hcount_in.data[w];
+const int nefc = UNI_INT(min(nefc_in.data[w], NJ), NJBITS);
+const int ne = UNI_INT(min(ne_in.data[w], NJ), NJBITS);
+const int nf = UNI_INT(min(nf_in.data[w], NJ), NJBITS);
+const int ncw = UNI_INT(min(hcount_in.data[w], 127), 7);
 const float tol = opt_tolerance.data[w % opt_tolerance.shape[0]];
 auto kind = [&](int r) {{ return r < ne ? 0 : (r < ne + nf ? 1 : 2); }};
 
@@ -388,14 +403,14 @@ for (int it = 0; it <= opt_iterations; it++) {{
   if (opt_iterations == 0) break;
   if (!first) {{
     niter++;
-    if (alpha == 0.f) break;
-    if (improvement > 0.f && scale * improvement < tol) break;
-    if (scale * sqrtf(grad_dot) < tol) break;
+    if (UNI(alpha == 0.f)) break;
+    if (UNI(improvement > 0.f && scale * improvement < tol)) break;
+    if (UNI(scale * sqrtf(grad_dot) < tol)) break;
     if (niter >= opt_iterations) break;
   }}
 
   float x0, x1;
-  if (changed || first) {{
+  if (UNI(changed || first)) {{
 #if PROF
     if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + 8] += 1;
 #endif
@@ -443,10 +458,10 @@ for (int it = 0; it <= opt_iterations; it++) {{
       unsigned grp = __match_any_sync(FULL, hact ? hm : ~0ull - (unsigned long long)lane);
       for (unsigned lead = __ballot_sync(FULL, hact && __ffs(grp) - 1 == lane); lead; lead &= lead - 1) {{
         int hgl = __ffs(lead) - 1;
-        unsigned gm = __shfl_sync(FULL, grp, hgl);
+        unsigned gm = __ballot_sync(FULL, (grp >> hgl) & 1u);  // (a vote: uniform)
         unsigned long long mk = (unsigned long long)__shfl_sync(FULL, (unsigned)(hm >> 32), hgl) << 32 |
                                 __shfl_sync(FULL, (unsigned)hm, hgl);
-        int nsup = __popcll(mk), npairs = nsup * (nsup + 1) / 2;
+        int nsup = UNI_INT(__popcll(mk), 7), npairs = nsup * (nsup + 1) / 2;
         for (int dd = lane; dd < NV; dd += 32)  // the support's dofs, ascending
           if ((mk >> dd) & 1ull) sGd[__popcll(mk & ((1ull << dd) - 1ull))] = (unsigned char)dd;
 #if HSET
@@ -712,7 +727,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
   if (i1 < NV) {{ sV[V_P + i1] = -x1; dec += sV[V_GRAD + i1] * x1; }}
   const float decrement = wsum(dec);
   MARK(4);
-  if (!first && scale * 0.5f * decrement < tol) break;
+  if (UNI(!first && scale * 0.5f * decrement < tol)) break;
   first = 0;
   __syncwarp();
 
@@ -767,9 +782,9 @@ for (int it = 0; it <= opt_iterations; it++) {{
     fdd = wsum(fdd) + 2.f * qa2;
     if (k == 0) {{
       d0 = fd;
-      if (d0 >= 0.f) break;
+      if (UNI(d0 >= 0.f)) break;
     }}
-    if (fabsf(fd) <= 1.0e-7f * fabsf(d0)) break;
+    if (UNI(fabsf(fd) <= 1.0e-7f * fabsf(d0))) break;
     if (fd < 0.f) a_lo = alpha_ls;
     else a_hi = alpha_ls;
     float nx = alpha_ls - fd / fmaxf(fdd, MINVAL);
@@ -858,6 +873,7 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     HSETS=", ".join(f"{x}u" for x in sets),
     HSHFL=int(_HSHFL and hk <= 32),
     UNROLL=_UNROLL,
+    UNI=int(_UNI),
     HCNT=", ".join(map(str, hcnt)),
     CPAIR=int(_CPAIR),
     PAIRS=", ".join(map(str, pairs)),
@@ -877,6 +893,7 @@ def _solve_cn(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, 
     NPAIR=npair,
     HPAIRS=(npair + 31) // 32,
     NJ=njmax,
+    NJBITS=max(1, njmax.bit_length()),
     HJW=ncs * 3 * hk,
     LS_MAX=_LS_MAX,
     WARMSTART=int(warmstart),
