@@ -1630,28 +1630,6 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, fold_time: bool
     qacc_warmstart_out: wp.array2d[float],
   ):
     wid, lane = wp.tid()
-    if wp.static(fold_time):  # (forward._next_time and the warmstart copy of forward._advance)
-      for i in range(lane, wp.static(nv), 32):
-        qacc_warmstart_out[wid, i] = qacc_in[wid, i]
-      if lane == 0:
-        time[wid] = time[wid] + opt_timestep[wid % opt_timestep.shape[0]]
-        if nefc_in[wid] > njmax_in:
-          if wp.static(bool(warn_overflow & types.OverflowType.NEFC)):
-            wp.printf(
-              "nefc overflow - please increase njmax beyond %u\n"
-              "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NEFC (or = 0 for all)\n",
-              njmax_in,
-            )
-          overflow_out[wid] = overflow_out[wid] | types.OverflowType.NEFC
-        if ncollision_in[0] > naconmax_in:
-          if wid == 0 and wp.static(bool(warn_overflow & types.OverflowType.BROADPHASE)):
-            wp.printf(
-              "broadphase overflow - please increase nconmax beyond %u or naconmax beyond %u\n"
-              "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.BROADPHASE (or = 0 for all)\n",
-              naconmax_in // nworld_in,
-              naconmax_in,
-            )
-          overflow_out[wid] = overflow_out[wid] | types.OverflowType.BROADPHASE
     implicit_world(
       wid,
       opt_timestep,
@@ -1679,5 +1657,27 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, fold_time: bool
       qvel,
       qpos,
     )
+    if wp.static(fold_time):  # (forward._next_time and the warmstart copy of forward._advance)
+      for i in range(lane, wp.static(nv), 32):
+        qacc_warmstart_out[wid, i] = qacc_in[wid, i]
+      if lane == 0:
+        time[wid] = time[wid] + opt_timestep[wid % opt_timestep.shape[0]]
+        if nefc_in[wid] > njmax_in:
+          if wp.static(bool(warn_overflow & types.OverflowType.NEFC)):
+            wp.printf(
+              "nefc overflow - please increase njmax beyond %u\n"
+              "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NEFC (or = 0 for all)\n",
+              njmax_in,
+            )
+          overflow_out[wid] = overflow_out[wid] | types.OverflowType.NEFC
+        if ncollision_in[0] > naconmax_in:
+          if wid == 0 and wp.static(bool(warn_overflow & types.OverflowType.BROADPHASE)):
+            wp.printf(
+              "broadphase overflow - please increase nconmax beyond %u or naconmax beyond %u\n"
+              "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.BROADPHASE (or = 0 for all)\n",
+              naconmax_in // nworld_in,
+              naconmax_in,
+            )
+          overflow_out[wid] = overflow_out[wid] | types.OverflowType.BROADPHASE
 
   return kernel
