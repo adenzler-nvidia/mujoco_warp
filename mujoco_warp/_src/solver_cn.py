@@ -132,11 +132,17 @@ __shared__ __align__(16) float sGJbx[(NGJ > 2 * (HS + 32)) ? NGJ : 2 * (HS + 32)
 #define sGJ sGJbx
 #define sbx sGJbx
 // sMap: the contact slot (>= 0), or a single-entry row: -1 - dof (entry +1), -65 - dof (entry -1)
-__shared__ signed char sZ[NR], sMap[NR];
+__shared__ signed char sMap[NR];
+// row states, two rows per byte (rows r, r + 32 of one lane: only the owner lane writes them)
+__shared__ unsigned char sZp[((NR + 63) / 64) * 32];
+#define ZIDX(r) (((r) & 31) + 32 * ((r) >> 6))
+#define ZSH(r) (4 * (((r) >> 5) & 1))
+#define ZGET(r) ((int)((sZp[ZIDX(r)] >> ZSH(r)) & 15) - 1)
+#define ZSET(r, v) (sZp[ZIDX(r)] = (unsigned char)((sZp[ZIDX(r)] & ~(15 << ZSH(r))) | (((v) + 1) << ZSH(r))))
 __shared__ unsigned char sGd[HK];
 #define sDof(r) ((-1 - sMap[r]) & 63)
 #define sCoef(r) (sMap[r] >= -64 ? 1.f : -1.f)
-#if CPAIR == 0
+#if CPAIR == 0 && !HSET
 __shared__ unsigned short sPair[NPAIR];
 #endif
 
@@ -287,7 +293,7 @@ const float* HJ = ROW(const float, hJ_in, w);
 int bad = nefc > NR || ncw > hncs;
 if (!bad) {{
   for (int r = lane; r < NR; r += 32) sMap[r] = -1;
-#if CPAIR == 0
+#if CPAIR == 0 && !HSET
   for (int q = lane; q < NPAIR; q += 32) {{  // support pair q -> (a, b), a >= b
     int a = (int)((sqrtf((float)(8 * q + 1)) - 1.f) * 0.5f);
     if ((a + 1) * (a + 2) / 2 <= q) a++;
@@ -417,7 +423,7 @@ rows_jv(V_QACC);
 const float* AREF = ROW(const float, efc_aref_in, w);
 for (int r = lane; r < nefc; r += 32) {{
   sJar[r] = sJv[r] - AREF[r];
-  sZ[r] = -1;
+  ZSET(r, -1);
 }}
 __syncwarp();
 
@@ -453,8 +459,8 @@ for (int it = 0; it <= opt_iterations; it++) {{
   for (int r = lane; r < nefc; r += 32) {{
     float ds, dd;
     int z = piece(sJar[r], D[r], FL[r], kind(r), ds, dd);
-    if (z != sZ[r]) chg = 1;
-    sZ[r] = (signed char)z;
+    if (z != ZGET(r)) chg = 1;
+    ZSET(r, z);
     sJv[r] = -ds;
   }}
   const int changed = __any_sync(FULL, chg);
@@ -553,7 +559,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
     SUBMARK(12);
     for (int t = 0; t < RT && 32 * t < nefc; t++) {{
       int r = lane + 32 * t;
-      unsigned bits = __ballot_sync(FULL, r < nefc && sMap[r] < 0 && sZ[r] == S_QUAD);
+      unsigned bits = __ballot_sync(FULL, r < nefc && sMap[r] < 0 && ZGET(r) == S_QUAD);
       if (lane == 0)
         while (bits) {{
           int rr = __ffs(bits) - 1 + 32 * t;
@@ -572,10 +578,10 @@ for (int it = 0; it <= opt_iterations; it++) {{
       if (hc < ncw) {{
         float4 m = META[hc];
         int r0 = (int)m.x, nr = (int)m.y;
-        float d0 = sZ[r0] == S_QUAD ? D[r0] : 0.f;
-        float d1 = nr > 1 && sZ[r0 + 1] == S_QUAD ? D[r0 + 1] : 0.f;
-        float d2 = nr > 2 && sZ[r0 + 2] == S_QUAD ? D[r0 + 2] : 0.f;
-        float d3 = nr > 3 && sZ[r0 + 3] == S_QUAD ? D[r0 + 3] : 0.f;
+        float d0 = ZGET(r0) == S_QUAD ? D[r0] : 0.f;
+        float d1 = nr > 1 && ZGET(r0 + 1) == S_QUAD ? D[r0 + 1] : 0.f;
+        float d2 = nr > 2 && ZGET(r0 + 2) == S_QUAD ? D[r0 + 2] : 0.f;
+        float d3 = nr > 3 && ZGET(r0 + 3) == S_QUAD ? D[r0 + 3] : 0.f;
         k0 = d0 + d1 + d2 + d3;
         k1 = m.z * (d0 - d1);
         k2 = m.z * m.z * (d0 + d1);
