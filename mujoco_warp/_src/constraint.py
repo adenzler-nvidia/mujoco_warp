@@ -5355,6 +5355,24 @@ def _contact_fused_launch(
   if hand and flagged is None and not getattr(d, "_hand_zeroed", False):
     hand[0].zero_()
   ck = compact[0].shape[2] if compact else (_CONTACT_K[id(m.body_tree)][0] if hand else 0)
+  from mujoco_warp._src import contact_cn  # noqa: PLC0415
+
+  if (
+    contact_cn._NATIVE
+    and _CF_SLIM
+    and hand is not None
+    and hand_lean
+    and ck > 0
+    and newton
+    and m.opt.cone == types.ConeType.PYRAMIDAL
+    and not m.flg_adhesion
+    and not is_discrete
+    and flagged is None
+  ):
+    contact_cn.launch(
+      m, d, ck, ncontact_per_pass, efc_nnz, frame2d, friction2d, hand, HAND_NCS, ncontact_per_pass * _CONTACT_JAC_LANES
+    )
+    return
   wp.launch(
     _efc_contact_fused(
       m.opt.cone,
