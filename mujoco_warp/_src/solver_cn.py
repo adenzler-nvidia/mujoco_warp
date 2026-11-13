@@ -28,7 +28,7 @@ from mujoco_warp._src.warp_util import cache_kernel
 
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "0"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
-_MGLOBAL = os.environ.get("MJW_CN_MGLOBAL", "1") == "1"
+_MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
 # the support pair table: 0 shared memory, 1 constant memory (divergent reads: slow), 2 per-lane registers
 _CPAIR = int(os.environ.get("MJW_CN_CPAIR", "2"))
 _LS_MAX = 40
@@ -67,7 +67,7 @@ _SRC = r"""
 #define S_LPOS {S_LPOS}
 #define V_QACC 0
 #define V_MA (NV)
-#define V_QSM (2 * NV)
+#define V_QSM (2 * NV)  // (unused: qfrc_smooth from global)
 #define V_GRAD (3 * NV)
 #define V_P (4 * NV)
 #define V_MP (5 * NV)
@@ -84,13 +84,18 @@ _SRC = r"""
 #else
 __shared__ float sM[NTRI];
 #endif
-__shared__ float sL[NTRI], sV[6 * NV], sJar[NR], sJv[NR], sCoef[NR], sGJ[6 * HK];
-__shared__ signed char sZ[NR], sMap[NR];
-__shared__ unsigned char sDof[NR], sGd[HK];
+__shared__ float sL[NTRI], sV[6 * NV], sJar[NR], sJv[NR], sCoef[NR];
+// the assembly's staging (sGJ) and the factorization's column broadcast (sbx) never live together
+__shared__ __align__(16) float sGJbx[(6 * HK > 2 * (HS + 32)) ? 6 * HK : 2 * (HS + 32)];
+#define sGJ sGJbx
+#define sbx sGJbx
+__shared__ signed char sZ[NR], sMap[NR];  // sMap: the contact slot (>= 0), or -1 - dof of a single-entry row
+__shared__ unsigned char sGd[HK];
+#define sDof(r) (-1 - sMap[r])
 #if CPAIR == 0
 __shared__ unsigned short sPair[NPAIR];
 #endif
-__shared__ __align__(16) float sbx[2 * (HS + 32)];
+
 
 auto wsum = [](float v) {{
   v += __shfl_xor_sync(FULL, v, 16);
@@ -140,6 +145,7 @@ auto kind = [&](int r) {{ return r < ne ? 0 : (r < ne + nf ? 1 : 2); }};
 #if MGLOBAL
 float* Mrow = ROW(float, Mg, w);
 #endif
+const float* QSM = ROW(const float, qfrc_smooth_in, w);
 const float* D = ROW(const float, efc_D_in, w);
 const float* FL = ROW(const float, efc_frictionloss_in, w);
 const float4* META = ROW(const float4, hmeta_in, w);
@@ -173,7 +179,7 @@ if (!bad) {{
       if (Jnnz[r] != 1) bad = 1;
       else {{
         int adr = Jadr[r];
-        sDof[r] = (unsigned char)Jcol[adr];
+        sMap[r] = (signed char)(-1 - Jcol[adr]);
         sCoef[r] = Jval[adr];
       }}
     }}
@@ -201,7 +207,6 @@ for (int i = lane; i < NV; i += 32) {{
   float q = ROW(const float, qacc_warmstart_in, w)[i];
   if (RUN_QS && (nefc == 0 || !WARMSTART)) q = ROW(const float, qacc_smooth_in, w)[i];
   sV[V_QACC + i] = q;
-  sV[V_QSM + i] = ROW(const float, qfrc_smooth_in, w)[i];
 }}
 __syncwarp();
 
@@ -234,7 +239,7 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
     if (nr > 3) sJv[r0 + 3] = un - u2;
   }}
   for (int r = lane; r < nefc; r += 32)
-    if (sMap[r] < 0) sJv[r] = sCoef[r] * sV[off + sDof[r]];
+    if (sMap[r] < 0) sJv[r] = sCoef[r] * sV[off + sDof(r)];
   __syncwarp();
 }};
 
@@ -287,7 +292,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
       while (bits) {{
         int rr = __ffs(bits) - 1 + 32 * t;
         bits &= bits - 1;
-        sV[V_JTF + sDof[rr]] += sCoef[rr] * sJv[rr];
+        sV[V_JTF + sDof(rr)] += sCoef[rr] * sJv[rr];
       }}
   }}
   __syncwarp();
@@ -333,14 +338,14 @@ for (int it = 0; it <= opt_iterations; it++) {{
   if (i0 < NV) {{
     float jtf = sV[V_JTF + i0] + acc0;
     sV[V_JTF + i0] = jtf;
-    float g = sV[V_MA + i0] - sV[V_QSM + i0] - jtf;
+    float g = sV[V_MA + i0] - QSM[i0] - jtf;
     sV[V_GRAD + i0] = g;
     gd += g * g;
   }}
   if (i1 < NV) {{
     float jtf = sV[V_JTF + i1] + acc1;
     sV[V_JTF + i1] = jtf;
-    float g = sV[V_MA + i1] - sV[V_QSM + i1] - jtf;
+    float g = sV[V_MA + i1] - QSM[i1] - jtf;
     sV[V_GRAD + i1] = g;
     gd += g * g;
   }}
@@ -371,7 +376,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
           int rr = __ffs(bits) - 1 + 32 * t;
           bits &= bits - 1;
           float cf = sCoef[rr];
-          int de = TRI(sDof[rr], sDof[rr]);
+          int de = TRI(sDof(rr), sDof(rr));
           sL[de] += D[rr] * cf * cf;
         }}
     }}
@@ -592,7 +597,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
   float lg1 = 0.f, lg2 = 0.f;
   for (int i = lane; i < NV; i += 32) {{
     float p = sV[V_P + i];
-    lg1 += p * (sV[V_MA + i] - sV[V_QSM + i]);
+    lg1 += p * (sV[V_MA + i] - QSM[i]);
     lg2 += 0.5f * p * sV[V_MP + i];
   }}
   float rx[RT], rj[RT], rD[RT];
