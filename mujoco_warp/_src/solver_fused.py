@@ -2088,9 +2088,13 @@ def _order_cost(var: int, nb: int = 32):
   constexpr int VAR = """
     + str(var % 4)
     + """;
+  constexpr int NC = 8192;  // costs kept in shared memory up to this many worlds
   __shared__ int cnt[NB], cur[NB], mx;
-  const int t = threadIdx.x, n = nefc_in.shape[0];
+  __shared__ int sc[NC];
+  const int t = threadIdx.x, n = nefc_in.shape[0], lane = t & 31;
+  bool sc_ok = false;
   auto cost = [&](int w) {
+    if (w < NC && sc_ok) return sc[w];
     const int it = niter_in.data[w] + 1;
     int c = min(nefc_in.data[w], njmax);
     if (VAR == 1 && hcount_in.data) c += 4 * min(hcount_in.data[w], 64);
@@ -2098,19 +2102,32 @@ def _order_cost(var: int, nb: int = 32):
   };
   if (t < NB) cnt[t] = 0;
   if (t == 0) mx = 1;
+  int m = 1;
+  for (int w = t; w < n; w += blockDim.x) {
+    const int c = cost(w);
+    if (w < NC) sc[w] = c;
+    m = max(m, c);
+  }
+  for (int o = 16; o > 0; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
   __syncthreads();
-  for (int w = t; w < n; w += blockDim.x) atomicMax(&mx, cost(w));
+  if (lane == 0) atomicMax(&mx, m);
+  sc_ok = true;
   __syncthreads();
   const long long m1 = (long long)mx + 1;
-  for (int w = t; w < n; w += blockDim.x) atomicAdd(&cnt[NB - 1 - (int)min((long long)cost(w) * NB / m1, (long long)NB - 1)], 1);
+  auto bucket = [&](int w) { return NB - 1 - (int)min((long long)cost(w) * NB / m1, (long long)NB - 1); };
+  for (int w = t; w < n; w += blockDim.x) atomicAdd(&cnt[bucket(w)], 1);
   __syncthreads();
-  if (t == 0) {
-    int o = 0;
-    for (int b = 0; b < NB; b++) { cur[b] = o; o += cnt[b]; }
+  if (t < 32) {  // exclusive prefix over the buckets, NB / 32 per lane
+    constexpr int PL = (NB + 31) / 32;
+    int v[PL], s = 0;
+    for (int k = 0; k < PL; k++) { v[k] = lane * PL + k < NB ? cnt[lane * PL + k] : 0; s += v[k]; }
+    int incl = s;
+    for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, incl, o); if (lane >= o) incl += y; }
+    int o = incl - s;
+    for (int k = 0; k < PL; k++) if (lane * PL + k < NB) { cur[lane * PL + k] = o; o += v[k]; }
   }
   __syncthreads();
-  for (int w = t; w < n; w += blockDim.x)
-    order_out.data[atomicAdd(&cur[NB - 1 - (int)min((long long)cost(w) * NB / m1, (long long)NB - 1)], 1)] = w;
+  for (int w = t; w < n; w += blockDim.x) order_out.data[atomicAdd(&cur[bucket(w)], 1)] = w;
   """
   )
   def block(
