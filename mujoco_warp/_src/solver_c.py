@@ -62,6 +62,7 @@ _C = os.environ.get("MJW_SOLVER_C", "1") == "1"
 NR_MAX = int(os.environ.get("MJW_C_NR", "128"))  # rows in shared memory
 _MAXREG = int(os.environ.get("MJW_C_MAXREG", "0"))
 _ORDER = os.environ.get("MJW_C_ORDER", "1") == "1"
+_ORDER_WAVES = float(os.environ.get("MJW_C_ORDER_WAVES", "2.0"))  # experiment: ordering above this many waves
 _LS_MAX = 40
 STUB = set(os.environ.get("MJW_C_STUB", "").split(","))  # experiment: phases compiled out (results wrong)
 # M (packed) in a per-world global scratch instead of shared memory (more worlds per SM)
@@ -1219,7 +1220,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   # heaviest worlds first when they take several waves (solver_fused._order)
   waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
-  order = solver_fused._order(d, m) if _ORDER and waves > 2.0 else None
+  order = solver_fused._order(d, m) if _ORDER and waves > _ORDER_WAVES else None
   if _NATIVE and m.nv <= 40:  # (the factorization's tail block in registers; 6-bit dofs in the row map)
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
