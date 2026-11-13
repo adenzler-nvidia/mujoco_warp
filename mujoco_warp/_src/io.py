@@ -1727,6 +1727,17 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
   m._tri_madr = wp.array(m._tri_madr_host, dtype=int)  # (experiment, see above)
+  # experiment: per row i of M, its entries (lower and upper) as M address | column << 16 (solver_cn MSPARSE)
+  rows = [[] for _ in range(mjm.nv)]
+  for i in range(mjm.nv):
+    for k in range(mjm.M_rownnz[i]):
+      madr = mjm.M_rowadr[i] + k
+      j = int(mjm.M_colind[madr])
+      rows[i].append(madr | (j << 16))
+      if j != i:
+        rows[j].append(madr | (i << 16))
+  m._M_rowptr = wp.array(np.cumsum([0] + [len(r) for r in rows]).astype(np.int32), dtype=int)
+  m._M_rowent = wp.array(np.array(sum(rows, []) or [0], dtype=np.int32), dtype=int)
   # experiment: whether a position-stage sensor reads actuator lengths (forward's merged transmission)
   m._sensor_actpos = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_ACTUATORPOS))
   # experiment: per body the dofs of its chain as bits (nv <= 64; contact supports by xor, solver_cn)
