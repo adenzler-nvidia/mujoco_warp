@@ -155,6 +155,62 @@ const int w = wid;
 if (w < 0) kpad[lane] = 0.f;  // (keeps the padding)
 #endif
 const float* qpos = &AT(float, qpos_in, w, 0);
+#if FRC
+// the force stage's actuator inputs of the first lane chunk, loaded now (as the row stage's below)
+int pa_dof = 0, pa_bt = 0;
+bool pa_cl = false, pa_fl = false;
+float pa_q = 0.f, pa_gear = 0.f, pa_c = 0.f, pa_clo = 0.f, pa_chi = 0.f, pa_g0 = 0.f;
+float pa_b0 = 0.f, pa_b1 = 0.f, pa_b2 = 0.f, pa_flo = 0.f, pa_fhi = 0.f;
+if (lane < NU) {
+  const int jnt = (&AT1(int, actuator_trnid, lane))[0];
+  pa_dof = AT1(int, jnt_dofadr, jnt);
+  pa_q = AT(float, qpos_in, w, AT1(int, jnt_qposadr, jnt));
+  pa_gear = BAT(float, actuator_gear, lane);
+#if ACT
+  const int ua = AT1(int, actuator_ctrladr, lane);
+  pa_c = AT(float, ctrl_in, w, ua);
+#if CLAMPCTRL
+  pa_cl = AT1(bool, actuator_ctrllimited, ua);
+  if (pa_cl) {
+    const float* cr = &BAT(float, actuator_ctrlrange, ua);
+    pa_clo = cr[0];
+    pa_chi = cr[1];
+  }
+#endif
+  pa_g0 = (&BAT(float, actuator_gainprm, lane))[0];
+  pa_bt = AT1(int, actuator_biastype, lane);
+  const float* bp = &BAT(float, actuator_biasprm, lane);
+  pa_b0 = bp[0];
+  pa_b1 = bp[1];
+  pa_b2 = bp[2];
+  pa_fl = AT1(bool, actuator_forcelimited, lane);
+  if (pa_fl) {
+    const float* fr = &BAT(float, actuator_forcerange, lane);
+    pa_flo = fr[0];
+    pa_fhi = fr[1];
+  }
+#endif
+}
+#endif
+#if ROWS
+// the row stage's inputs of its first lane chunk, loaded now (their latency hides behind the stages before it)
+#if RLIM
+const int pf_nlim = jnt_limited_slide_hinge_adr.shape[0];
+int pf_jnt = 0;
+float pf_q = 0.f, pf_lo = 0.f, pf_hi = 0.f, pf_mg = 0.f;
+if (lane < pf_nlim) {
+  pf_jnt = AT1(int, jnt_limited_slide_hinge_adr, lane);
+  pf_q = AT(float, qpos_in, w, AT1(int, jnt_qposadr, pf_jnt));
+  const float* rg = &BAT(float, jnt_range, pf_jnt);
+  pf_lo = rg[0];
+  pf_hi = rg[1];
+  pf_mg = BAT(float, jnt_margin, pf_jnt);
+}
+#endif
+#if RFRIC
+const float pf_fl = lane < NV_REAL ? BAT(float, dof_frictionloss, lane) : 0.f;
+#endif
+#endif
 
 // quaternions (w, x, y, z) as in mujoco_warp's math
 auto rot = [](const float* q, const float* v, float* r) {  // math.rot_vec_quat
@@ -576,10 +632,17 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   {
     __shared__ float sAF[NU > 0 ? NU : 1];
     for (int a = lane; a < NU; a += 32) {
-      const int jnt = (&AT1(int, actuator_trnid, a))[0];
-      const int dof = AT1(int, jnt_dofadr, jnt), qa = AT1(int, jnt_qposadr, jnt);
-      const float gear = BAT(float, actuator_gear, a);
-      const float len = AT(float, qpos_in, w, qa) * gear, vel = gear * qv[dof];
+      int dof;
+      float gear, qval;
+      if (a < 32) {
+        dof = pa_dof; gear = pa_gear; qval = pa_q;
+      } else {
+        const int jnt = (&AT1(int, actuator_trnid, a))[0];
+        dof = AT1(int, jnt_dofadr, jnt);
+        gear = BAT(float, actuator_gear, a);
+        qval = AT(float, qpos_in, w, AT1(int, jnt_qposadr, jnt));
+      }
+      const float len = qval * gear, vel = gear * qv[dof];
       if (!(SKIP & 16)) {
       AT(float, actuator_length_out, w, a) = len;
       }
@@ -594,24 +657,30 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       }
       float force = 0.f;
 #if ACT
-      const int ua = AT1(int, actuator_ctrladr, a);
-      float c = AT(float, ctrl_in, w, ua);
+      if (a < 32) {
+        const float c = pa_cl ? fminf(fmaxf(pa_c, pa_clo), pa_chi) : pa_c;
+        force = pa_g0 * c + (pa_bt == B_AFFINE ? pa_b0 + pa_b1 * len + pa_b2 * vel : 0.f);
+        if (pa_fl) force = fminf(fmaxf(force, pa_flo), pa_fhi);
+      } else {
+        const int ua = AT1(int, actuator_ctrladr, a);
+        float c = AT(float, ctrl_in, w, ua);
 #if CLAMPCTRL
-      if (AT1(bool, actuator_ctrllimited, ua)) {
-        const float* cr = &BAT(float, actuator_ctrlrange, ua);
-        c = fminf(fmaxf(c, cr[0]), cr[1]);
-      }
+        if (AT1(bool, actuator_ctrllimited, ua)) {
+          const float* cr = &BAT(float, actuator_ctrlrange, ua);
+          c = fminf(fmaxf(c, cr[0]), cr[1]);
+        }
 #endif
-      const float* gp = &BAT(float, actuator_gainprm, a);
-      float bias = 0.f;
-      if (AT1(int, actuator_biastype, a) == B_AFFINE) {
-        const float* bp = &BAT(float, actuator_biasprm, a);
-        bias = bp[0] + bp[1] * len + bp[2] * vel;
-      }
-      force = gp[0] * c + bias;
-      if (AT1(bool, actuator_forcelimited, a)) {
-        const float* fr = &BAT(float, actuator_forcerange, a);
-        force = fminf(fmaxf(force, fr[0]), fr[1]);
+        const float* gp = &BAT(float, actuator_gainprm, a);
+        float bias = 0.f;
+        if (AT1(int, actuator_biastype, a) == B_AFFINE) {
+          const float* bp = &BAT(float, actuator_biasprm, a);
+          bias = bp[0] + bp[1] * len + bp[2] * vel;
+        }
+        force = gp[0] * c + bias;
+        if (AT1(bool, actuator_forcelimited, a)) {
+          const float* fr = &BAT(float, actuator_forcerange, a);
+          force = fminf(fmaxf(force, fr[0]), fr[1]);
+        }
       }
 #endif
       AT(float, actuator_force_out, w, a) = force;
@@ -814,7 +883,7 @@ for (int s = lane; s < nsite; s += 32) {  // site frames
 #if RFRIC
   for (int d0 = 0; d0 < NV_REAL; d0 += 32) {
     const int d = d0 + lane;
-    const float fl = d < NV_REAL ? BAT(float, dof_frictionloss, d) : 0.f;
+    const float fl = d0 == 0 ? pf_fl : (d < NV_REAL ? BAT(float, dof_frictionloss, d) : 0.f);
     int efcid, rowadr;
     book(__ballot_sync(FULL, fl > 0.f), nf, efcid, rowadr);
     if (d < NV_REAL && !(SKIP & 64)) AT(int, dof_frictionadr_out, w, d) = efcid;
@@ -845,12 +914,18 @@ for (int s = lane; s < nsite; s += 32) {  // site frames
     float pos = 0.f, dmn = 0.f, dmx = 0.f, mg = 0.f;
     bool act = false;
     if (jl < jnt_limited_slide_hinge_adr.shape[0]) {
-      jnt = AT1(int, jnt_limited_slide_hinge_adr, jl);
-      const float* rg = &BAT(float, jnt_range, jnt);
-      const float q = AT(float, qpos_in, w, AT1(int, jnt_qposadr, jnt));
-      mg = BAT(float, jnt_margin, jnt);
-      dmn = q - rg[0];
-      dmx = rg[1] - q;
+      float q, lo, hi;
+      if (j0 == 0) {
+        jnt = pf_jnt; q = pf_q; lo = pf_lo; hi = pf_hi; mg = pf_mg;
+      } else {
+        jnt = AT1(int, jnt_limited_slide_hinge_adr, jl);
+        const float* rg = &BAT(float, jnt_range, jnt);
+        q = AT(float, qpos_in, w, AT1(int, jnt_qposadr, jnt));
+        lo = rg[0]; hi = rg[1];
+        mg = BAT(float, jnt_margin, jnt);
+      }
+      dmn = q - lo;
+      dmx = hi - q;
       pos = fminf(dmn, dmx) - mg;
       act = pos < 0.f;
     }
