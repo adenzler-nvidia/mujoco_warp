@@ -264,9 +264,13 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
     unsigned long long mk = MASK[c];
     const float* J = HJ + 3 * c * HK;
     float un = 0.f, u1 = 0.f, u2 = 0.f;
+#if UNROLL == 0
+    for (int k = 0; mk; k++) {{
+#else
     const int nsup = __popcll(mk);
 #pragma unroll UNROLL
     for (int k = 0; k < nsup; k++) {{  // (unrolled: the J loads of several dofs in flight)
+#endif
       float v = sV[off + __ffsll(mk) - 1];
       mk &= mk - 1;
       un += J[k] * v;
@@ -364,7 +368,9 @@ for (int it = 0; it <= opt_iterations; it++) {{
       ghi = (unsigned)(hm >> 32);
     }}
     int nblk = min(32, ncw - c0);
+#if UNROLL > 0
 #pragma unroll UNROLL
+#endif
     for (int i = 0; i < nblk; i++) {{
       unsigned lo = __shfl_sync(FULL, glo, i);
       float h0 = __shfl_sync(FULL, g0, i), h1 = __shfl_sync(FULL, g1, i), h2 = __shfl_sync(FULL, g2, i);
