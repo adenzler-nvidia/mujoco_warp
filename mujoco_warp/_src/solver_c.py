@@ -73,7 +73,8 @@ _COPY_UNROLL = os.environ.get("MJW_C_COPY_UNROLL", "1") == "1"
 # the Hessian assembly inlined (MJW_C_HESS_INLINE=0: a separate function)
 _LINEINFO = os.environ.get("MJW_C_LINEINFO") == "1"
 _OPQ = set(os.environ.get("MJW_C_OPQ", "top,ls,out").split(","))  # where w is made opaque (no hoisted addresses)
-_NCSH = int(os.environ.get("MJW_C_NCSH", "0"))  # contact records cached in shared memory per world
+_NCSH = int(os.environ.get("MJW_C_NCSH", "0"))
+_PAD = int(os.environ.get("MJW_C_PAD", "0"))  # experiment: extra shared bytes per world (fewer worlds per SM)  # contact records cached in shared memory per world
 _FACTOR_INLINE = False if os.environ.get("MJW_C_FACTOR_INLINE") == "0" else None
 _HESS_INLINE = False if os.environ.get("MJW_C_HESS_INLINE") == "0" else None
 
@@ -136,6 +137,9 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
       gM(1, Mg, w, i, v)
     else:
       sM_(1, i, v)
+
+  @wp.func_native(f"__shared__ float buf[{max(_PAD // 4, 1)}]; buf[i] = v;")
+  def sPad(i: int, v: float): ...
 
   @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
   def sL(op: int, i: int, v: float) -> float: ...
@@ -747,6 +751,9 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
           v = M_in[w, madr]
       mset(Mg, w, e, v)
     scale = 1.0 / wp.max(types.MJ_MINVAL, _warp_sum(tr))
+    if wp.static(_PAD > 0):
+      if lane == 99:
+        sPad(0, scale)
     for i in range(lane, NV, 32):
       q = qacc_warmstart_in[w, i]
       if wp.static(run_qacc_smooth):
