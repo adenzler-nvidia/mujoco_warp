@@ -962,15 +962,27 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
   return kernel
 
 
+_VELDERIV = {}
+
+
+def _velderiv_buffer(m: Model, d: Data):
+  key = id(d.qvel)
+  if key not in _VELDERIV or _VELDERIV[key][0] is not d.qvel:
+    _VELDERIV[key] = (d.qvel, wp.zeros((d.nworld, max(m.nactuator, 1)), dtype=float, device=d.qvel.device))
+  return _VELDERIV[key][1]
+
+
 def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   _, _, nlevel, body_depth = _kin_levels(m)
   kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, _LEAN)
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
   vel = False
+  frc = False
   if kin_cn._KIN_NATIVE and _M_ELEM:
     # com_vel and rne in the same kernel (qvel does not change before fwd_velocity); com_vel_rne skips once
     vel = with_com and kin_cn._KIN_VEL and velocity_fused_supported(m, d) and not (m.opt.enableflags & EnableBit.SLEEP)
+    frc = vel and getattr(d, "_in_forward", False) and kin_cn.frc_supported(m, d)
     kernel = kin_cn._kinematics_native(
       m.nbody,
       m.njnt if with_com else 0,
@@ -980,8 +992,16 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       vel,
       not (m.opt.disableflags & DisableBit.GRAVITY),
       not _LEAN or m.neq > 0 or bool(m.has_fluid),
+      frc,
+      m.nactuator,
+      not (m.opt.disableflags & DisableBit.ACTUATION),
+      not (m.opt.disableflags & DisableBit.CLAMPCTRL),
+      not (m.opt.disableflags & DisableBit.SPRING),
+      not (m.opt.disableflags & DisableBit.DAMPER),
     )
   d._kin_vel_done = vel
+  d._kin_frc = frc
+  d._kin_velderiv = _velderiv_buffer(m, d) if frc else None
   native = kin_cn._KIN_NATIVE and _M_ELEM
   extra = [
     m.opt.gravity,
@@ -992,6 +1012,40 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     d.cacc,
     d.cfrc_int,
     d.qfrc_bias,
+    d.ctrl,
+    d.qfrc_applied,
+    m.qpos_spring,
+    m.jnt_stiffness,
+    m.jnt_stiffnesspoly,
+    m.dof_damping,
+    m.dof_dampingpoly,
+    m.actuator_damping,
+    m.actuator_dampingpoly,
+    m.jnt_actfrclimited,
+    m.jnt_actfrcrange,
+    m.actuator_ctrladr,
+    m.actuator_ctrllimited,
+    m.actuator_ctrlrange,
+    m.actuator_gainprm,
+    m.actuator_biasprm,
+    m.actuator_biastype,
+    m.actuator_forcelimited,
+    m.actuator_forcerange,
+    d.actuator_length,
+    d.moment_rownnz,
+    d.moment_rowadr,
+    d.moment_colind,
+    d.actuator_moment,
+    d.actuator_velocity,
+    d.actuator_force,
+    d.qfrc_actuator,
+    d.qfrc_spring,
+    d.qfrc_damper,
+    d.qfrc_gravcomp,
+    d.qfrc_passive,
+    d.qfrc_smooth,
+    _velderiv_buffer(m, d) if frc else None,
+    m._jnt_act,
   ]
   if not native:
     extra = []

@@ -2767,7 +2767,10 @@ def _tri_madr(m: Model) -> wp.array:
 def _implicitfast_fused_launch(m: Model, d: Data):
   actuation = m.nactuator > 0 and not (m.opt.disableflags & DisableBit.ACTUATION)
   damper = not (m.opt.disableflags & DisableBit.DAMPER)
-  vel = derivative.actuator_vel_deriv(m, d) if actuation else None
+  vel = getattr(d, "_kin_velderiv", None)  # (from the native kinematics kernel of this step)
+  d._kin_velderiv = None
+  if actuation and vel is None:
+    vel = derivative.actuator_vel_deriv(m, d)
   kernel = _implicitfast_fused(m.nv, actuation, damper)
   if _IMPL_NATIVE and m.nv <= 40:
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
@@ -2931,7 +2934,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True, skip_transmission: b
 
   if sleep_enabled:
     island.island(m, d)
-  if not skip_transmission:  # (else _forward's merged actuator kernel)
+  if not skip_transmission and not getattr(d, "_kin_frc", False):  # (else a merged / native kernel)
     smooth.transmission(m, d)
   if m.opt.integrator == IntegratorType.DISCRETE:
     derivative.eff_build(m, d)
@@ -3994,9 +3997,10 @@ def _qfrc_actuator_scatter(m: Model, d: Data):
 @event_scope
 def fwd_velocity(m: Model, d: Data):
   """Velocity-dependent computations."""
+  frc = getattr(d, "_kin_frc", False)  # (actuator velocities, passive forces: the native kinematics kernel)
   wp.launch(
     _actuator_velocity,
-    dim=(d.nworld, m.nactuator),
+    dim=(d.nworld, 0 if frc else m.nactuator),
     inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
     outputs=[d.actuator_velocity],
   )
@@ -4013,7 +4017,8 @@ def fwd_velocity(m: Model, d: Data):
     smooth.com_vel_rne(m, d)
   else:
     smooth.com_vel(m, d)
-  passive.passive(m, d)
+  if not frc:
+    passive.passive(m, d)
   if not fused:
     smooth.rne(m, d)
   smooth.tendon_bias(m, d, d.qfrc_bias)
@@ -4656,6 +4661,8 @@ def _qfrc_actuator_gravcomp_limits(
 @event_scope
 def fwd_actuation(m: Model, d: Data):
   """Actuation-dependent computations."""
+  if getattr(d, "_kin_frc", False):  # (the native kinematics kernel of this _forward)
+    return
   if not m.nactuator or (m.opt.disableflags & DisableBit.ACTUATION):
     d.act_dot.zero_()
     d.qfrc_actuator.zero_()
@@ -4865,6 +4872,9 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
 
 
 def _qfrc_smooth_launch(m: Model, d: Data, enable_sleep: bool):
+  if getattr(d, "_kin_frc", False):  # (qfrc_smooth from the native kinematics kernel)
+    xfrc_accumulate(m, d, d.qfrc_smooth)
+    return
   wp.launch(
     _qfrc_smooth(enable_sleep),
     dim=(d.nworld, m.nv),
@@ -4916,6 +4926,15 @@ def _energy_vel(m: Model, d: Data):
 
 
 def _forward(m: Model, d: Data, skip_sensor: bool = False):
+  d._in_forward = True  # (kin_cn's fused actuation stage: only within one _forward)
+  try:
+    _forward_body(m, d, skip_sensor)
+  finally:
+    d._in_forward = False
+    d._kin_frc = False
+
+
+def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
   check_discrete(m)
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
   if sleep_enabled:
@@ -4926,6 +4945,8 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   merged = not pre and merged_supported(m, d)
   trn_merged = merged and not m.nacttrnbody and not m._sensor_actpos
   fwd_position(m, d, factorize=False, skip_transmission=trn_merged)
+  if getattr(d, "_kin_frc", False):  # (actuation and passive forces already done: the plain path)
+    pre = merged = False
   if not skip_sensor:
     d.sensordata.zero_()
     sensor.sensor_pos(m, d)

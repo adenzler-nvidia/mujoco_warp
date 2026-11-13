@@ -28,6 +28,24 @@ from mujoco_warp._src.warp_util import cache_kernel
 _KIN_NATIVE = os.environ.get("MJW_KIN_NATIVE", "1") == "1"
 # com_vel and rne (bias forces) in the same kernel; smooth.com_vel_rne then skips its launch
 _KIN_VEL = os.environ.get("MJW_KIN_VEL", "1") == "1"
+# actuation, passive forces and qfrc_smooth in the same kernel (inside forward._forward only; see frc_supported)
+_KIN_FRC = os.environ.get("MJW_KIN_FRC", "1") == "1"
+
+
+def frc_supported(m: types.Model, d: types.Data) -> bool:
+  dis = m.opt.disableflags
+  return (
+    _KIN_FRC
+    and m._frc_ok
+    and m.nhistory == 0
+    and not m.has_fluid
+    and not m.flg_adhesion
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and m.opt.integrator != types.IntegratorType.DISCRETE
+    and not (m.callback.control or m.callback.act_dyn or m.callback.act_gain or m.callback.act_bias or m.callback.passive)
+    and not (dis & types.DisableBit.ACTUATION)
+  )
+
 
 _SRC = r"""
 #define NBODY @NBODY@
@@ -39,6 +57,13 @@ _SRC = r"""
 #define VEL @VEL@
 #define GRAV @GRAV@
 #define VWRITE @VWRITE@
+#define FRC @FRC@
+#define ACT @ACT@
+#define CLAMPCTRL @CLAMPCTRL@
+#define SPRING @SPRING@
+#define DAMPER @DAMPER@
+#define NU @NU@
+#define B_AFFINE @B_AFFINE@
 #define ABL @ABL@  // experiment (timing only, results wrong): 1 skip the velocity level loop, 2 forces, 4 bias sums
 #define O_VACC @O_VACC@
 #define NSH @NSH@
@@ -63,6 +88,9 @@ _SRC = r"""
 #define BAT(T, a, i) AT(T, a, w % (a).shape[0], i)  // batched model field
 
 __shared__ float sP[3 * NBODY], sQ[4 * NBODY];
+#if VEL
+__shared__ float qv[NV];  // (the velocity and force stages)
+#endif
 #if WITH_COM
 __shared__ float sh[NSH];
 #endif
@@ -360,7 +388,6 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   {
     float* svel = sh + O_XIPOS;
     float* sacc = sh + O_VACC;
-    __shared__ float qv[NV];
     for (int d = lane; d < NV_REAL; d += 32) qv[d] = AT(float, qvel_in, w, d);
     auto mcross = [](const float* u, const float* v, float* r) {  // math.motion_cross
       r[0] = u[1] * v[2] - u[2] * v[1]; r[1] = u[2] * v[0] - u[0] * v[2]; r[2] = u[0] * v[1] - u[1] * v[0];
@@ -473,6 +500,115 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     __syncwarp();
   }
 #endif
+
+#if FRC
+  // actuation, passive forces and qfrc_smooth for the supported subset (kin_cn.frc_supported): joint transmissions on
+  // hinge / slide joints, at most one actuator per joint, dyntype none, fixed gain, affine or no bias; dof springs on
+  // hinge / slide joints, dof dampers; no gravcomp, tendons, plasticity (forward.fwd_actuation, passive.passive)
+  {
+    __shared__ float sAF[NU > 0 ? NU : 1];
+    for (int a = lane; a < NU; a += 32) {
+      const int jnt = (&AT1(int, actuator_trnid, a))[0];
+      const int dof = AT1(int, jnt_dofadr, jnt), qa = AT1(int, jnt_qposadr, jnt);
+      const float gear = BAT(float, actuator_gear, a);
+      const float len = AT(float, qpos_in, w, qa) * gear, vel = gear * qv[dof];
+      AT(float, actuator_length_out, w, a) = len;
+      AT(int, moment_rownnz_out, w, a) = 1;
+      AT(int, moment_rowadr_out, w, a) = a;
+      AT(int, moment_colind_out, w, a) = dof;
+      AT(float, actuator_moment_out, w, a) = gear;
+      AT(float, actuator_velocity_out, w, a) = vel;
+      float force = 0.f;
+#if ACT
+      const int ua = AT1(int, actuator_ctrladr, a);
+      float c = AT(float, ctrl_in, w, ua);
+#if CLAMPCTRL
+      if (AT1(bool, actuator_ctrllimited, ua)) {
+        const float* cr = &BAT(float, actuator_ctrlrange, ua);
+        c = fminf(fmaxf(c, cr[0]), cr[1]);
+      }
+#endif
+      const float* gp = &BAT(float, actuator_gainprm, a);
+      float bias = 0.f;
+      if (AT1(int, actuator_biastype, a) == B_AFFINE) {
+        const float* bp = &BAT(float, actuator_biasprm, a);
+        bias = bp[0] + bp[1] * len + bp[2] * vel;
+      }
+      force = gp[0] * c + bias;
+      if (AT1(bool, actuator_forcelimited, a)) {
+        const float* fr = &BAT(float, actuator_forcerange, a);
+        force = fminf(fmaxf(force, fr[0]), fr[1]);
+      }
+#endif
+      AT(float, actuator_force_out, w, a) = force;
+      sAF[a] = force;
+    }
+    __syncwarp();
+    for (int d = lane; d < NV_REAL; d += 32) {
+      const int jnt = AT1(int, dof_jntid, d), act = AT1(int, jnt_actuatorid, jnt);
+      float qa = 0.f;
+#if ACT
+      const int ja = AT1(int, jnt_act, jnt);  // (jnt_actuatorid: only actuators with damping / armature)
+      if (ja >= 0) qa = BAT(float, actuator_gear, ja) * sAF[ja];
+      if (AT1(bool, jnt_actfrclimited, jnt)) {
+        const float* fr = &BAT(float, jnt_actfrcrange, jnt);
+        qa = fminf(fmaxf(qa, fr[0]), fr[1]);
+      }
+#endif
+      AT(float, qfrc_actuator_out, w, d) = qa;
+      float damper = 0.f, spring = 0.f;
+#if DAMPER
+      float damping = BAT(float, dof_damping, d), p0 = (&BAT(float, dof_dampingpoly, d))[0], p1 = (&BAT(float, dof_dampingpoly, d))[1];
+      if (act >= 0) {
+        const float g = BAT(float, actuator_gear, act), g2 = g * g;
+        damping += BAT(float, actuator_damping, act) * g2;
+        p0 += (&BAT(float, actuator_dampingpoly, act))[0] * g2;
+        p1 += (&BAT(float, actuator_dampingpoly, act))[1] * g2;
+      }
+      if (damping != 0.f || p0 != 0.f || p1 != 0.f) {
+        const float v = qv[d], x = fabsf(v);
+        damper = -v * (damping + p0 * x + p1 * x * x);
+      }
+#endif
+#if SPRING
+      const int jt = AT1(int, jnt_type, jnt);
+      if (jt == J_HINGE || jt == J_SLIDE) {
+        const float st = BAT(float, jnt_stiffness, jnt), s0 = (&BAT(float, jnt_stiffnesspoly, jnt))[0], s1 = (&BAT(float, jnt_stiffnesspoly, jnt))[1];
+        if (st != 0.f || s0 != 0.f || s1 != 0.f) {
+          const int qa2 = AT1(int, jnt_qposadr, jnt);
+          const float fdif = AT(float, qpos_in, w, qa2) - BAT(float, qpos_spring, qa2);
+          spring = -fdif * (st + s0 * fdif + s1 * fdif * fdif);
+        }
+      }
+#endif
+      AT(float, qfrc_damper_out, w, d) = damper;
+      AT(float, qfrc_spring_out, w, d) = spring;
+#if GRAV
+      AT(float, qfrc_gravcomp_out, w, d) = 0.f;
+#endif
+      const float passive = spring + damper;
+      AT(float, qfrc_passive_out, w, d) = passive;
+      AT(float, qfrc_smooth_out, w, d) = passive - AT(float, qfrc_bias_out, w, d) + qa + AT(float, qfrc_applied_in, w, d);
+    }
+    __syncwarp();
+#if ACT
+    for (int a = lane; a < NU; a += 32) {  // derivative._qderiv_actuator_passive_vel (fixed gain: the bias' velocity term)
+      float vd = AT1(int, actuator_biastype, a) == B_AFFINE ? (&BAT(float, actuator_biasprm, a))[2] : 0.f;
+      if (vd != 0.f && AT1(bool, actuator_forcelimited, a)) {
+        const float* fr = &BAT(float, actuator_forcerange, a);
+        if (sAF[a] <= fr[0] || sAF[a] >= fr[1]) vd = 0.f;
+      }
+      const int jnt = (&AT1(int, actuator_trnid, a))[0];
+      if (vd != 0.f && AT1(bool, jnt_actfrclimited, jnt)) {
+        const float* fr = &BAT(float, jnt_actfrcrange, jnt);
+        const float qa = AT(float, qfrc_actuator_out, w, AT1(int, jnt_dofadr, jnt));  // (written above by this warp)
+        if (qa <= fr[0] || qa >= fr[1]) vd = 0.f;
+      }
+      AT(float, vel_deriv_out, w, a) = vd;
+    }
+#endif
+  }
+#endif
   // M: F_i = crb cdof_i per dof and the diagonal, then the other entries one per lane
   for (int d = lane; d < NV_REAL; d += 32) {
     const float* i = sh + O_CRB + 10 * AT1(int, dof_bodyid, d);
@@ -541,7 +677,20 @@ for (int s = lane; s < nsite; s += 32) {  // site frames
 
 @cache_kernel
 def _kinematics_native(
-  nbody: int, njnt: int, nv: int, with_com: bool, lean: bool, vel: bool = False, grav: bool = True, vwrite: bool = False
+  nbody: int,
+  njnt: int,
+  nv: int,
+  with_com: bool,
+  lean: bool,
+  vel: bool = False,
+  grav: bool = True,
+  vwrite: bool = False,
+  frc: bool = False,
+  nu: int = 0,
+  act: bool = True,
+  clampctrl: bool = True,
+  spring: bool = True,
+  damper: bool = True,
 ):
   njnt1 = max(njnt, 1)
   nv1 = max(nv, 1)
@@ -563,6 +712,13 @@ def _kinematics_native(
     "VEL": int(vel and with_com),
     "GRAV": int(grav),
     "VWRITE": int(vwrite),
+    "FRC": int(frc and vel and with_com),
+    "ACT": int(act),
+    "CLAMPCTRL": int(clampctrl),
+    "SPRING": int(spring),
+    "DAMPER": int(damper),
+    "NU": nu,
+    "B_AFFINE": int(types.BiasType.AFFINE),
     "ABL": int(os.environ.get("MJW_KIN_ABL", "0")),
     "O_VACC": o_vacc,
     "NSH": nsh,
@@ -653,6 +809,40 @@ def _kinematics_native(
     cacc_out: wp.array2d[wp.spatial_vector],
     cfrc_int_out: wp.array2d[wp.spatial_vector],
     qfrc_bias_out: wp.array2d[float],
+    ctrl_in: wp.array2d[float],
+    qfrc_applied_in: wp.array2d[float],
+    qpos_spring: wp.array2d[float],
+    jnt_stiffness: wp.array2d[float],
+    jnt_stiffnesspoly: wp.array2d[wp.vec2],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    jnt_actfrclimited: wp.array[bool],
+    jnt_actfrcrange: wp.array2d[wp.vec2],
+    actuator_ctrladr: wp.array[int],
+    actuator_ctrllimited: wp.array[bool],
+    actuator_ctrlrange: wp.array2d[wp.vec2],
+    actuator_gainprm: wp.array2d[types.vec10],
+    actuator_biasprm: wp.array2d[types.vec10],
+    actuator_biastype: wp.array[int],
+    actuator_forcelimited: wp.array[bool],
+    actuator_forcerange: wp.array2d[wp.vec2],
+    actuator_length_out: wp.array2d[float],
+    moment_rownnz_out: wp.array2d[int],
+    moment_rowadr_out: wp.array2d[int],
+    moment_colind_out: wp.array2d[int],
+    actuator_moment_out: wp.array2d[float],
+    actuator_velocity_out: wp.array2d[float],
+    actuator_force_out: wp.array2d[float],
+    qfrc_actuator_out: wp.array2d[float],
+    qfrc_spring_out: wp.array2d[float],
+    qfrc_damper_out: wp.array2d[float],
+    qfrc_gravcomp_out: wp.array2d[float],
+    qfrc_passive_out: wp.array2d[float],
+    qfrc_smooth_out: wp.array2d[float],
+    vel_deriv_out: wp.array2d[float],
+    jnt_act: wp.array[int],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False)
@@ -727,6 +917,40 @@ def _kinematics_native(
     cacc_out: wp.array2d[wp.spatial_vector],
     cfrc_int_out: wp.array2d[wp.spatial_vector],
     qfrc_bias_out: wp.array2d[float],
+    ctrl_in: wp.array2d[float],
+    qfrc_applied_in: wp.array2d[float],
+    qpos_spring: wp.array2d[float],
+    jnt_stiffness: wp.array2d[float],
+    jnt_stiffnesspoly: wp.array2d[wp.vec2],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    jnt_actfrclimited: wp.array[bool],
+    jnt_actfrcrange: wp.array2d[wp.vec2],
+    actuator_ctrladr: wp.array[int],
+    actuator_ctrllimited: wp.array[bool],
+    actuator_ctrlrange: wp.array2d[wp.vec2],
+    actuator_gainprm: wp.array2d[types.vec10],
+    actuator_biasprm: wp.array2d[types.vec10],
+    actuator_biastype: wp.array[int],
+    actuator_forcelimited: wp.array[bool],
+    actuator_forcerange: wp.array2d[wp.vec2],
+    actuator_length_out: wp.array2d[float],
+    moment_rownnz_out: wp.array2d[int],
+    moment_rowadr_out: wp.array2d[int],
+    moment_colind_out: wp.array2d[int],
+    actuator_moment_out: wp.array2d[float],
+    actuator_velocity_out: wp.array2d[float],
+    actuator_force_out: wp.array2d[float],
+    qfrc_actuator_out: wp.array2d[float],
+    qfrc_spring_out: wp.array2d[float],
+    qfrc_damper_out: wp.array2d[float],
+    qfrc_gravcomp_out: wp.array2d[float],
+    qfrc_passive_out: wp.array2d[float],
+    qfrc_smooth_out: wp.array2d[float],
+    vel_deriv_out: wp.array2d[float],
+    jnt_act: wp.array[int],
   ):
     wid, lane = wp.tid()
     kin_world(
@@ -801,6 +1025,40 @@ def _kinematics_native(
       cacc_out,
       cfrc_int_out,
       qfrc_bias_out,
+      ctrl_in,
+      qfrc_applied_in,
+      qpos_spring,
+      jnt_stiffness,
+      jnt_stiffnesspoly,
+      dof_damping,
+      dof_dampingpoly,
+      actuator_damping,
+      actuator_dampingpoly,
+      jnt_actfrclimited,
+      jnt_actfrcrange,
+      actuator_ctrladr,
+      actuator_ctrllimited,
+      actuator_ctrlrange,
+      actuator_gainprm,
+      actuator_biasprm,
+      actuator_biastype,
+      actuator_forcelimited,
+      actuator_forcerange,
+      actuator_length_out,
+      moment_rownnz_out,
+      moment_rowadr_out,
+      moment_colind_out,
+      actuator_moment_out,
+      actuator_velocity_out,
+      actuator_force_out,
+      qfrc_actuator_out,
+      qfrc_spring_out,
+      qfrc_damper_out,
+      qfrc_gravcomp_out,
+      qfrc_passive_out,
+      qfrc_smooth_out,
+      vel_deriv_out,
+      jnt_act,
     )
 
   return kernel

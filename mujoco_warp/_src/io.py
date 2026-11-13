@@ -1750,6 +1750,27 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m._body_child_adr = wp.array(cadr, dtype=int)
   m._body_child_num = wp.array(nch, dtype=int)
   m._body_child = wp.array(child, dtype=int)
+  # experiment: whether kin_cn's fused actuation / passive stage covers the model (kin_cn.frc_supported)
+  frc_ok = mjm.ntendon == 0 and mjm.na == 0 and int(getattr(mjm, "nplastic", 0)) == 0 and not np.any(mjm.body_gravcomp)
+  nact = mjm.actuator_trntype.shape[0]  # (nu counts controls)
+  if nact:
+    trn_jnt = mjm.actuator_trnid[:, 0]
+    frc_ok = frc_ok and bool(
+      np.all(np.isin(mjm.actuator_trntype, (mujoco.mjtTrn.mjTRN_JOINT, mujoco.mjtTrn.mjTRN_JOINTINPARENT)))
+      and np.all(np.isin(mjm.jnt_type[trn_jnt], (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)))
+      and len(np.unique(trn_jnt)) == nact
+      and np.all(mjm.actuator_dyntype == mujoco.mjtDyn.mjDYN_NONE)
+      and np.all(mjm.actuator_gaintype == mujoco.mjtGain.mjGAIN_FIXED)
+      and np.all(np.isin(mjm.actuator_biastype, (mujoco.mjtBias.mjBIAS_NONE, mujoco.mjtBias.mjBIAS_AFFINE)))
+      and np.all(mjm.actuator_ctrlnum == 1)
+    )
+  ballfree = np.isin(mjm.jnt_type, (mujoco.mjtJoint.mjJNT_FREE, mujoco.mjtJoint.mjJNT_BALL))
+  frc_ok = frc_ok and not np.any(mjm.jnt_stiffness[ballfree]) and not np.any(mjm.jnt_stiffnesspoly[ballfree])
+  m._frc_ok = bool(frc_ok)
+  jnt_act = np.full(max(mjm.njnt, 1), -1, dtype=np.int32)  # the joint's actuator (frc_ok: at most one)
+  if frc_ok and nact:
+    jnt_act[mjm.actuator_trnid[:, 0]] = np.arange(nact)
+  m._jnt_act = wp.array(jnt_act, dtype=int)
   warp_util.mark_batched(m)
   return m
 
