@@ -1202,11 +1202,6 @@ def _mg(m: types.Model, d: types.Data):
   return _MG[key][1]
 
 
-def order_wanted(m: types.Model, d: types.Data) -> bool:
-  """Whether the native solve orders its worlds (solve_c)."""
-  return supported(m, d) and _NATIVE and m.nv <= 40 and _ORDER and d.nworld / max(1, 8 * d.qacc.device.sm_count) > _ORDER_WAVES
-
-
 def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   """Newton solve (see module docstring); the worlds it cannot take go to solver_fused."""
   from mujoco_warp._src import constraint  # noqa: PLC0415
@@ -1225,10 +1220,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   # heaviest worlds first when they take several waves (solver_fused._order)
   waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
-  order = getattr(d, "_early_order", None)  # (computed concurrently from the last step's costs: smooth)
-  d._early_order = None
-  if order is None:
-    order = solver_fused._order(d, m) if _ORDER and waves > _ORDER_WAVES else None
+  order = solver_fused._order(d, m) if _ORDER and waves > _ORDER_WAVES else None
   if _NATIVE and m.nv <= 40:  # (the factorization's tail block in registers; 6-bit dofs in the row map)
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 

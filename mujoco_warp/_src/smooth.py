@@ -1200,17 +1200,11 @@ def kinematics_com_crb(m: Model, d: Data):
   if getattr(d, "_kin_frc", False) and _SIDE_FT and d.qvel.device.is_cuda:
     # J' xfrc_applied into qfrc_smooth on a side stream, concurrent with collision and the constraints (joined by
     # forward._qfrc_smooth_launch before anything reads qfrc_smooth)
-    from mujoco_warp._src import solver_c  # noqa: PLC0415
-    from mujoco_warp._src import solver_fused  # noqa: PLC0415
     from mujoco_warp._src import support  # noqa: PLC0415
 
     side = _side_stream(d.qvel.device)
-    d._early_order = None
     with wp.ScopedStream(side, sync_enter=True):
       support.xfrc_accumulate(m, d, d.qfrc_smooth)
-      cost = solver_fused.order_cost_buffer(d)
-      if cost is not None and solver_c.order_wanted(m, d):  # (the solve's world order from the last step's costs)
-        d._early_order = solver_fused._order(d, m, cost)
     d._side_ft = side
 
 
