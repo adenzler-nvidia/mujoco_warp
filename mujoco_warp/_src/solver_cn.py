@@ -29,7 +29,8 @@ from mujoco_warp._src.warp_util import cache_kernel
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "0"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL", "1") == "1"
-_CPAIR = os.environ.get("MJW_CN_CPAIR", "1") == "1"  # the support pair table in constant memory
+# the support pair table: 0 shared memory, 1 constant memory (divergent reads: slow), 2 per-lane registers
+_CPAIR = int(os.environ.get("MJW_CN_CPAIR", "2"))
 _LS_MAX = 40
 
 _SRC = r"""
@@ -72,7 +73,7 @@ _SRC = r"""
 #define V_MP (5 * NV)
 #define V_JTF (5 * NV)
 #define FULL 0xffffffffu
-#if CPAIR
+#if CPAIR == 1
 #define sPair cPair
 #endif
 #define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
@@ -86,7 +87,7 @@ __shared__ float sM[NTRI];
 __shared__ float sL[NTRI], sV[6 * NV], sJar[NR], sJv[NR], sCoef[NR], sGJ[6 * HK];
 __shared__ signed char sZ[NR], sMap[NR];
 __shared__ unsigned char sDof[NR], sGd[HK];
-#if !CPAIR
+#if CPAIR == 0
 __shared__ unsigned short sPair[NPAIR];
 #endif
 __shared__ __align__(16) float sbx[2 * (HS + 32)];
@@ -122,7 +123,7 @@ auto cost = [](float x, float D, float f, int kind) {{
   return 0.5f * D * x * x;
 }};
 
-#if CPAIR
+#if CPAIR == 1
 static __constant__ unsigned short cPair[NPAIR] = {{{PAIRS}}};
 #endif
 const int lane = threadIdx.x & 31;
@@ -149,7 +150,7 @@ const float* HJ = ROW(const float, hJ_in, w);
 int bad = nefc > NR || ncw > hncs;
 if (!bad) {{
   for (int r = lane; r < NR; r += 32) sMap[r] = -1;
-#if !CPAIR
+#if CPAIR == 0
   for (int q = lane; q < NPAIR; q += 32) {{  // support pair q -> (a, b), a >= b
     int a = (int)((sqrtf((float)(8 * q + 1)) - 1.f) * 0.5f);
     if ((a + 1) * (a + 2) / 2 <= q) a++;
@@ -247,6 +248,20 @@ for (int r = lane; r < nefc; r += 32) {{
 __syncwarp();
 
 MARK(0);
+#if CPAIR == 2
+unsigned short rPair[HPAIRS];  // this lane's support pairs q = lane + 32 jj -> (a, b), a >= b
+#pragma unroll
+for (int jj = 0; jj < HPAIRS; jj++) {{
+  int q = lane + 32 * jj;
+  int a = (int)((sqrtf((float)(8 * q + 1)) - 1.f) * 0.5f);
+  if ((a + 1) * (a + 2) / 2 <= q) a++;
+  if (a * (a + 1) / 2 > q) a--;
+  rPair[jj] = (unsigned short)(a | (q - a * (a + 1) / 2) << 8);
+}}
+#define PAIR(jj, q) rPair[jj]
+#else
+#define PAIR(jj, q) sPair[q]
+#endif
 const int i0 = lane, i1 = lane + 32;
 int niter = 0, first = 1;
 float id0 = 1.f, id1 = 1.f;
@@ -412,7 +427,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
           for (int jj = 0; jj < HPAIRS; jj++) {{
             int q = lane + 32 * jj;
             if (q < npairs) {{
-              int pp = sPair[q], pa = pp & 255, pb = pp >> 8;
+              int pp = PAIR(jj, q), pa = pp & 255, pb = pp >> 8;
               hv[jj] += sGJ[pa] * sGJ[3 * HK + pb] + sGJ[HK + pa] * sGJ[4 * HK + pb] + sGJ[2 * HK + pa] * sGJ[5 * HK + pb];
             }}
           }}
@@ -421,7 +436,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
         for (int jj = 0; jj < HPAIRS; jj++) {{
           int q = lane + 32 * jj;
           if (q < npairs) {{
-            int pp = sPair[q];
+            int pp = PAIR(jj, q);
             int he = TRI(sGd[pp & 255], sGd[pp >> 8]);
             sL[he] += hv[jj];
           }}
