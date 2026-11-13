@@ -30,7 +30,7 @@ _KIN_NATIVE = os.environ.get("MJW_KIN_NATIVE", "1") == "1"
 _KIN_VEL = os.environ.get("MJW_KIN_VEL", "1") == "1"
 # actuation, passive forces and qfrc_smooth in the same kernel (inside forward._forward only; see frc_supported)
 _KIN_FRC = os.environ.get("MJW_KIN_FRC", "1") == "1"
-_KIN_SKIP = int(os.environ.get("MJW_KIN_SKIP", "53"))  # experiment (lean): outputs not to write, see SKIP
+_KIN_SKIP = int(os.environ.get("MJW_KIN_SKIP", "0"))  # experiment (lean): outputs not to write, see SKIP
 
 
 def frc_supported(m: types.Model, d: types.Data) -> bool:
@@ -92,10 +92,6 @@ _SRC = r"""
 __shared__ float sP[3 * NBODY], sQ[4 * NBODY];
 #if VEL
 __shared__ float qv[NV];  // (the velocity and force stages)
-#endif
-#define XFRC (FRC && VEL)
-#if XFRC
-__shared__ float sXF[NV];  // J' xfrc_applied per dof
 #endif
 #if WITH_COM
 __shared__ float sh[NSH];
@@ -486,20 +482,6 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         f[5] += cv[0] * ic[4] - cv[1] * ic[3];
       }
       for (int k = 0; k < 6; k++) ci[k] = f[k];
-#if XFRC
-      {  // support.apply_ft of xfrc_applied as a body wrench at the root's subtree com (into this body's dead cvel slot)
-        const float* ft = &AT(float, xfrc_applied_in, w, b);
-        const float* xi = &AT(float, xipos_out, w, b);  // (written by this warp, synced since)
-        const int root = AT1(int, body_rootid, b);
-        const float o0 = xi[0] - sh[O_SCOM + 3 * root], o1 = xi[1] - sh[O_SCOM + 3 * root + 1],
-                    o2 = xi[2] - sh[O_SCOM + 3 * root + 2];
-        float* wr = svel + 6 * b;
-        wr[0] = ft[3] + (o1 * ft[2] - o2 * ft[1]);
-        wr[1] = ft[4] + (o2 * ft[0] - o0 * ft[2]);
-        wr[2] = ft[5] + (o0 * ft[1] - o1 * ft[0]);
-        wr[3] = ft[0]; wr[4] = ft[1]; wr[5] = ft[2];
-      }
-#endif
     }
     __syncwarp();
 #if VWRITE
@@ -524,12 +506,6 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
       const float* c = sh + O_CDOF + 6 * d;
       AT(float, qfrc_bias_out, w, d) = c[0] * t6[0] + c[1] * t6[1] + c[2] * t6[2] + c[3] * t6[3] + c[4] * t6[4] + c[5] * t6[5];
-#if XFRC
-      float w6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
-        for (int k = 0; k < 6; k++) w6[k] += svel[6 * j + k];
-      sXF[d] = c[0] * w6[0] + c[1] * w6[1] + c[2] * w6[2] + c[3] * w6[3] + c[4] * w6[4] + c[5] * w6[5];
-#endif
     }
     __syncwarp();
   }
@@ -634,11 +610,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       if (!(SKIP & 16)) {
       AT(float, qfrc_passive_out, w, d) = passive;
       }
-      float smooth = passive - AT(float, qfrc_bias_out, w, d) + qa + AT(float, qfrc_applied_in, w, d);
-#if XFRC
-      smooth += sXF[d];
-#endif
-      AT(float, qfrc_smooth_out, w, d) = smooth;
+      AT(float, qfrc_smooth_out, w, d) = passive - AT(float, qfrc_bias_out, w, d) + qa + AT(float, qfrc_applied_in, w, d);
     }
     __syncwarp();
 #if ACT
@@ -894,7 +866,6 @@ def _kinematics_native(
     qfrc_smooth_out: wp.array2d[float],
     vel_deriv_out: wp.array2d[float],
     jnt_act: wp.array[int],
-    xfrc_applied_in: wp.array2d[wp.spatial_vector],
   ): ...
 
   # no grid-stride loop: the compiler would keep loop-invariant addresses live through the whole body (222 vs 72
@@ -1005,7 +976,6 @@ def _kinematics_native(
     qfrc_smooth_out: wp.array2d[float],
     vel_deriv_out: wp.array2d[float],
     jnt_act: wp.array[int],
-    xfrc_applied_in: wp.array2d[wp.spatial_vector],
   ):
     wid, lane = wp.tid()
     kin_world(
@@ -1114,7 +1084,6 @@ def _kinematics_native(
       qfrc_smooth_out,
       vel_deriv_out,
       jnt_act,
-      xfrc_applied_in,
     )
 
   return kernel

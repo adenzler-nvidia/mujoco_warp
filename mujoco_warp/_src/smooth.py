@@ -1046,7 +1046,6 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     d.qfrc_smooth,
     _velderiv_buffer(m, d) if frc else None,
     m._jnt_act,
-    d.xfrc_applied,
   ]
   if not native:
     extra = []
