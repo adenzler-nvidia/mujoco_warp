@@ -983,7 +983,21 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     )
   d._kin_vel_done = vel
   native = kin_cn._KIN_NATIVE and _M_ELEM
-  extra = [m.opt.gravity, m.body_dofadr, d.qvel, d.cvel, d.cdof_dot, d.cacc, d.cfrc_int, d.qfrc_bias] if native else []
+  extra = [
+    m.opt.gravity,
+    m.body_dofadr,
+    d.qvel,
+    d.cvel,
+    d.cdof_dot,
+    d.cacc,
+    d.cfrc_int,
+    d.qfrc_bias,
+    m._body_child_adr,
+    m._body_child_num,
+    m._body_child,
+  ]
+  if not native:
+    extra = []
   com_outputs = [d.subtree_com, d.cinert, d.cdof, d.crb, d.M] if with_com else [None, None, None, None, None]
   wp.launch_tiled(
     kernel,

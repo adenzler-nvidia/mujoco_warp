@@ -1738,6 +1738,18 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         bits |= 1 << int(mjm.body_dofadr[b] + k)
       dmask[b] = np.uint64(bits)
   m._body_dofmask = wp.array(dmask, dtype=wp.uint64)
+  # experiment: children of each body (CSR; kin_cn's bottom-up subtree sums)
+  nch = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody).astype(np.int32) if mjm.nbody > 1 else np.zeros(1, np.int32)
+  cadr = np.concatenate([[0], np.cumsum(nch)[:-1]]).astype(np.int32)
+  child = np.zeros(max(1, mjm.nbody - 1), dtype=np.int32)
+  fill = cadr.copy()
+  for b in range(1, mjm.nbody):
+    p_ = mjm.body_parentid[b]
+    child[fill[p_]] = b
+    fill[p_] += 1
+  m._body_child_adr = wp.array(cadr, dtype=int)
+  m._body_child_num = wp.array(nch, dtype=int)
+  m._body_child = wp.array(child, dtype=int)
   warp_util.mark_batched(m)
   return m
 
