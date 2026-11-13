@@ -72,7 +72,7 @@ _HCHUNK = int(os.environ.get("MJW_C_HCHUNK", "1"))  # group members staged toget
 _COPY_UNROLL = os.environ.get("MJW_C_COPY_UNROLL", "1") == "1"
 # the Hessian assembly inlined (MJW_C_HESS_INLINE=0: a separate function)
 _LINEINFO = os.environ.get("MJW_C_LINEINFO") == "1"
-_OPQ = set(os.environ.get("MJW_C_OPQ", "top,ls,out").split(","))  # where w is made opaque (no hoisted addresses)
+_OPQ = set(os.environ.get("MJW_C_OPQ", "").split(","))  # where w / lane are made opaque (experiment, neutral)
 _NCSH = int(os.environ.get("MJW_C_NCSH", "0"))
 _PAD = int(os.environ.get("MJW_C_PAD", "0"))  # experiment: extra shared bytes per world (fewer worlds per SM)  # contact records cached in shared memory per world
 _FACTOR_INLINE = False if os.environ.get("MJW_C_FACTOR_INLINE") == "0" else None
