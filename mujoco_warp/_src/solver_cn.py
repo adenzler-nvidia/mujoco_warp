@@ -114,6 +114,13 @@ _SRC = r"""
 #define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define CROWS {CROWS}
+#define TAIL {TAIL}
+#define TACT {TACT}
+#define TDAMP {TDAMP}
+#define J_BALL {J_BALL}
+#define J_FREE {J_FREE}
+#define TRN_JOINT {TRN_JOINT}
+#define TRN_JOINTINPARENT {TRN_JOINTINPARENT}
 #define MINIMP {MINIMP}f
 #define MAXIMP {MAXIMP}f
 #define DSBL_REFSAFE {DSBL_REFSAFE}
@@ -980,6 +987,100 @@ for (int r = lane; r < nefc; r += 32) {{
   FO[r] = -ds;
 }}
 if (lane == 0) solver_niter_out.data[w] = niter;
+#if TAIL
+{{  // implicitfast (forward._implicitfast_fused_launch) into qvel_next / qpos_next: (M - h qDeriv) qacc' = M qacc
+  const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
+  for (int e = lane; e < NTRI; e += 32) sL[e] = 0.f;
+  __syncwarp();
+#if TACT
+  for (int a = lane; a < vel_in.shape[1]; a += 32) {{
+    float vel = AT(float, vel_in, w, a);
+    if (vel != 0.f) {{
+      int rownnz = AT(int, moment_rownnz_in, w, a), rowadr = AT(int, moment_rowadr_in, w, a);
+      for (int i = 0; i < rownnz; i++) {{
+        float mi = AT(float, actuator_moment_in, w, rowadr + i);
+        int dofi = AT(int, moment_colind_in, w, rowadr + i);
+        for (int j = 0; j <= i; j++) {{
+          float mj = AT(float, actuator_moment_in, w, rowadr + j);
+          int dofj = AT(int, moment_colind_in, w, rowadr + j);
+          if (mi != 0.f && mj != 0.f && AT(int, M_elemid, dofi, dofj) >= 0)
+            atomicAdd(&sL[TRI(max(dofi, dofj), min(dofi, dofj))], mi * mj * vel);
+        }}
+      }}
+    }}
+  }}
+  __syncwarp();
+#endif
+  for (int e = lane; e < NTRI; e += 32) sL[e] = sM[e] - dt * sL[e];  // (sM: zero off the sparsity of M)
+#if TDAMP
+  __syncwarp();
+  for (int i = lane; i < NV; i += 32) {{  // + h (damping derivative) on the diagonal (util_misc.dof_damping_total)
+    int jnt = AT1(int, dof_jntid, i), act = AT1(int, jnt_actuatorid, jnt);
+    float damping = 0.f, p0 = 0.f, p1 = 0.f;
+    for (int k = act >= 0 ? act : 0; k < (act >= 0 ? act + 1 : (act < -1 ? actuator_trntype.shape[0] : 0)); k++) {{
+      if (act < -1) {{
+        int tt = AT1(int, actuator_trntype, k);
+        if (AT1(int, actuator_trnid, k) != jnt || !(tt == TRN_JOINT || tt == TRN_JOINTINPARENT)) continue;
+      }}
+      float gear = AT(float, actuator_gear, w % actuator_gear.shape[0], k);
+      float g2 = gear * gear;
+      damping += AT(float, actuator_damping, w % actuator_damping.shape[0], k) * g2;
+      const float* dp = &AT(float, actuator_dampingpoly, w % actuator_dampingpoly.shape[0], k);
+      p0 += dp[0] * g2;
+      p1 += dp[1] * g2;
+    }}
+    damping += AT(float, dof_damping, w % dof_damping.shape[0], i);
+    const float* dq = &AT(float, dof_dampingpoly, w % dof_dampingpoly.shape[0], i);
+    p0 += dq[0];
+    p1 += dq[1];
+    float x = fabsf(AT(float, qvel_in, w, i));
+    sL[TRI(i, i)] += dt * (damping + 2.f * p0 * x + 3.f * p1 * x * x);
+  }}
+#endif
+  float* sy = sV + V_GRAD;
+  for (int i = lane; i < NV; i += 32) sy[i] = sV[V_MA + i];
+  __syncwarp();
+  float id0 = 1.f, id1 = 1.f, x0, x1;
+  {{
+{TAILFACTOR}
+  }}
+  if (lane < NH) sy[lane] = x0;
+  if (lane < NT) sy[NH + lane] = x1;
+  __syncwarp();
+  float* qvn = ROW(float, qvel_next_out, w);
+  for (int i = lane; i < NV; i += 32) qvn[i] = AT(float, qvel_in, w, i) + dt * sy[i];
+  float* qp = ROW(float, qpos_next_out, w);
+  for (int i = lane; i < qpos_in.shape[1]; i += 32) qp[i] = AT(float, qpos_in, w, i);
+  __syncwarp();
+  const float* qv = qvn;
+  auto quat_integrate = [&](float* q, const float* v) {{
+    float n = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    float ax[3] = {{0.f, 0.f, 0.f}};
+    if (n > 0.f) {{ ax[0] = v[0] / n; ax[1] = v[1] / n; ax[2] = v[2] / n; }}
+    float ang = dt * n, s = sinf(0.5f * ang), c = cosf(0.5f * ang);
+    float r[4] = {{c, ax[0] * s, ax[1] * s, ax[2] * s}};
+    float qn = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    float u[4] = {{q[0], q[1], q[2], q[3]}};
+    if (qn > 0.f) {{ u[0] /= qn; u[1] /= qn; u[2] /= qn; u[3] /= qn; }}
+    float o[4] = {{u[0] * r[0] - u[1] * r[1] - u[2] * r[2] - u[3] * r[3], u[0] * r[1] + u[1] * r[0] + u[2] * r[3] - u[3] * r[2],
+                  u[0] * r[2] - u[1] * r[3] + u[2] * r[0] + u[3] * r[1], u[0] * r[3] + u[1] * r[2] - u[2] * r[1] + u[3] * r[0]}};
+    float on = sqrtf(o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + o[3] * o[3]);
+    if (on > 0.f) {{ o[0] /= on; o[1] /= on; o[2] /= on; o[3] /= on; }}
+    q[0] = o[0]; q[1] = o[1]; q[2] = o[2]; q[3] = o[3];
+  }};
+  for (int jn = lane; jn < jnt_type.shape[0]; jn += 32) {{
+    int t = AT1(int, jnt_type, jn), qa = AT1(int, jnt_qposadr, jn), da = AT1(int, jnt_dofadr, jn);
+    if (t == J_FREE) {{
+      for (int k = 0; k < 3; k++) qp[qa + k] += dt * qv[da + k];
+      quat_integrate(qp + qa + 3, qv + da + 3);
+    }} else if (t == J_BALL) {{
+      quat_integrate(qp + qa, qv + da);
+    }} else {{
+      qp[qa] += dt * qv[da];
+    }}
+  }}
+}}
+#endif
 #if PROF
 if (lane == 0) {{
   prof_out.data[(size_t)w * prof_out.shape[1] + 9] = clock64() - t_start;
@@ -1001,7 +1102,9 @@ def _solve_cn(
   run_qacc_smooth: bool,
   prof: bool = False,
   crows: bool = False,
+  tail: int = 0,
 ):
+  """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
   npair = hk * (hk + 1) // 2
   nh = min(nv, 32)
   nt = nv - nh
@@ -1020,6 +1123,14 @@ def _solve_cn(
   hcnt = [sum(1 for x in sets if (x & 255) < n) for n in range(hk + 1)]
   src = _SRC.format(
     CROWS=int(crows),
+    TAIL=int(tail > 0),
+    TACT=int(tail & 1),
+    TDAMP=int((tail >> 1) & 1),
+    J_BALL=int(types.JointType.BALL),
+    J_FREE=int(types.JointType.FREE),
+    TRN_JOINT=int(types.TrnType.JOINT),
+    TRN_JOINTINPARENT=int(types.TrnType.JOINTINPARENT),
+    TAILFACTOR=_factor_src().replace("{{", "{").replace("}}", "}") if tail else "",
     MINIMP=repr(float(types.MJ_MINIMP)),
     MAXIMP=repr(float(types.MJ_MAXIMP)),
     DSBL_REFSAFE=int(types.DisableBit.REFSAFE),
@@ -1137,6 +1248,27 @@ def _solve_cn(
     efc_D_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    M_elemid: wp.array2d[int],
+    moment_rownnz_in: wp.array2d[int],
+    moment_rowadr_in: wp.array2d[int],
+    moment_colind_in: wp.array2d[int],
+    actuator_moment_in: wp.array2d[float],
+    vel_in: wp.array2d[float],
+    qpos_in: wp.array2d[float],
+    qvel_next_out: wp.array2d[float],
+    qpos_next_out: wp.array2d[float],
   ): ...
 
   @wp.kernel(
@@ -1214,6 +1346,27 @@ def _solve_cn(
     efc_D_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    M_elemid: wp.array2d[int],
+    moment_rownnz_in: wp.array2d[int],
+    moment_rowadr_in: wp.array2d[int],
+    moment_colind_in: wp.array2d[int],
+    actuator_moment_in: wp.array2d[float],
+    vel_in: wp.array2d[float],
+    qpos_in: wp.array2d[float],
+    qvel_next_out: wp.array2d[float],
+    qpos_next_out: wp.array2d[float],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -1286,6 +1439,27 @@ def _solve_cn(
       efc_D_out,
       efc_aref_out,
       efc_frictionloss_out,
+      jnt_type,
+      jnt_qposadr,
+      jnt_dofadr,
+      jnt_actuatorid,
+      dof_jntid,
+      dof_damping,
+      dof_dampingpoly,
+      actuator_trntype,
+      actuator_trnid,
+      actuator_damping,
+      actuator_dampingpoly,
+      actuator_gear,
+      M_elemid,
+      moment_rownnz_in,
+      moment_rowadr_in,
+      moment_colind_in,
+      actuator_moment_in,
+      vel_in,
+      qpos_in,
+      qvel_next_out,
+      qpos_next_out,
     )
 
   return kernel
@@ -1322,8 +1496,9 @@ def launch(
 
   crows = constraint.crows_active(m, d)
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
+  tail, tail_in = _tail(m, d, fallback, any_fallback)
   wp.launch_tiled(
-    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows),
+    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail),
     dim=d.nworld,
     inputs=[
       m.opt.tolerance,
@@ -1393,9 +1568,69 @@ def launch(
       d.efc.D,
       d.efc.aref,
       d.efc.frictionloss,
+      *tail_in,
     ],
     block_dim=32,
   )
+
+
+_TAIL = os.environ.get("MJW_CN_TAIL", "1") == "1"  # experiment: implicitfast in the solve's tail when stepping
+_TAIL_BUF = {}
+
+
+def _tail(m: types.Model, d: types.Data, fallback, any_fallback):
+  """(tail flags, tail inputs) of the implicitfast tail; sets d._cn_tail for forward.implicit."""
+  from mujoco_warp._src import derivative  # noqa: PLC0415
+  from mujoco_warp._src import forward  # noqa: PLC0415
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  d._cn_tail = None
+  on = (
+    _TAIL
+    and not _MGLOBAL
+    and solver_fused._STEP
+    and m.opt.integrator == types.IntegratorType.IMPLICITFAST
+    and forward._IMPL_NATIVE
+    and forward.implicitfast_fused_supported(m, d)
+    and (m.opt.disableflags & (types.DisableBit.ACTUATION | types.DisableBit.SPRING | types.DisableBit.DAMPER))
+    != (types.DisableBit.ACTUATION | types.DisableBit.SPRING | types.DisableBit.DAMPER)
+  )
+  if not on:
+    return 0, [None] * 21
+  actuation = m.nactuator > 0 and not (m.opt.disableflags & types.DisableBit.ACTUATION)
+  damper = not (m.opt.disableflags & types.DisableBit.DAMPER)
+  vel = getattr(d, "_kin_velderiv", None)
+  if actuation and vel is None:
+    vel = derivative.actuator_vel_deriv(m, d)
+  d._kin_velderiv = vel  # (also for the fallback worlds' implicitfast)
+  key = id(d.qvel)
+  if key not in _TAIL_BUF or _TAIL_BUF[key][0] is not d.qvel:
+    _TAIL_BUF[key] = (d.qvel, wp.empty_like(d.qvel), wp.empty_like(d.qpos))
+  qvel_next, qpos_next = _TAIL_BUF[key][1:]
+  d._cn_tail = (qvel_next, qpos_next, fallback, any_fallback)
+  return int(actuation) | (int(damper) << 1) | 4, [
+    m.jnt_type,
+    m.jnt_qposadr,
+    m.jnt_dofadr,
+    m.jnt_actuatorid,
+    m.dof_jntid,
+    m.dof_damping,
+    m.dof_dampingpoly,
+    m.actuator_trntype,
+    m.actuator_trnid,
+    m.actuator_damping,
+    m.actuator_dampingpoly,
+    m.actuator_gear,
+    m.M_elemid,
+    d.moment_rownnz,
+    d.moment_rowadr,
+    d.moment_colind,
+    d.actuator_moment,
+    vel,
+    d.qpos,
+    qvel_next,
+    qpos_next,
+  ]
 
 
 # ---- implicitfast as native CUDA (forward._implicitfast_fused's logic; MJW_IMPL_NATIVE)
@@ -1539,7 +1774,7 @@ for (int jn = lane; jn < jnt_type.shape[0]; jn += 32) {{
 
 
 @cache_kernel
-def _implicitfast_native(nv: int, actuation: bool, damper: bool):
+def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = False):
   nh = min(nv, 32)
   nt = nv - nh
   hv = (nt + 1 + 3) // 4
@@ -1619,8 +1854,18 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool):
     vel_in: wp.array2d[float],
     qvel: wp.array2d[float],
     qpos: wp.array2d[float],
+    mask: wp.array[int],
+    qvel_next: wp.array2d[float],
+    qpos_next: wp.array2d[float],
   ):
     wid, lane = wp.tid()
+    if wp.static(masked):  # (the solve's tail integrated the worlds it kept: copy those)
+      if mask[wid] == 0:
+        for i in range(lane, wp.static(nv), 32):
+          qvel[wid, i] = qvel_next[wid, i]
+        for i in range(lane, qpos.shape[1], 32):
+          qpos[wid, i] = qpos_next[wid, i]
+        return
     implicit_world(
       wid,
       opt_timestep,

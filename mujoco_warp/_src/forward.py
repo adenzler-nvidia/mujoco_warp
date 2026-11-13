@@ -2772,10 +2772,14 @@ def _implicitfast_fused_launch(m: Model, d: Data):
   if actuation and vel is None:
     vel = derivative.actuator_vel_deriv(m, d)
   kernel = _implicitfast_fused(m.nv, actuation, damper)
+  tail = getattr(d, "_cn_tail", None)  # (qvel_next, qpos_next, fallback, any_fallback) of the solve's tail
+  d._cn_tail = None
+  extra = []
   if _IMPL_NATIVE and m.nv <= 40:
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
-    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper)
+    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, tail is not None)
+    extra = [tail[2], tail[0], tail[1]] if tail is not None else [None, None, None]
   wp.launch_tiled(
     kernel,
     dim=d.nworld,
@@ -2804,7 +2808,8 @@ def _implicitfast_fused_launch(m: Model, d: Data):
       vel,
       d.qvel,
       d.qpos,
-    ],
+    ]
+    + extra,
     block_dim=32,
   )
   _advance(m, d, None, state_done=True)
