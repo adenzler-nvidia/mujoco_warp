@@ -752,8 +752,8 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
       mset(Mg, w, e, v)
     scale = 1.0 / wp.max(types.MJ_MINVAL, _warp_sum(tr))
     if wp.static(_PAD > 0):
-      if lane == 99:
-        scale = sPad(0, scale)
+      if scale < 0.0:  # never (opaque to the compiler)
+        scale = sPad(lane, scale)
     for i in range(lane, NV, 32):
       q = qacc_warmstart_in[w, i]
       if wp.static(run_qacc_smooth):
