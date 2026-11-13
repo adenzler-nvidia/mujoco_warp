@@ -4872,8 +4872,7 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
 
 
 def _qfrc_smooth_launch(m: Model, d: Data, enable_sleep: bool):
-  if getattr(d, "_kin_frc", False):  # (qfrc_smooth from the native kinematics kernel)
-    xfrc_accumulate(m, d, d.qfrc_smooth)
+  if getattr(d, "_kin_frc", False):  # (qfrc_smooth, xfrc_applied included, from the native kinematics kernel)
     return
   wp.launch(
     _qfrc_smooth(enable_sleep),
