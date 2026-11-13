@@ -138,8 +138,8 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     else:
       sM_(1, i, v)
 
-  @wp.func_native(f"__shared__ float buf[{max(_PAD // 4, 1)}]; buf[i] = v;")
-  def sPad(i: int, v: float): ...
+  @wp.func_native(f"__shared__ float buf[{max(_PAD // 4, 1)}]; buf[i] = v; return buf[{max(_PAD // 4, 1) - 1}];")
+  def sPad(i: int, v: float) -> float: ...
 
   @wp.func_native(f"__shared__ float buf[{NTRI}]; if (op == 1) buf[i] = v; return buf[i];")
   def sL(op: int, i: int, v: float) -> float: ...
@@ -753,7 +753,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     scale = 1.0 / wp.max(types.MJ_MINVAL, _warp_sum(tr))
     if wp.static(_PAD > 0):
       if lane == 99:
-        sPad(0, scale)
+        scale = sPad(0, scale)
     for i in range(lane, NV, 32):
       q = qacc_warmstart_in[w, i]
       if wp.static(run_qacc_smooth):
