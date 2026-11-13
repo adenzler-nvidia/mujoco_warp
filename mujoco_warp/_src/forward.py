@@ -2789,7 +2789,8 @@ def _implicitfast_fused_launch(m: Model, d: Data):
   damper = not (m.opt.disableflags & DisableBit.DAMPER)
   vel = getattr(d, "_kin_velderiv", None)  # (from the native kinematics kernel of this step)
   d._kin_velderiv = None
-  if actuation and vel is None:
+  native_idiag = _IMPL_NATIVE and m.nv <= 40 and getattr(d, "_kin_idiag", None) is not None  # (needs no vel)
+  if actuation and vel is None and not native_idiag:
     vel = derivative.actuator_vel_deriv(m, d)
   kernel = _implicitfast_fused(m.nv, actuation, damper)
   tail = getattr(d, "_cn_tail", None)  # (qvel_next, qpos_next, fallback, any_fallback) of the solve's tail
