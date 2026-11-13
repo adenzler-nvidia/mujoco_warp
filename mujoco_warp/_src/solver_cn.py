@@ -214,8 +214,10 @@ if (!bad) {{
   const int* Jadr = ROW(const int, efc_J_rowadr_in, w);
   const int* Jcol = ROW(const int, efc_J_colind_in, w);
   const float* Jval = ROW(const float, efc_J_in, w);
-  for (int r = lane; r < nefc; r += 32)
-    if (sMap[r] < 0) {{
+#pragma unroll
+  for (int t = 0; t < RT; t++) {{  // (unrolled: the load chains of a lane's rows in flight together)
+    int r = lane + 32 * t;
+    if (r < nefc && sMap[r] < 0) {{
       if (Jnnz[r] != 1) bad = 1;
       else {{
         int adr = Jadr[r];
@@ -224,6 +226,7 @@ if (!bad) {{
         else sMap[r] = (signed char)((cf > 0.f ? -1 : -65) - Jcol[adr]);
       }}
     }}
+  }}
 }}
 if (__any_sync(FULL, bad)) {{
   if (lane == 0) {{ fallback_out.data[w] = 1; any_fallback_out.data[0] = 1; }}
@@ -234,6 +237,7 @@ if (lane == 0) fallback_out.data[w] = 0;
 // M (packed) and the inverse trace that scales the termination tests
 float tr = 0.f;
 const float* Mw = ROW(const float, M_in, w);
+#pragma unroll 4
 for (int e = lane; e < NTRI; e += 32) {{
   int madr = tri_madr.data[e];
   float v = 0.f;
@@ -252,10 +256,21 @@ for (int i = lane; i < NV; i += 32) {{
 __syncwarp();
 
 auto matvec = [&](int off, int out) {{
-  for (int i = lane; i < NV; i += 32) {{
-    float s = 0.f;
-    for (int j = 0; j < NV; j++) s += sM[j <= i ? TRI(i, j) : TRI(j, i)] * sV[off + j];
-    sV[out + i] = s;
+  for (int i = lane; i < NV; i += 32) {{  // row i (contiguous) left of the diagonal, column i below it
+    const float* Mi = sM + TRI(i, 0);
+    const float* v = sV + off;
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    int j = 0;
+    for (; j + 4 <= i + 1; j += 4) {{
+      s0 += Mi[j] * v[j];
+      s1 += Mi[j + 1] * v[j + 1];
+      s2 += Mi[j + 2] * v[j + 2];
+      s3 += Mi[j + 3] * v[j + 3];
+    }}
+    for (; j <= i; j++) s0 += Mi[j] * v[j];
+#pragma unroll 4
+    for (j = i + 1; j < NV; j++) s1 += sM[TRI(j, i)] * v[j];
+    sV[out + i] = (s0 + s1) + (s2 + s3);
   }}
 }};
 auto rows_jv = [&](int off) {{  // J v for every row into sJv
