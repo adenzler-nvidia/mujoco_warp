@@ -1558,13 +1558,14 @@ def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.arra
   # advance history buffers before time advance
   history.insert_ctrl_history(m, d)
 
-  side = getattr(d, "_side_time", None)  # (time, overflow and the warmstart on a side stream since the solve: join)
+  side = getattr(d, "_side_time", None)  # (already running on a side stream since make_constraint: join it)
   d._side_time = None
   if side is not None:
     wp.get_stream(d.qvel.device).wait_stream(side)
   else:
     launch_next_time(m, d, _take_nnz_check(d))
-    wp.copy(d.qacc_warmstart, d.qacc)
+
+  wp.copy(d.qacc_warmstart, d.qacc)
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
   if sleep_enabled:
@@ -5049,7 +5050,6 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
     side = smooth._side_stream(d.nefc.device, 1)
     with wp.ScopedStream(side, sync_enter=True):
       launch_next_time(m, d, _take_nnz_check(d))
-      wp.copy(d.qacc_warmstart, d.qacc)  # (qacc is final; the next solve reads the warmstart)
     d._side_time = side
   if m.opt.integrator == IntegratorType.DISCRETE:
     _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
