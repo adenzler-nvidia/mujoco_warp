@@ -967,8 +967,23 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, _LEAN)
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
+  vel = False
   if kin_cn._KIN_NATIVE and _M_ELEM:
-    kernel = kin_cn._kinematics_native(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, _LEAN)
+    # com_vel and rne in the same kernel (qvel does not change before fwd_velocity); com_vel_rne skips once
+    vel = with_com and kin_cn._KIN_VEL and velocity_fused_supported(m, d) and not (m.opt.enableflags & EnableBit.SLEEP)
+    kernel = kin_cn._kinematics_native(
+      m.nbody,
+      m.njnt if with_com else 0,
+      m.nv if with_com else 0,
+      with_com,
+      _LEAN,
+      vel,
+      not (m.opt.disableflags & DisableBit.GRAVITY),
+      not _LEAN or m.neq > 0 or bool(m.has_fluid),
+    )
+  d._kin_vel_done = vel
+  native = kin_cn._KIN_NATIVE and _M_ELEM
+  extra = [m.opt.gravity, m.body_dofadr, d.qvel, d.cvel, d.cdof_dot, d.cacc, d.cfrc_int, d.qfrc_bias] if native else []
   com_outputs = [d.subtree_com, d.cinert, d.cdof, d.crb, d.M] if with_com else [None, None, None, None, None]
   wp.launch_tiled(
     kernel,
@@ -1034,6 +1049,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       d.site_xpos,
       d.site_xquat,
       *com_outputs,
+      *extra,
     ],
     block_dim=32,
   )
@@ -1236,6 +1252,9 @@ def velocity_fused_supported(m: Model, d: Data) -> bool:
 
 def com_vel_rne(m: Model, d: Data):
   """com_vel and rne (flg_acc=False) in one kernel: velocities and forces stay in shared memory."""
+  if getattr(d, "_kin_vel_done", False):  # (computed by the native kinematics kernel of this step)
+    d._kin_vel_done = False
+    return
   _, _, nlevel, body_depth = _kin_levels(m)
   gravity = not (m.opt.disableflags & DisableBit.GRAVITY)
   wp.launch_tiled(

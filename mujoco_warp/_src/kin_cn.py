@@ -26,6 +26,8 @@ from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
 _KIN_NATIVE = os.environ.get("MJW_KIN_NATIVE", "1") == "1"
+# com_vel and rne (bias forces) in the same kernel; smooth.com_vel_rne then skips its launch
+_KIN_VEL = os.environ.get("MJW_KIN_VEL", "1") == "1"
 
 _SRC = r"""
 #define NBODY @NBODY@
@@ -34,6 +36,10 @@ _SRC = r"""
 #define NV @NV@
 #define WITH_COM @WITH_COM@
 #define LEAN @LEAN@
+#define VEL @VEL@
+#define GRAV @GRAV@
+#define VWRITE @VWRITE@
+#define O_VACC @O_VACC@
 #define NSH @NSH@
 #define O_XIPOS 0
 #define O_XIQUAT (O_XIPOS + 3 * NBODY)
@@ -344,6 +350,124 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     for (int k = 0; k < 10; k++) { sh[O_CRB + 10 * b + k] = crb[k]; co[k] = crb[k]; }
   }
   __syncwarp();
+#if VEL
+  // com_vel and rne (flg_acc = False), as smooth._velocity_fused: cvel / cacc down the tree (in the dead inertial
+  // frame and joint scratch), body forces in place of cinert, qfrc_bias from their subtree sums
+  {
+    float* svel = sh + O_XIPOS;
+    float* sacc = sh + O_VACC;
+    const float* qv = &AT(float, qvel_in, w, 0);
+    auto mcross = [](const float* u, const float* v, float* r) {  // math.motion_cross
+      r[0] = u[1] * v[2] - u[2] * v[1]; r[1] = u[2] * v[0] - u[0] * v[2]; r[2] = u[0] * v[1] - u[1] * v[0];
+      r[3] = (u[4] * v[2] - u[5] * v[1]) + (u[1] * v[5] - u[2] * v[4]);
+      r[4] = (u[5] * v[0] - u[3] * v[2]) + (u[2] * v[3] - u[0] * v[5]);
+      r[5] = (u[3] * v[1] - u[4] * v[0]) + (u[0] * v[4] - u[1] * v[3]);
+    };
+    if (lane == 0) {
+      for (int k = 0; k < 6; k++) { svel[k] = 0.f; sacc[k] = 0.f; }
+#if GRAV
+      const float* g = &AT1(float, opt_gravity, w % opt_gravity.shape[0]);
+      sacc[3] = -g[0]; sacc[4] = -g[1]; sacc[5] = -g[2];
+#endif
+#if VWRITE
+      for (int k = 0; k < 6; k++) { (&AT(float, cvel_out, w, 0))[k] = svel[k]; (&AT(float, cacc_out, w, 0))[k] = sacc[k]; }
+#endif
+    }
+    __syncwarp();
+    for (int lev = 1; lev < nlevel; lev++) {
+#pragma unroll
+      for (int kk = 0; kk < NBK; kk++) {
+        if (o_lev[kk] != lev) continue;
+        const int b = lane + 32 * kk, pid = o_pid[kk];
+        float cv[6], ca[6], cdd[6];
+        for (int k = 0; k < 6; k++) { cv[k] = svel[6 * pid + k]; ca[k] = sacc[6 * pid + k]; }
+        int dof = AT1(int, body_dofadr, b);
+        for (int j = o_jntadr[kk]; j < o_jntadr[kk] + o_jntnum[kk]; j++) {
+          const int jt = AT1(int, jnt_type, j);
+          const int nd = jt == J_FREE ? 6 : (jt == J_BALL ? 3 : 1);
+          const int lin = jt == J_FREE ? 3 : 0;  // free: the translations first (no cdof_dot)
+          for (int k = 0; k < lin; k++) {
+            const float* c = sh + O_CDOF + 6 * (dof + k);
+#if VWRITE
+            for (int t = 0; t < 6; t++) (&AT(float, cdof_dot_out, w, dof + k))[t] = 0.f;
+#endif
+            for (int t = 0; t < 6; t++) cv[t] += c[t] * qv[dof + k];
+          }
+          for (int k = lin; k < nd; k++) {
+            mcross(cv, sh + O_CDOF + 6 * (dof + k), cdd);
+#if VWRITE
+            for (int t = 0; t < 6; t++) (&AT(float, cdof_dot_out, w, dof + k))[t] = cdd[t];
+#endif
+            for (int t = 0; t < 6; t++) ca[t] += cdd[t] * qv[dof + k];
+          }
+          for (int k = lin; k < nd; k++) {
+            const float* c = sh + O_CDOF + 6 * (dof + k);
+            for (int t = 0; t < 6; t++) cv[t] += c[t] * qv[dof + k];
+          }
+          dof += nd;
+        }
+        for (int k = 0; k < 6; k++) { svel[6 * b + k] = cv[k]; sacc[6 * b + k] = ca[k]; }
+#if VWRITE
+        for (int k = 0; k < 6; k++) { (&AT(float, cvel_out, w, b))[k] = cv[k]; (&AT(float, cacc_out, w, b))[k] = ca[k]; }
+#endif
+      }
+      __syncwarp();
+    }
+    for (int b = lane; b < NBODY; b += 32) {  // body forces into the cinert slots
+      float* ci = sh + O_CIN + 10 * b;
+      float f[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      if (b > 0) {
+        float in[10];
+        for (int k = 0; k < 10; k++) in[k] = ci[k];
+        auto ivec = [&](const float* v, float* o) {  // math.inert_vec
+          o[0] = in[0] * v[0] + in[3] * v[1] + in[4] * v[2] - in[8] * v[4] + in[7] * v[5];
+          o[1] = in[3] * v[0] + in[1] * v[1] + in[5] * v[2] + in[8] * v[3] - in[6] * v[5];
+          o[2] = in[4] * v[0] + in[5] * v[1] + in[2] * v[2] - in[7] * v[3] + in[6] * v[4];
+          o[3] = in[8] * v[1] - in[7] * v[2] + in[9] * v[3];
+          o[4] = in[6] * v[2] - in[8] * v[0] + in[9] * v[4];
+          o[5] = in[7] * v[0] - in[6] * v[1] + in[9] * v[5];
+        };
+        const float* cv = svel + 6 * b;
+        float ic[6];
+        ivec(sacc + 6 * b, f);
+        ivec(cv, ic);
+        // math.motion_cross_force(cvel, I cvel)
+        f[0] += (cv[1] * ic[2] - cv[2] * ic[1]) + (cv[4] * ic[5] - cv[5] * ic[4]);
+        f[1] += (cv[2] * ic[0] - cv[0] * ic[2]) + (cv[5] * ic[3] - cv[3] * ic[5]);
+        f[2] += (cv[0] * ic[1] - cv[1] * ic[0]) + (cv[3] * ic[4] - cv[4] * ic[3]);
+        f[3] += cv[1] * ic[5] - cv[2] * ic[4];
+        f[4] += cv[2] * ic[3] - cv[0] * ic[5];
+        f[5] += cv[0] * ic[4] - cv[1] * ic[3];
+      }
+      for (int k = 0; k < 6; k++) ci[k] = f[k];
+    }
+    __syncwarp();
+#if VWRITE
+    for (int b = lane + 1; b < NBODY; b += 32) {  // cfrc_int: subtree sums
+      float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
+        for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
+      for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, b))[k] = t6[k];
+    }
+    if (lane == 0) {
+      float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      for (int r = 1; r < NBODY; r += AT1(int, body_subtreenum, r))
+        for (int j = r; j < r + AT1(int, body_subtreenum, r); j++)
+          for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
+      for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, 0))[k] = t6[k];
+    }
+#endif
+    for (int d = lane; d < NV_REAL; d += 32) {  // qfrc_bias = cdof . (subtree sum of the body forces)
+      const int b = AT1(int, dof_bodyid, d);
+      float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
+        for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
+      const float* c = sh + O_CDOF + 6 * d;
+      AT(float, qfrc_bias_out, w, d) = c[0] * t6[0] + c[1] * t6[1] + c[2] * t6[2] + c[3] * t6[3] + c[4] * t6[4] + c[5] * t6[5];
+    }
+    __syncwarp();
+  }
+#endif
   // M: F_i = crb cdof_i per dof and the diagonal, then the other entries one per lane
   for (int d = lane; d < NV_REAL; d += 32) {
     const float* i = sh + O_CRB + 10 * AT1(int, dof_bodyid, d);
@@ -411,13 +535,19 @@ for (int s = lane; s < nsite; s += 32) {  // site frames
 
 
 @cache_kernel
-def _kinematics_native(nbody: int, njnt: int, nv: int, with_com: bool, lean: bool):
+def _kinematics_native(
+  nbody: int, njnt: int, nv: int, with_com: bool, lean: bool, vel: bool = False, grav: bool = True, vwrite: bool = False
+):
   njnt1 = max(njnt, 1)
   nv1 = max(nv, 1)
   o_xanc = 3 * nbody + 4 * nbody + 3 * nbody + 10 * nbody + 10 * nbody + 6 * nv1
   o_xax = o_xanc + 3 * njnt1
   o_f = 3 * nbody + 4 * nbody + 3 * nbody if 6 * nv1 <= 10 * nbody else o_xax + 3 * njnt1  # (the dead cinert scratch)
   nsh = max(o_xax + 3 * njnt1, o_f + 6 * nv1)
+  o_vacc = o_xanc  # cacc in the dead joint scratch (and beyond it)
+  if vel:
+    nsh = max(nsh, o_vacc + 6 * nbody)
+    assert 6 * nbody <= 3 * nbody + 4 * nbody + 3 * nbody  # cvel in the dead inertial frame / subtree com scratch
   subs = {
     "NBODY": nbody,
     "NBK": (nbody + 31) // 32,
@@ -425,6 +555,10 @@ def _kinematics_native(nbody: int, njnt: int, nv: int, with_com: bool, lean: boo
     "NV": nv1,
     "WITH_COM": int(with_com),
     "LEAN": int(lean),
+    "VEL": int(vel and with_com),
+    "GRAV": int(grav),
+    "VWRITE": int(vwrite),
+    "O_VACC": o_vacc,
     "NSH": nsh,
     "O_F": o_f,
     "J_FREE": int(types.JointType.FREE),
@@ -505,6 +639,14 @@ def _kinematics_native(nbody: int, njnt: int, nv: int, with_com: bool, lean: boo
     cdof_out: wp.array2d[wp.spatial_vector],
     crb_out: wp.array2d[types.vec10],
     M_out: wp.array2d[float],
+    opt_gravity: wp.array[wp.vec3],
+    body_dofadr: wp.array[int],
+    qvel_in: wp.array2d[float],
+    cvel_out: wp.array2d[wp.spatial_vector],
+    cdof_dot_out: wp.array2d[wp.spatial_vector],
+    cacc_out: wp.array2d[wp.spatial_vector],
+    cfrc_int_out: wp.array2d[wp.spatial_vector],
+    qfrc_bias_out: wp.array2d[float],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False)
@@ -571,6 +713,14 @@ def _kinematics_native(nbody: int, njnt: int, nv: int, with_com: bool, lean: boo
     cdof_out: wp.array2d[wp.spatial_vector],
     crb_out: wp.array2d[types.vec10],
     M_out: wp.array2d[float],
+    opt_gravity: wp.array[wp.vec3],
+    body_dofadr: wp.array[int],
+    qvel_in: wp.array2d[float],
+    cvel_out: wp.array2d[wp.spatial_vector],
+    cdof_dot_out: wp.array2d[wp.spatial_vector],
+    cacc_out: wp.array2d[wp.spatial_vector],
+    cfrc_int_out: wp.array2d[wp.spatial_vector],
+    qfrc_bias_out: wp.array2d[float],
   ):
     wid, lane = wp.tid()
     kin_world(
@@ -637,6 +787,14 @@ def _kinematics_native(nbody: int, njnt: int, nv: int, with_com: bool, lean: boo
       cdof_out,
       crb_out,
       M_out,
+      opt_gravity,
+      body_dofadr,
+      qvel_in,
+      cvel_out,
+      cdof_dot_out,
+      cacc_out,
+      cfrc_int_out,
+      qfrc_bias_out,
     )
 
   return kernel
