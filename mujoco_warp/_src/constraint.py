@@ -4782,8 +4782,9 @@ def _efc_contact_fused(
   SLIM = HLEAN and newton and not IS_ELLIPTIC and not flg_adhesion and _CF_SLIM
   HK = compact_k
   NCS = HAND_NCS
+  lb = int(__import__("os").environ.get("MJW_CF_LB", "0"))  # experiment: __launch_bounds__(256, lb)
 
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=(256, lb) if lb else None)
   def kernel(
     # Model:
     opt_timestep: wp.array[float],
