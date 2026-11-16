@@ -71,7 +71,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   int rowadr = 0, base = 0, hs = -1;
   if (lane == 0) {{
     const int nr = min(ndim, njmax - nefc_out.data[w]);
-    if (nr > 0 && !EXP) {{
+    if (nr > 0 && !(EXP & 1)) {{
       rowadr = atomicAdd(&efc_nnz_out.data[w], nr * rownnz);
       if (rowadr + nr * rownnz > njmax_nnz) rowadr = -1;
     }}
@@ -107,8 +107,9 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   const float* F = &A2(float, frame_in, conid, 0);
   const float mu1 = condim > 1 ? A2(float, friction2d_in, conid, 0) : 0.f;
   const float mu2 = condim > 1 ? A2(float, friction2d_in, conid, 1) : 0.f;
-  const float* c1 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body1));
-  const float* c2 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body2));
+  const int wd = (EXP & 2) ? 0 : w;  // (timing experiment: world 0's data)
+  const float* c1 = &A2(float, subtree_com_in, wd, A1(int, body_rootid, body1));
+  const float* c2 = &A2(float, subtree_com_in, wd, A1(int, body_rootid, body2));
   float a0 = 0.f, a1 = 0.f, a2 = 0.f;
   unsigned long long rest = smask;
   for (int q = 0; q < lane && rest; q++) rest &= rest - 1;  // this lane's first entry
@@ -116,7 +117,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     const int nnz = rownnz - 1 - kc;
     const int dof = __ffsll((long long)rest) - 1;
     for (int q = 0; q < NL && rest; q++) rest &= rest - 1;
-    const float* cd = &A2(float, cdof_in, w, dof);  // (angular, linear)
+    const float* cd = &A2(float, cdof_in, wd, dof);  // (angular, linear)
     const bool on2 = (bm2 >> dof) & 1ull;
     const float* c = on2 ? c2 : c1;
     const float o0 = P[0] - c[0], o1 = P[1] - c[1], o2 = P[2] - c[2];
@@ -130,7 +131,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
       j1 = F[3] * jp0 + F[4] * jp1 + F[5] * jp2;
       j2 = F[6] * jp0 + F[7] * jp1 + F[8] * jp2;
     }}
-    const float qv = A2(float, qvel_in, w, dof);
+    const float qv = A2(float, qvel_in, wd, dof);
     a0 += j0 * qv;
     a1 += j1 * qv;
     a2 += j2 * qv;
