@@ -86,6 +86,8 @@ _SRC = r"""
 #define NR {NR}
 #define RT {RT}
 #define SPAD {SPAD}
+#define SPARSEM {SPARSEM}
+#define NMS {NMS}
 #define UPD {UPD}  // experiment (MJW_CN_UPD): rank-1 factor updates for up to KUPD changed quadratic rows
 #define KUPD {KUPD}
 #define UPD_EPS {UPD_EPS}f
@@ -137,7 +139,11 @@ _SRC = r"""
 #if MGLOBAL
 #define sM Mrow
 #else
+#if SPARSEM  // (M in its own sparse order: rows are ancestor chains, subtrees contiguous; io: m._msp)
+__shared__ __align__(16) float sM[NMS];
+#else
 __shared__ __align__(16) float sM[NTRI];
+#endif
 #endif
 __shared__ __align__(16) float sL[NTRI];
 #if SPAD
@@ -360,7 +366,13 @@ if (lane == 0) fallback_out.data[w] = 0;
 // M (packed) and the inverse trace that scales the termination tests
 float tr = 0.f;
 const float* Mw = ROW(const float, M_in, w);
-#if MSCAT && !MGLOBAL
+#if SPARSEM
+for (int k = lane; k < M_in.shape[1]; k += 32) {{
+  const float v = Mw[k];
+  sM[k] = v;
+  if (madr_tri_d.data[k] < 0) tr += v;
+}}
+#elif MSCAT && !MGLOBAL
 #if VEC4  // (16-byte shared stores)
 for (int e = lane; e < NTRI / 4; e += 32) reinterpret_cast<float4*>(sM)[e] = make_float4(0.f, 0.f, 0.f, 0.f);
 for (int e = 4 * (NTRI / 4) + lane; e < NTRI; e += 32) sM[e] = 0.f;
@@ -396,7 +408,18 @@ for (int i = lane; i < NV; i += 32) {{
 }}
 __syncwarp();
 
-#if !(INITOPT & 1)
+#if SPARSEM
+auto matvec = [&](int off, int out) {{  // row i: its ancestor chain, then column i over the subtree's rows
+  for (int i = lane; i < NV; i += 32) {{
+    const int hd = msp_in.data[i], ra = hd & 4095, nz = (hd >> 12) & 127, sb = hd >> 19;
+    const float* v = sV + off;
+    float s0 = 0.f, s1 = 0.f;
+    for (int t = 0; t < nz; t++) s0 += sM[ra + t] * v[msp_in.data[NV + ra + t]];
+    for (int k = i + 1; k < i + sb; k++) s1 += sM[(msp_in.data[k] & 4095) + nz - 1] * v[k];
+    sV[out + i] = s0 + s1;
+  }}
+}};
+#elif !(INITOPT & 1)
 auto matvec = [&](int off, int out) {{
   for (int i = lane; i < NV; i += 32) {{
     float s = 0.f;
@@ -689,7 +712,15 @@ for (int it = 0; it <= opt_iterations; it++) {{
     long long ts = clock64();
 #endif
     // H = M + the quadratic rows: single-entry rows on the diagonal, contacts per support group
-#if VEC4
+#if SPARSEM
+    for (int e = lane; e < NTRI / 4; e += 32) reinterpret_cast<float4*>(sL)[e] = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int e = 4 * (NTRI / 4) + lane; e < NTRI; e += 32) sL[e] = 0.f;
+    __syncwarp();
+    for (int k = lane; k < M_in.shape[1]; k += 32) {{
+      const int p = madr_tri_d.data[k];
+      sL[p < 0 ? -1 - p : p] = sM[k];
+    }}
+#elif VEC4
     for (int e = lane; e < NTRI / 4; e += 32) reinterpret_cast<float4*>(sL)[e] = reinterpret_cast<const float4*>(sM)[e];
     for (int e = 4 * (NTRI / 4) + lane; e < NTRI; e += 32) sL[e] = sM[e];
 #else
@@ -1266,6 +1297,8 @@ def _solve_cn(
   crows: bool = False,
   tail: int = 0,
   warmout: bool = False,
+  sparsem: bool = False,
+  nm: int = 0,
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
   npair = hk * (hk + 1) // 2
@@ -1329,6 +1362,8 @@ def _solve_cn(
     RT=nr // 32,
     UPD=int(_UPD >= 0),
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
+    SPARSEM=int(sparsem),
+    NMS=max(4, (nm + 3) // 4 * 4),
     UPDSWEEP=_upd_sweep(nv, _UPD) if _UPD > 0 else "",
     KUPD=max(_UPD, 0),
     UPD_EPS=_UPD_EPS,
@@ -1441,6 +1476,7 @@ def _solve_cn(
     qvel_next_out: wp.array2d[float],
     qpos_next_out: wp.array2d[float],
     madr_tri_d: wp.array[int],
+    msp_in: wp.array[int],
   ): ...
 
   @wp.kernel(
@@ -1540,6 +1576,7 @@ def _solve_cn(
     qvel_next_out: wp.array2d[float],
     qpos_next_out: wp.array2d[float],
     madr_tri_d: wp.array[int],
+    msp_in: wp.array[int],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -1634,6 +1671,7 @@ def _solve_cn(
       qvel_next_out,
       qpos_next_out,
       madr_tri_d,
+      msp_in,
     )
 
   return kernel
@@ -1689,8 +1727,9 @@ def launch(
   tail, tail_in = _tail(m, d, fallback, any_fallback)
   warmout = warm_out_ok(m, d) and not tail
   d._warm_done = warmout
+  sparsem = _SPARSEM and getattr(m, "_msp", None) is not None and not _MGLOBAL
   wp.launch_tiled(
-    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail, warmout),
+    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail, warmout, sparsem, m.nM),
     dim=d.nworld,
     inputs=[
       m.opt.tolerance,
@@ -1762,12 +1801,14 @@ def launch(
       d.efc.frictionloss,
       *tail_in,
       m._madr_tri_d,
+      m._msp if sparsem else None,
     ],
     block_dim=32,
   )
 
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
+_SPARSEM = os.environ.get("MJW_CN_SPARSEM", "1") == "1"  # experiment: M in its sparse order (less shared memory)
 _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared copies of the packed triangles
 # experiment: -1 off, 0 refactor only when rows enter / leave the quadratic zone, k > 0 also rank-1 updates of the
 # factor for up to k such rows (slower: a rank-2 update costs about a refactorization)

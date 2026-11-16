@@ -1748,6 +1748,31 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     if ma < -1:
       madr_tri_d[-2 - ma] = -1 - e
   m._madr_tri_d = wp.array(madr_tri_d, dtype=int)
+  # solver_cn SPARSEM: M kept in its own sparse order when every row is the dof's ancestor chain (ascending) and
+  # subtrees are contiguous; per dof rowadr | rownnz << 12 | subtree dofs << 19, then M_colind (None: unsupported)
+  m._msp = None
+  if 0 < mjm.nv <= 64:
+    par = mjm.dof_parentid
+    sub = np.ones(mjm.nv, np.int64)
+    for i in range(mjm.nv - 1, -1, -1):
+      if par[i] >= 0:
+        sub[par[i]] += sub[i]
+    ok = True
+    for i in range(mjm.nv):
+      anc, j = [], par[i]
+      while j >= 0:
+        anc.append(j)
+        j = par[j]
+      cols = mjm.M_colind[mjm.M_rowadr[i] : mjm.M_rowadr[i] + mjm.M_rownnz[i]]
+      ok &= list(cols) == sorted(anc) + [i]
+      for k in range(i + 1, i + sub[i]):
+        a = par[k]
+        while a > i:
+          a = par[a]
+        ok &= a == i
+    if ok:
+      head = mjm.M_rowadr | mjm.M_rownnz << 12 | sub << 19
+      m._msp = wp.array(np.concatenate([head, mjm.M_colind]).astype(np.int32), dtype=int)
   # experiment: whether a position-stage sensor reads actuator lengths (forward's merged transmission)
   m._sensor_actpos = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_ACTUATORPOS))
   # experiment: per body the dofs of its chain as bits (nv <= 64; contact supports by xor, solver_cn)
