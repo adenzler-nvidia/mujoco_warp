@@ -4717,9 +4717,10 @@ def contact_hand(m: types.Model, d: types.Data):
   if key not in _HAND_BUF or _HAND_BUF[key][0] is not d.contact.dist:
     k = _CONTACT_K[id(m.body_tree)][0]
     dev = d.contact.dist.device
-    # meta (16 bytes) and mask (8) of a slot in one 32-byte record: written as one whole sector (contact_cn)
-    rec = wp.zeros((d.nworld, HAND_NCS, 8), dtype=float, device=dev)
-    st = (HAND_NCS * 32, 32)
+    # a slot's record, 64 bytes: meta (16 bytes), mask (8), rowadr, conid | condim << 28, the rows' D (4) and aref
+    # (4); written as whole sectors (contact_cn), the rows copied into efc by the native solve (MJW_CF_RECROWS)
+    rec = wp.zeros((d.nworld, HAND_NCS, 16), dtype=float, device=dev)
+    st = (HAND_NCS * 64, 64)
     meta = wp.array(ptr=rec.ptr, dtype=wp.vec4, shape=(d.nworld, HAND_NCS), strides=st, device=dev, copy=False)
     mask = wp.array(ptr=rec.ptr + 16, dtype=wp.uint64, shape=(d.nworld, HAND_NCS), strides=st, device=dev, copy=False)
     _HAND_BUF[key] = (

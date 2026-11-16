@@ -32,7 +32,6 @@ _NL = int(os.environ.get("MJW_CF_NL", "8"))  # experiment: lanes per contact (4,
 
 _SRC = r"""
 #define NL {NL}
-#define EXP {EXP}
 #define PADJ {PADJ}
 #define NLB {NLB}
 #define LEANROWS {LEANROWS}
@@ -72,7 +71,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   int rowadr = 0, base = 0, hs = -1;
   if (lane == 0) {{
     const int nr = min(ndim, njmax - nefc_out.data[w]);
-    if (nr > 0 && !(EXP & 1)) {{
+    if (nr > 0) {{
       rowadr = atomicAdd(&efc_nnz_out.data[w], nr * rownnz);
       if (rowadr + nr * rownnz > njmax_nnz) rowadr = -1;
     }}
@@ -95,11 +94,11 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   for (int dim = lane; dim < ndim; dim += NL) {{
     const int efcid = base + dim;
     if (dim < nrow) {{
-      if (!(EXP & 4) && !(EXP & 32) && !(EXP & 64)) A2(int, efc_address_out, conid, dim) = efcid;
-      if (!(EXP & 4) && !(EXP & 32) && !(EXP & 128)) A2(int, J_rowadr_out, w, efcid) = rowadr + dim * rownnz;
-      if (!(EXP & 4) && !(EXP & 32) && !(EXP & 128)) A2(int, J_rownnz_out, w, efcid) = rownnz;
+      A2(int, efc_address_out, conid, dim) = efcid;
+      A2(int, J_rowadr_out, w, efcid) = rowadr + dim * rownnz;
+      A2(int, J_rownnz_out, w, efcid) = rownnz;
     }} else {{
-      if (!(EXP & 4) && !(EXP & 32) && !(EXP & 64)) A2(int, efc_address_out, conid, dim) = -1;
+      A2(int, efc_address_out, conid, dim) = -1;
     }}
   }}
 
@@ -108,9 +107,8 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   const float* F = &A2(float, frame_in, conid, 0);
   const float mu1 = condim > 1 ? A2(float, friction2d_in, conid, 0) : 0.f;
   const float mu2 = condim > 1 ? A2(float, friction2d_in, conid, 1) : 0.f;
-  const int wd = (EXP & 2) ? 0 : w;  // (timing experiment: world 0's data)
-  const float* c1 = &A2(float, subtree_com_in, wd, A1(int, body_rootid, body1));
-  const float* c2 = &A2(float, subtree_com_in, wd, A1(int, body_rootid, body2));
+  const float* c1 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body1));
+  const float* c2 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body2));
   float a0 = 0.f, a1 = 0.f, a2 = 0.f;
   unsigned long long rest = smask;
   for (int q = 0; q < lane && rest; q++) rest &= rest - 1;  // this lane's first entry
@@ -122,7 +120,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
       const int nnz = rownnz - 1 - kc;
       const int dof = __ffsll((long long)rest) - 1;
       for (int q = 0; q < NL && rest; q++) rest &= rest - 1;
-      const float* cd = &A2(float, cdof_in, wd, dof);  // (angular, linear)
+      const float* cd = &A2(float, cdof_in, w, dof);  // (angular, linear)
       const bool on2 = (bm2 >> dof) & 1ull;
       const float* c = on2 ? c2 : c1;
       const float o0 = P[0] - c[0], o1 = P[1] - c[1], o2 = P[2] - c[2];
@@ -135,7 +133,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
         j1 = F[3] * jp0 + F[4] * jp1 + F[5] * jp2;
         j2 = F[6] * jp0 + F[7] * jp1 + F[8] * jp2;
       }}
-      const float qv = A2(float, qvel_in, wd, dof);
+      const float qv = A2(float, qvel_in, w, dof);
       a0 += j0 * qv;
       a1 += j1 * qv;
       a2 += j2 * qv;
@@ -147,16 +145,16 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
             J = (dimid & 1) ? j0 - t : j0 + t;
           }}
           const int sp = rowadr + dimid * rownnz + nnz;
-          if (!(EXP & 4) && !(EXP & 32)) A3(int, J_colind_out, w, 0, sp) = dof;
-          if (!(EXP & 4) && !(EXP & 32)) A3(float, J_out, w, 0, sp) = J;
+          A3(int, J_colind_out, w, 0, sp) = dof;
+          A3(float, J_out, w, 0, sp) = J;
         }}
       }}
     }}
     if (hs >= 0) {{  // (one store per sector of the frame rows: the support's entries and the zeros after them)
       float* hj = &A2(float, hJ_out, w, hs * 3 * HK + kc);
-      if (!(EXP & 4) && !(EXP & 8)) hj[0] = j0;
-      if (!(EXP & 4) && !(EXP & 8)) hj[HK] = j1;
-      if (!(EXP & 4) && !(EXP & 8)) hj[2 * HK] = j2;
+      hj[0] = j0;
+      hj[HK] = j1;
+      hj[2 * HK] = j2;
     }}
   }}
   for (int o = NL / 2; o > 0; o >>= 1) {{
@@ -164,7 +162,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     a1 += __shfl_xor_sync(gm, a1, o, NL);
     a2 += __shfl_xor_sync(gm, a2, o, NL);
   }}
-  if (hs >= 0 && lane < 2 && !(EXP & 4) && !(EXP & 8)) {{  // the slot's 32-byte record (meta, mask) by one store
+  if (hs >= 0 && lane < 2) {{  // the slot's 32-byte record (meta, mask) by one store
     float4* dst;
     float4 v;
     if (lane == 0) {{
@@ -216,16 +214,16 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
       jqv = (dimid & 1) ? a0 - t : a0 + t;
     }}
 #if !LEANROWS
-    if (!(EXP & 4) && !(EXP & 16)) A2(float, Jqvel_out, w, efcid) = jqv;
-    if (!(EXP & 4) && !(EXP & 16)) A2(float, pos_out, w, efcid) = pos + incl;
-    if (!(EXP & 4) && !(EXP & 16)) A2(float, margin_out, w, efcid) = incl;
-    if (!(EXP & 4) && !(EXP & 16)) A2(float, vel_out, w, efcid) = jqv;
+    A2(float, Jqvel_out, w, efcid) = jqv;
+    A2(float, pos_out, w, efcid) = pos + incl;
+    A2(float, margin_out, w, efcid) = incl;
+    A2(float, vel_out, w, efcid) = jqv;
 #endif
-    if (!(EXP & 4) && !(EXP & 16)) A2(int, type_out, w, efcid) = type;
-    if (!(EXP & 4) && !(EXP & 16)) A2(int, id_out, w, efcid) = conid;
-    if (!(EXP & 4) && !(EXP & 16)) A2(float, D_out, w, efcid) = D;
-    if (!(EXP & 4) && !(EXP & 16)) A2(float, aref_out, w, efcid) = -k * imp * pos - b * jqv;
-    if (!(EXP & 4) && !(EXP & 16)) A2(float, frictionloss_out, w, efcid) = 0.f;
+    A2(int, type_out, w, efcid) = type;
+    A2(int, id_out, w, efcid) = conid;
+    A2(float, D_out, w, efcid) = D;
+    A2(float, aref_out, w, efcid) = -k * imp * pos - b * jqv;
+    A2(float, frictionloss_out, w, efcid) = 0.f;
   }}
 }}
 """
@@ -236,7 +234,6 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8):
   src = _SRC.format(
     HK=hk,
     NL=nl,
-    EXP=int(os.environ.get("MJW_CF_EXP", "0")),
     PADJ=int(os.environ.get("MJW_CF_PADJ", "1") == "1"),
     NLB=nl.bit_length() - 1,
     LEANROWS=int(lean_rows),
