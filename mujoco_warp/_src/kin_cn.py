@@ -1004,8 +1004,8 @@ KMARK(11);
 """
 
 
-_KW2 = float(os.environ.get("MJW_KIN_KW2", "16"))
-_KW2_MINB = int(os.environ.get("MJW_KIN_KW2_MINB", "12"))  # experiment: __launch_bounds__ min blocks per SM  # experiment: two warps per world up to this many worlds per SM
+_KW2 = float(os.environ.get("MJW_KIN_KW2", "32"))
+_KW2_MINB = int(os.environ.get("MJW_KIN_KW2_MINB", "14"))  # experiment: __launch_bounds__ min blocks per SM  # experiment: two warps per world up to this many worlds per SM
 
 
 def kw2_on(d, frc: bool) -> bool:
