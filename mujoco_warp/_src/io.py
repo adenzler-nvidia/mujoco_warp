@@ -1732,6 +1732,17 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     if ma != -1:
       madr_tri[-2 - ma if ma < -1 else ma] = e
   m._madr_tri = wp.array(madr_tri, dtype=int)
+  # experiment: explicit contact pair of each geom pair (-1: none), symmetric (contact_cn NPLEAN); None if ambiguous
+  gpt = None
+  if mjm.ngeom <= 256:
+    gpt = np.full((mjm.ngeom, mjm.ngeom), -1, dtype=np.int32)
+    for p_ in range(mjm.npair):
+      g1_, g2_ = int(mjm.pair_geom1[p_]), int(mjm.pair_geom2[p_])
+      if gpt[g1_, g2_] != -1:
+        gpt = None
+        break
+      gpt[g1_, g2_] = gpt[g2_, g1_] = p_
+  m._geom_pair_table = wp.array(gpt.reshape(-1), dtype=int) if gpt is not None else None
   madr_tri_d = madr_tri.copy()  # (diagonal entries as -1 - index: solver_cn MSCAT sums the trace from them)
   for e, ma in enumerate(m._tri_madr_host):
     if ma < -1:

@@ -48,7 +48,7 @@ def np_lean(m: types.Model, d: types.Data) -> bool:
     and hand == (True, True)
     and m.opt.cone == types.ConeType.PYRAMIDAL
     and not m.flg_adhesion
-    and m.npair == 0
+    and getattr(m, "_geom_pair_table", None) is not None
     and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
     and _native_solve_follows(m, d)
   )
@@ -175,7 +175,15 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
 #if NPLEAN
   // collision_core.contact_material_params (geom pairs only: np_lean): friction[0], solref, solimp
   float pf0, psr[2], psi[5];
-  {{
+  const int pid = A1(int, geom_pair_table, gg[0] * ngeom_t + gg[1]);
+  if (pid >= 0) {{  // an explicit pair's parameters (contact_material_params' pairid > -1 branch)
+    pf0 = fmaxf(MINMU, A2(float, pair_friction, w % pair_friction.shape[0], pid));
+    const float* r = &A2(float, pair_solref, w % pair_solref.shape[0], pid);
+    psr[0] = r[0];
+    psr[1] = r[1];
+    const float* im = &A2(float, pair_solimp, w % pair_solimp.shape[0], pid);
+    for (int q = 0; q < 5; q++) psi[q] = im[q];
+  }} else {{
     const int g1 = gg[0], g2 = gg[1];
     const int sm = w % geom_solmix.shape[0], fr = w % geom_friction.shape[0];
     const int rf = w % geom_solref.shape[0], im = w % geom_solimp.shape[0];
@@ -474,6 +482,11 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec:
     geom_friction: wp.array2d[wp.vec3],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[types.vec5],
+    geom_pair_table: wp.array[int],
+    ngeom_t: int,
+    pair_friction: wp.array2d[types.vec5],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[types.vec5],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -534,6 +547,11 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec:
     geom_friction: wp.array2d[wp.vec3],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[types.vec5],
+    geom_pair_table: wp.array[int],
+    ngeom_t: int,
+    pair_friction: wp.array2d[types.vec5],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[types.vec5],
   ):
     tid = wp.tid()
     rows(
@@ -594,6 +612,11 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec:
       geom_friction,
       geom_solref,
       geom_solimp,
+      geom_pair_table,
+      ngeom_t,
+      pair_friction,
+      pair_solref,
+      pair_solimp,
     )
 
   return kernel
@@ -664,5 +687,10 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
       m.geom_friction,
       m.geom_solref,
       m.geom_solimp,
+      getattr(m, "_geom_pair_table", None),
+      m.ngeom,
+      m.pair_friction,
+      m.pair_solref,
+      m.pair_solimp,
     ],
   )
