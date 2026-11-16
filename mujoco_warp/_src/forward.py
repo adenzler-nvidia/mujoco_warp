@@ -1316,6 +1316,7 @@ def _advance_activation(m: Model, d: Data):
 
 
 # experiment: warmstart copy on the time stream up to this many worlds per SM (beyond, it competes with implicitfast)
+_SIDE_ZERO = __import__("os").environ.get("MJW_SIDE_ZERO", "1") == "1"  # experiment
 _SIDE_WARM = float(__import__("os").environ.get("MJW_SIDE_WARM", "16"))
 _WARM_IMPL = __import__("os").environ.get("MJW_WARM_IMPL", "0") == "1"  # experiment: warmstart copy in implicitfast
 
@@ -5017,10 +5018,18 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
   fwd_position(m, d, factorize=False, skip_transmission=trn_merged)
   if getattr(d, "_kin_frc", False):  # (actuation and passive forces already done: the plain path)
     pre = merged = False
-  if not skip_sensor:
+  # sensors and energy off: their zeroing joins the time side stream (off the path to the solve)
+  side_zero = (
+    _SIDE_ZERO
+    and constraint._side_time_ok(m, d)
+    and bool(m.opt.disableflags & DisableBit.SENSOR)
+    and not (m.opt.enableflags & EnableBit.ENERGY)
+  )
+  if not skip_sensor and not side_zero:
     d.sensordata.zero_()
     sensor.sensor_pos(m, d)
-  _energy_pos(m, d)
+  if not side_zero:
+    _energy_pos(m, d)
 
   if merged:
     # actuator velocities and forces, gravity compensation with the passive sum, and the force limits
@@ -5073,6 +5082,10 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
     side = smooth._side_stream(d.nefc.device, 1)
     with wp.ScopedStream(side, sync_enter=True):
       launch_next_time(m, d, _take_nnz_check(d))
+      if side_zero:
+        if not skip_sensor:
+          d.sensordata.zero_()
+        d.energy.zero_()
       from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
       if (
