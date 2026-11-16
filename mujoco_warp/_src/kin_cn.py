@@ -111,7 +111,15 @@ _SRC = r"""
 #define LOCALT @LOCALT@  // experiment (MJW_KIN_LOCALT): single hinge / slide bodies' local transforms up front
 #define PERSIST @PERSIST@
 #define PACK @PACK@
-#define MONE @MONE@  // experiment (MJW_KIN_MONE): M written in one in-order pass  // experiment (MJW_KIN_PACK): model tables packed per dof / M entry (2: with the total armature)
+#define MONE @MONE@
+#define L2HINT @L2HINT@  // experiment (MJW_KIN_L2HINT): hand-offs read later this substep (M, cdof, subtree com, geom
+                         // positions) stored with an L2 evict-last policy
+#if L2HINT
+#define STK(p, v) do { unsigned long long _pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(_pol)); \
+  asm volatile("st.global.L2::cache_hint.f32 [%0], %1, %2;" :: "l"(p), "f"(v), "l"(_pol) : "memory"); } while (0)
+#else
+#define STK(p, v) (*(p) = (v))
+#endif  // experiment (MJW_KIN_MONE): M written in one in-order pass  // experiment (MJW_KIN_PACK): model tables packed per dof / M entry (2: with the total armature)
 #define KPROF @KPROF@  // experiment (MJW_KIN_PROF): stage clocks of lane 0 into kprof_out
 #define KMARK(i) if (KPROF && threadIdx.x == 0 && kprof_out.data) kprof_out.data[(size_t)w * kprof_out.shape[1] + (i)] = clock64();
 #define FULL 0xffffffffu
@@ -441,7 +449,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   }
   __syncwarp();
 #if FLATW
-  for (int e = lane; e < 3 * NBODY; e += 32) (&AT(float, subtree_com_out, w, 0))[e] = sh[O_SCOM + e];
+  for (int e = lane; e < 3 * NBODY; e += 32) STK(&(&AT(float, subtree_com_out, w, 0))[e], sh[O_SCOM + e]);
 #endif
   KMARK(4);
   for (int b = lane; b < NBODY; b += 32) {  // cinert
@@ -507,7 +515,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   }
   __syncwarp();
 #if FLATW
-  for (int e = lane; e < 6 * NV_REAL; e += 32) (&AT(float, cdof_out, w, 0))[e] = sh[O_CDOF + e];
+  for (int e = lane; e < 6 * NV_REAL; e += 32) STK(&(&AT(float, cdof_out, w, 0))[e], sh[O_CDOF + e]);
 #else
   for (int d = lane; d < NV_REAL; d += 32) {
     float* co = &AT(float, cdof_out, w, d);
@@ -861,10 +869,10 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     if (mj != mi) {
       const float* a = sh + O_CDOF + 6 * mj;
       const float* f = sh + O_F + 6 * mi;
-      AT(float, M_out, w, madr) = a[0] * f[0] + a[1] * f[1] + a[2] * f[2] + a[3] * f[3] + a[4] * f[4] + a[5] * f[5];
+      STK(&AT(float, M_out, w, madr), a[0] * f[0] + a[1] * f[1] + a[2] * f[2] + a[3] * f[3] + a[4] * f[4] + a[5] * f[5]);
     }
 #if MONE
-    else AT(float, M_out, w, madr) = sMd[mi];
+    else STK(&AT(float, M_out, w, madr), sMd[mi]);
 #endif
   }
 }
@@ -891,7 +899,7 @@ KMARK(9);
   }
   if (stage) {
     __syncwarp();
-    for (int e = lane; e < 3 * ngeom; e += 32) (&AT(float, geom_xpos_out, w, 0))[e] = sh[O_XANC + e];
+    for (int e = lane; e < 3 * ngeom; e += 32) STK(&(&AT(float, geom_xpos_out, w, 0))[e], sh[O_XANC + e]);
   }
 }
 #else
@@ -1181,6 +1189,7 @@ def _kinematics_native(
     "LOCALT": int(os.environ.get("MJW_KIN_LOCALT", "1") == "1"),
     "PERSIST": int(persist),
     "PACK": pack,
+    "L2HINT": int(os.environ.get("MJW_KIN_L2HINT", "0") == "1"),
     "MONE": int(os.environ.get("MJW_KIN_MONE", "1") == "1"),
     "KPROF": int(os.environ.get("MJW_KIN_PROF", "0") == "1"),
     "ROWS": int(rows > 0),
