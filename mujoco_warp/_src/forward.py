@@ -2820,7 +2820,7 @@ def _implicitfast_fused_launch(m: Model, d: Data):
     extra += [idiag, m._madr_tri]
     warm = _WARM_IMPL and tail is None  # (the warmstart copy here instead of _advance's memcpy)
     extra += [d.qacc, d.qacc_warmstart if warm else None]
-    d._warm_done = warm
+    d._warm_done = warm or getattr(d, "_warm_done", False)
   wp.launch_tiled(
     kernel,
     dim=d.nworld,

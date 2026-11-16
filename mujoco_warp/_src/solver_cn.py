@@ -115,6 +115,7 @@ _SRC = r"""
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define CROWS {CROWS}
 #define TAIL {TAIL}
+#define WARMOUT {WARMOUT}
 #define VEC4 {VEC4}
 #define MSCAT {MSCAT}
 #define TACT {TACT}
@@ -1001,6 +1002,9 @@ for (int it = 0; it <= opt_iterations; it++) {{
 // outputs
 for (int i = lane; i < NV; i += 32) {{
   ROW(float, qacc_out, w)[i] = sV[V_QACC + i];
+#if WARMOUT  // (this step's warmstart copy: _advance skips it; read above by this world only)
+  ROW(float, qacc_warmstart_in, w)[i] = sV[V_QACC + i];
+#endif
   ROW(float, efc_Ma_out, w)[i] = sV[V_MA + i];
   ROW(float, qfrc_constraint_out, w)[i] = sV[V_JTF + i];
 }}
@@ -1128,6 +1132,7 @@ def _solve_cn(
   prof: bool = False,
   crows: bool = False,
   tail: int = 0,
+  warmout: bool = False,
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
   npair = hk * (hk + 1) // 2
@@ -1149,6 +1154,7 @@ def _solve_cn(
   src = _SRC.format(
     CROWS=int(crows),
     TAIL=int(tail > 0),
+    WARMOUT=int(warmout),
     VEC4=int(_VEC4),
     MSCAT=int(_MSCAT),
     TACT=int(tail & 1),
@@ -1507,6 +1513,21 @@ def _mg(m: types.Model, d: types.Data):
   return _MG[key][1]
 
 
+_WARMOUT = __import__("os").environ.get("MJW_CN_WARMOUT", "1") == "1"  # experiment
+
+
+def warm_out_ok(m: types.Model, d: types.Data) -> bool:
+  """Whether the solve writes this step's qacc_warmstart (instead of _advance's copy of qacc)."""
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  return (
+    _WARMOUT
+    and solver_fused._STEP
+    and m.opt.integrator in (types.IntegratorType.EULER, types.IntegratorType.IMPLICITFAST)
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+  )
+
+
 def launch(
   m: types.Model,
   d: types.Data,
@@ -1527,8 +1548,10 @@ def launch(
   crows = constraint.crows_active(m, d)
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   tail, tail_in = _tail(m, d, fallback, any_fallback)
+  warmout = warm_out_ok(m, d) and not tail
+  d._warm_done = warmout
   wp.launch_tiled(
-    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail),
+    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail, warmout),
     dim=d.nworld,
     inputs=[
       m.opt.tolerance,

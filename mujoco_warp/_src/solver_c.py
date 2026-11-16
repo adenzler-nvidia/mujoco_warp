@@ -1254,6 +1254,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       order,
       prof,
     )
+    warm = bool(getattr(d, "_warm_done", False))
     leanrec = bool(getattr(d, "_leanrec", False))  # (contact_cn left record rows' fields to the fallback worlds)
     d._leanrec = False
 
@@ -1263,6 +1264,8 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
 
         contact_cn.fallback_rows(m, d, fallback)
       solver_fused.solve_fused(m, d, worlds=fallback, order=False)
+      if warm:  # (the native solve wrote every world's warmstart: the fallback worlds' qacc changed)
+        wp.copy(d.qacc_warmstart, d.qacc)
 
     wp.capture_if(any_fallback, on_true=_fallback)
     return
