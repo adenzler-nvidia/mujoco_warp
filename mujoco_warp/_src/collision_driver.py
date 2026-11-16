@@ -1626,8 +1626,11 @@ def collision(
   # its launch wholesale via a graph conditional when nothing woke; pre-zeroing ncollision here
   # keeps the narrowphase below a no-op in that case. SAP cannot use a conditional (its sort/scan
   # allocate internally), so it relies on the per-pair incremental filter instead.
-  d.ncollision.zero_()
-  if not incremental:
+  zeroed = getattr(d, "_col_zeroed", False) and not incremental  # (the kinematics kernel: smooth._col_counters)
+  d._col_zeroed = False
+  if not zeroed:
+    d.ncollision.zero_()
+  if not incremental and not zeroed:
     d.nacon.zero_()
 
   if m.opt.broadphase == BroadphaseType.NXN:

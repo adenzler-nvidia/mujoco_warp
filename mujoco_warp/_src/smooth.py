@@ -977,6 +977,16 @@ _IDIAG = {}
 _IDIAG_ON = __import__("os").environ.get("MJW_IDIAG", "1") == "1"  # experiment: implicitfast's diagonal from here
 
 
+_COL_ZERO = __import__("os").environ.get("MJW_COL_ZERO", "1") == "1"  # experiment
+
+
+def _col_counters(m: Model, d: Data):
+  """Collision's counters, zeroed here when this kernel precedes the collision (fwd_position)."""
+  ok = _COL_ZERO and getattr(d, "_kin_col_zero", False) and getattr(d, "_kin_geom_mode", 0) != 2
+  d._col_zeroed = ok
+  return (d.ncollision, d.nacon) if ok else (None, None)
+
+
 def _fb_flag(m: Model, d: Data, frc: bool):
   from mujoco_warp._src import solver_c  # noqa: PLC0415
 
@@ -1145,6 +1155,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     d.efc.aref,
     d.efc.frictionloss,
     _fb_flag(m, d, frc),
+    *_col_counters(m, d),
   ]
   d._kin_rows = rows
   if not native:

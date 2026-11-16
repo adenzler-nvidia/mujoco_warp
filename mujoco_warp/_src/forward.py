@@ -2954,17 +2954,22 @@ def fwd_position(m: Model, d: Data, factorize: bool = True, skip_transmission: b
   if split:  # (small nworld: geoms, broadphase, narrowphase on a side stream next to the full kinematics)
     side = smooth._side_stream(d.qpos.device, 2)
     with wp.ScopedStream(side, sync_enter=True):
-      smooth.launch_geoms_only(m, d)
+      d._kin_col_zero = True
+      try:
+        smooth.launch_geoms_only(m, d)
+      finally:
+        d._kin_col_zero = False
       d._bp_zero = None
       collision_driver.collision(m, d)
     d._split_side = side
     d._kin_geom_mode = 2
+  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
+  d._kin_col_zero = not split and m.opt.run_collision_detection and not sleep_enabled
   try:
     fwd_kinematics(m, d)
   finally:
     d._kin_geom_mode = 0
-
-  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
+    d._kin_col_zero = False
 
   if not smooth.position_fused_supported(m, d):  # fused into fwd_kinematics
     smooth.crb(m, d)

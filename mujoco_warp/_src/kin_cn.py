@@ -158,6 +158,10 @@ if (w < 0) kpad[lane] = 0.f;  // (keeps the padding)
 #endif
 const float* qpos = &AT(float, qpos_in, w, 0);
 if (w == 0 && lane == 0 && any_fallback_out.data) any_fallback_out.data[0] = 0;  // (solver_c.fallback_flag)
+if (w == 0 && lane == 0 && ncollision_out.data) {  // (collision follows: smooth._col_counters)
+  ncollision_out.data[0] = 0;
+  nacon_out.data[0] = 0;
+}
 
 // quaternions (w, x, y, z) as in mujoco_warp's math
 auto rot = [](const float* q, const float* v, float* r) {  // math.rot_vec_quat
@@ -1148,6 +1152,8 @@ def _kinematics_native(
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
     any_fallback_out: wp.array[int],
+    ncollision_out: wp.array[int],
+    nacon_out: wp.array[int],
   ): ...
 
   # no grid-stride loop: the compiler would keep loop-invariant addresses live through the whole body (222 vs 72
@@ -1293,6 +1299,8 @@ def _kinematics_native(
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
     any_fallback_out: wp.array[int],
+    ncollision_out: wp.array[int],
+    nacon_out: wp.array[int],
   ):
     wid, lane = wp.tid()
     kin_world(
@@ -1436,6 +1444,8 @@ def _kinematics_native(
       efc_aref_out,
       efc_frictionloss_out,
       any_fallback_out,
+      ncollision_out,
+      nacon_out,
     )
 
   return kernel
