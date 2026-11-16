@@ -85,6 +85,7 @@ _SRC = r"""
 #define NTRI {NTRI}
 #define NR {NR}
 #define RT {RT}
+#define SPAD {SPAD}
 #define UPD {UPD}  // experiment (MJW_CN_UPD): rank-1 factor updates for up to KUPD changed quadratic rows
 #define KUPD {KUPD}
 #define UPD_EPS {UPD_EPS}f
@@ -139,6 +140,9 @@ _SRC = r"""
 __shared__ __align__(16) float sM[NTRI];
 #endif
 __shared__ __align__(16) float sL[NTRI];
+#if SPAD
+volatile __shared__ float spad[SPAD];  // experiment (MJW_CN_SPAD): occupancy sensitivity
+#endif
 __shared__ float sV[5 * NV], sJar[NR], sJv[NR];
 // the assembly's staging (sGJ) and the factorization's column broadcast (sbx) never live together
 #define NGJ ((HSET ? 3 : 6) * HK)
@@ -204,6 +208,9 @@ auto uni_int = [](int x, int bits) {{
 }};
 int w = wid;
 if (order_in.data) w = order_in.data[wid];
+#if SPAD
+if (w < 0) spad[lane] = 0.f;  // (keeps the padding)
+#endif
 const int nefc = UNI_INT(min(nefc_in.data[w], NJ), NJBITS);
 const int ne = UNI_INT(min(ne_in.data[w], NJ), NJBITS);
 const int nf = UNI_INT(min(nf_in.data[w], NJ), NJBITS);
@@ -1321,6 +1328,7 @@ def _solve_cn(
     NR=nr,
     RT=nr // 32,
     UPD=int(_UPD >= 0),
+    SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
     UPDSWEEP=_upd_sweep(nv, _UPD) if _UPD > 0 else "",
     KUPD=max(_UPD, 0),
     UPD_EPS=_UPD_EPS,
