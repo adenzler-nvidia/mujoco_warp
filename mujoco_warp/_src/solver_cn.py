@@ -115,7 +115,6 @@ _SRC = r"""
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define CROWS {CROWS}
 #define TAIL {TAIL}
-#define RECROWS {RECROWS}
 #define MSCAT {MSCAT}
 #define TACT {TACT}
 #define TDAMP {TDAMP}
@@ -215,27 +214,6 @@ const float* FL = ROW(const float, efc_frictionloss_in, w);
 // the slot records (strided: constraint.contact_hand packs meta and mask)
 #define META(c) AT(const float4, hmeta_in, w, c)
 #define MASK(c) AT(const unsigned long long, hmask_in, w, c)
-#if RECROWS
-// the record contacts' rows into efc (contact_cn left them in the records: their stores coalesce here, one world)
-for (int q = lane; q < 4 * ncw; q += 32) {{
-  const int c = q >> 2, i = q & 3;
-  const float4 m = META(c);
-  if (i < (int)m.y) {{
-    const float* rb = (const float*)&META(c);
-    const int r = (int)m.x + i, rowadr = __float_as_int(rb[6]), idc = __float_as_int(rb[7]);
-    const int condim = (unsigned)idc >> 28, conid = idc & 0x0fffffff;
-    const int rownnz = __popcll(MASK(c));
-    AT(float, efc_D_in, w, r) = rb[8 + i];
-    AT(float, efc_aref_in, w, r) = rb[12 + i];
-    AT(float, efc_frictionloss_in, w, r) = 0.f;
-    AT(int, efc_type_out, w, r) = condim == 1 ? CT_FRICTIONLESS : CT_PYRAMIDAL;
-    AT(int, efc_id_out, w, r) = conid;
-    AT(int, efc_J_rowadr_in, w, r) = rowadr + i * rownnz;
-    AT(int, efc_J_rownnz_in, w, r) = rownnz;
-  }}
-}}
-__syncwarp();
-#endif
 const float* HJ = ROW(const float, hJ_in, w);
 
 #if CROWS
@@ -1138,7 +1116,6 @@ def _solve_cn(
   prof: bool = False,
   crows: bool = False,
   tail: int = 0,
-  recrows: bool = False,
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
   npair = hk * (hk + 1) // 2
@@ -1160,7 +1137,6 @@ def _solve_cn(
   src = _SRC.format(
     CROWS=int(crows),
     TAIL=int(tail > 0),
-    RECROWS=int(recrows),
     MSCAT=int(_MSCAT),
     TACT=int(tail & 1),
     TDAMP=int((tail >> 1) & 1),
@@ -1538,10 +1514,8 @@ def launch(
   crows = constraint.crows_active(m, d)
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   tail, tail_in = _tail(m, d, fallback, any_fallback)
-  recrows = bool(getattr(d, "_recrows", False))  # (this step's contact_cn left the record contacts' rows to us)
-  d._recrows = False
   wp.launch_tiled(
-    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail, recrows),
+    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail),
     dim=d.nworld,
     inputs=[
       m.opt.tolerance,
