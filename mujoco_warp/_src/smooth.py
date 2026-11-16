@@ -1001,6 +1001,36 @@ def _velderiv_buffer(m: Model, d: Data):
   return _VELDERIV[key][1]
 
 
+_SPLIT_COL = int(__import__("os").environ.get("MJW_SPLIT_COL", "2048"))  # experiment: up to this many worlds
+
+
+def split_collision(m: Model, d: Data) -> bool:
+  """Whether collision runs on a side stream from a geoms-only kinematics kernel, concurrent with the full one."""
+  from mujoco_warp._src import kin_cn  # noqa: PLC0415
+
+  return (
+    d.nworld <= _SPLIT_COL
+    and d.qpos.device.is_cuda
+    and kin_cn._KIN_NATIVE
+    and _M_ELEM
+    and _KIN_FUSED
+    and position_fused_supported(m, d)
+    and getattr(d, "_in_forward", False)
+    and m.opt.run_collision_detection
+    and not (m.opt.enableflags & EnableBit.SLEEP)
+    and kin_cn.frc_supported(m, d)
+    and bool(kin_cn.rows_supported(m, d))  # (the kinematics kernel zeroes the counters, not the broadphase)
+  )
+
+
+def launch_geoms_only(m: Model, d: Data):
+  d._kin_geom_mode = 1
+  try:
+    _launch_kinematics_fused(m, d, with_com=False)
+  finally:
+    d._kin_geom_mode = 0
+
+
 def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   _, _, nlevel, body_depth = _kin_levels(m)
   kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, _LEAN)
@@ -1030,6 +1060,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       not (m.opt.disableflags & DisableBit.SPRING),
       not (m.opt.disableflags & DisableBit.DAMPER),
       rows,
+      getattr(d, "_kin_geom_mode", 0),
     )
   d._kin_vel_done = vel
   d._kin_frc = frc

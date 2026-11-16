@@ -2946,7 +2946,20 @@ def fwd_position(m: Model, d: Data, factorize: bool = True, skip_transmission: b
     factorize: Flag to factorize inertia matrix.
     skip_transmission: The transmission is computed later (forward's merged actuator kernel).
   """
-  fwd_kinematics(m, d)
+  split = smooth.split_collision(m, d)
+  d._split_side = None
+  if split:  # (small nworld: geoms, broadphase, narrowphase on a side stream next to the full kinematics)
+    side = smooth._side_stream(d.qpos.device, 2)
+    with wp.ScopedStream(side, sync_enter=True):
+      smooth.launch_geoms_only(m, d)
+      d._bp_zero = None
+      collision_driver.collision(m, d)
+    d._split_side = side
+    d._kin_geom_mode = 2
+  try:
+    fwd_kinematics(m, d)
+  finally:
+    d._kin_geom_mode = 0
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
 
@@ -2955,7 +2968,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True, skip_transmission: b
   smooth.tendon_armature(m, d)
   if factorize:
     smooth.factor_m(m, d)
-  if m.opt.run_collision_detection:
+  if m.opt.run_collision_detection and not split:
     if sleep_enabled:
       # pass 1
       collision_driver.collision(m, d)

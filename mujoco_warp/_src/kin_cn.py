@@ -94,6 +94,7 @@ _SRC = r"""
 #define LEAN @LEAN@
 #define KPAD @KPAD@
 #define FLATW @FLATW@
+#define GEOMMODE @GEOMMODE@
 #define VEL @VEL@
 #define GRAV @GRAV@
 #define VWRITE @VWRITE@
@@ -327,7 +328,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   rot(sQ + 4 * b, &BAT(float, body_ipos, b), xipos);
   xipos[0] += sP[3 * b]; xipos[1] += sP[3 * b + 1]; xipos[2] += sP[3 * b + 2];
   qmul(sQ + 4 * b, &BAT(float, body_iquat, b), xiquat);
-  if (!(FLATW && WITH_COM)) st3(&AT(float, xipos_out, w, b), xipos);
+  if (!(FLATW && WITH_COM) && GEOMMODE != 1) st3(&AT(float, xipos_out, w, b), xipos);
 #if !LEAN
   st4(&AT(float, xiquat_out, w, b), xiquat);
 #endif
@@ -759,7 +760,9 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 }
 #endif
 
-#if FLATW && WITH_COM
+#if GEOMMODE == 2
+// (geom frames: a concurrent geoms-only kernel, smooth.split_collision)
+#elif FLATW && WITH_COM
 // geom frames, all geoms (a static geom's is its own value again): quaternions as one float4 store each, positions
 // staged in the dead joint scratch and copied flat (whole sectors)
 {
@@ -944,6 +947,7 @@ def _kinematics_native(
   spring: bool = True,
   damper: bool = True,
   rows: int = 0,
+  geom_mode: int = 0,
 ):
   njnt1 = max(njnt, 1)
   nv1 = max(nv, 1)
@@ -968,6 +972,7 @@ def _kinematics_native(
     "SKIP": (_KIN_SKIP & ~(0 if skip64_ok() else 64)) if lean else 0,
     "KPAD": int(os.environ.get("MJW_KIN_PAD", "0")),
     "FLATW": int(os.environ.get("MJW_KIN_FLATW", "1") == "1"),
+    "GEOMMODE": geom_mode,
     "ROWS": int(rows > 0),
     "RFRIC": int(rows & 1),
     "RLIM": int((rows >> 1) & 1),

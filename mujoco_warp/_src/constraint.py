@@ -5924,6 +5924,10 @@ def make_constraint(m: types.Model, d: types.Data):
   """Creates constraint jacobians and other supporting data."""
   newton = m.opt.solver == types.SolverType.NEWTON
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
+  side = getattr(d, "_split_side", None)  # (collision on a side stream: join it before the contact rows)
+  d._split_side = None
+  if side is not None:
+    wp.get_stream(d.nefc.device).wait_stream(side)
   kin_rows = getattr(d, "_kin_rows", 0)  # (this step's native kinematics: counters, friction and limit rows)
   d._kin_rows = 0
   zeroed = getattr(d, "_counts_zeroed", False) or bool(kin_rows)  # (or by this step's per-world broadphase)
