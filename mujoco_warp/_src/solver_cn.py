@@ -216,28 +216,25 @@ const float* FL = ROW(const float, efc_frictionloss_in, w);
 #define META(c) AT(const float4, hmeta_in, w, c)
 #define MASK(c) AT(const unsigned long long, hmask_in, w, c)
 #if RECROWS
-// record contacts: their rows' D and aref from the record during the solve; into efc at the end (contact_cn)
-#define RECF(c) ((const float*)&META(c))
-auto rec_rows_out = [&]() {{
-  for (int q = lane; q < 4 * ncw; q += 32) {{
-    const int c = q >> 2, i = q & 3;
-    const float* rb = RECF(c);
-    if (i < (int)rb[1]) {{
-      const int r = (int)rb[0] + i, rowadr = __float_as_int(rb[6]), idc = __float_as_int(rb[7]);
-      const int rownnz = __popcll(MASK(c));
-      AT(float, efc_D_in, w, r) = rb[8 + i];
-      AT(float, efc_aref_in, w, r) = rb[12 + i];
-      AT(float, efc_frictionloss_in, w, r) = 0.f;
-      AT(int, efc_type_out, w, r) = ((unsigned)idc >> 28) == 1 ? CT_FRICTIONLESS : CT_PYRAMIDAL;
-      AT(int, efc_id_out, w, r) = idc & 0x0fffffff;
-      AT(int, efc_J_rowadr_in, w, r) = rowadr + i * rownnz;
-      AT(int, efc_J_rownnz_in, w, r) = rownnz;
-    }}
+// the record contacts' rows into efc (contact_cn left them in the records: their stores coalesce here, one world)
+for (int q = lane; q < 4 * ncw; q += 32) {{
+  const int c = q >> 2, i = q & 3;
+  const float4 m = META(c);
+  if (i < (int)m.y) {{
+    const float* rb = (const float*)&META(c);
+    const int r = (int)m.x + i, rowadr = __float_as_int(rb[6]), idc = __float_as_int(rb[7]);
+    const int condim = (unsigned)idc >> 28, conid = idc & 0x0fffffff;
+    const int rownnz = __popcll(MASK(c));
+    AT(float, efc_D_in, w, r) = rb[8 + i];
+    AT(float, efc_aref_in, w, r) = rb[12 + i];
+    AT(float, efc_frictionloss_in, w, r) = 0.f;
+    AT(int, efc_type_out, w, r) = condim == 1 ? CT_FRICTIONLESS : CT_PYRAMIDAL;
+    AT(int, efc_id_out, w, r) = conid;
+    AT(int, efc_J_rowadr_in, w, r) = rowadr + i * rownnz;
+    AT(int, efc_J_rownnz_in, w, r) = rownnz;
   }}
-}};
-#define DR(r) (sMap[r] >= 0 ? RECF(sMap[r])[8] : D[r])
-#else
-#define DR(r) D[r]
+}}
+__syncwarp();
 #endif
 const float* HJ = ROW(const float, hJ_in, w);
 
@@ -365,9 +362,6 @@ if (!bad) {{
 }}
 if (__any_sync(FULL, bad)) {{
   if (lane == 0) {{ fallback_out.data[w] = 1; any_fallback_out.data[0] = 1; }}
-#if RECROWS
-  rec_rows_out();  // (the fallback solve reads efc)
-#endif
   return;
 }}
 if (lane == 0) fallback_out.data[w] = 0;
@@ -470,11 +464,7 @@ matvec(V_QACC, V_MA);
 rows_jv(V_QACC);
 const float* AREF = ROW(const float, efc_aref_in, w);
 for (int r = lane; r < nefc; r += 32) {{
-#if RECROWS
-  sJar[r] = sJv[r] - (sMap[r] >= 0 ? RECF(sMap[r])[12 + r - (int)RECF(sMap[r])[0]] : AREF[r]);
-#else
   sJar[r] = sJv[r] - AREF[r];
-#endif
   ZSET(r, -1);
 }}
 __syncwarp();
@@ -510,7 +500,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
   int chg = 0;
   for (int r = lane; r < nefc; r += 32) {{
     float ds, dd;
-    int z = piece(sJar[r], DR(r), FL[r], kind(r), ds, dd);
+    int z = piece(sJar[r], D[r], FL[r], kind(r), ds, dd);
     if (z != ZGET(r)) chg = 1;
     ZSET(r, z);
     sJv[r] = -ds;
@@ -630,18 +620,10 @@ for (int it = 0; it <= opt_iterations; it++) {{
       if (hc < ncw) {{
         float4 m = META(hc);
         int r0 = (int)m.x, nr = (int)m.y;
-#if RECROWS
-        const float dc = RECF(hc)[8];  // (a record's rows share D)
-        float d0 = ZGET(r0) == S_QUAD ? dc : 0.f;
-        float d1 = nr > 1 && ZGET(r0 + 1) == S_QUAD ? dc : 0.f;
-        float d2 = nr > 2 && ZGET(r0 + 2) == S_QUAD ? dc : 0.f;
-        float d3 = nr > 3 && ZGET(r0 + 3) == S_QUAD ? dc : 0.f;
-#else
         float d0 = ZGET(r0) == S_QUAD ? D[r0] : 0.f;
         float d1 = nr > 1 && ZGET(r0 + 1) == S_QUAD ? D[r0 + 1] : 0.f;
         float d2 = nr > 2 && ZGET(r0 + 2) == S_QUAD ? D[r0 + 2] : 0.f;
         float d3 = nr > 3 && ZGET(r0 + 3) == S_QUAD ? D[r0 + 3] : 0.f;
-#endif
         k0 = d0 + d1 + d2 + d3;
         k1 = m.z * (d0 - d1);
         k2 = m.z * m.z * (d0 + d1);
@@ -951,7 +933,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
     if (r < nefc) {{
       rx[t] = sJar[r];
       rj[t] = sJv[r];
-      rD[t] = DR(r);
+      rD[t] = D[r];
       if (r < ne) {{  // equality rows: always quadratic, part of the Gauss term
         float jvD = rj[t] * rD[t];
         lg1 += jvD * rx[t];
@@ -1036,12 +1018,9 @@ int* ST = ROW(int, efc_state_out, w);
 float* FO = ROW(float, efc_force_out, w);
 for (int r = lane; r < nefc; r += 32) {{
   float ds, dd;
-  ST[r] = piece(sJar[r], DR(r), FL[r], kind(r), ds, dd);
+  ST[r] = piece(sJar[r], D[r], FL[r], kind(r), ds, dd);
   FO[r] = -ds;
 }}
-#if RECROWS
-rec_rows_out();
-#endif
 if (lane == 0) solver_niter_out.data[w] = niter;
 #if TAIL
 {{  // implicitfast (forward._implicitfast_fused_launch) into qvel_next / qpos_next: (M - h qDeriv) qacc' = M qacc
