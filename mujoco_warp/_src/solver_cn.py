@@ -1758,7 +1758,7 @@ def launch(
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
 _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared copies of the packed triangles
-_UPD = int(os.environ.get("MJW_CN_UPD", "4"))  # experiment: max rows for rank-1 updates instead of a refactorization
+_UPD = int(os.environ.get("MJW_CN_UPD", "0"))  # experiment (slower: a rank-2 update costs about a refactorization)
 _UPD_EPS = repr(float(os.environ.get("MJW_CN_UPD_EPS", "1e-2")))  # experiment: downdate precision floor
 _MSCAT = (
   os.environ.get("MJW_CN_MSCAT", "1") == "1"
