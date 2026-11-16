@@ -1072,8 +1072,8 @@ def pack_level(m) -> int:
   return 2 if p[3] is not None else 1
 
 
-_L2HINT = int(os.environ.get("MJW_KIN_L2HINT", "1"))  # experiment: bits as the L2HINT define
-_L2HINT_FRAC = float(os.environ.get("MJW_KIN_L2HINT_FRAC", "0.5"))  # experiment: of the L2
+_L2HINT = int(os.environ.get("MJW_KIN_L2HINT", "7"))  # experiment: bits as the L2HINT define
+_L2HINT_FRAC = float(os.environ.get("MJW_KIN_L2HINT_FRAC", "0.35"))  # experiment: of the L2 (more displaces others)
 
 
 _L2 = {}
