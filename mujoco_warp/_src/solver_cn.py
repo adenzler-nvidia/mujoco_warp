@@ -115,7 +115,6 @@ _SRC = r"""
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define CROWS {CROWS}
 #define TAIL {TAIL}
-#define FTRI {FTRI}
 #define MSCAT {MSCAT}
 #define TACT {TACT}
 #define TDAMP {TDAMP}
@@ -813,9 +812,6 @@ for (int it = 0; it <= opt_iterations; it++) {{
       }}
 #pragma unroll
       for (int grp = 0; grp < (NH + 2) / 4; grp++) {{
-#if FTRI
-        if (4 * grp > NH - 2 - k) break;  // (columns past the last row: no lane reads them again; uniform)
-#endif
         float4 c = *reinterpret_cast<const float4*>(&sbx[bo + HS + 4 * grp]);
         float cc[4] = {{c.x, c.y, c.z, c.w}};
 #pragma unroll
@@ -1141,7 +1137,6 @@ def _solve_cn(
   src = _SRC.format(
     CROWS=int(crows),
     TAIL=int(tail > 0),
-    FTRI=int(_FTRI),
     MSCAT=int(_MSCAT),
     TACT=int(tail & 1),
     TDAMP=int((tail >> 1) & 1),
@@ -1598,7 +1593,6 @@ def launch(
 
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
-_FTRI = os.environ.get("MJW_CN_FTRI", "1") == "1"  # experiment: the factorization's row updates stop at the last row
 _MSCAT = (
   os.environ.get("MJW_CN_MSCAT", "1") == "1"
 )  # experiment: M loaded in order and scattered  # experiment: implicitfast in the solve's tail when stepping
@@ -1692,7 +1686,6 @@ _IMPL_SRC = r"""
 #define J_FREE {J_FREE}
 #define TRN_JOINT {TRN_JOINT}
 #define TRN_JOINTINPARENT {TRN_JOINTINPARENT}
-#define FTRI {FTRI}
 __shared__ float sL[NTRI], sy[NV];
 __shared__ __align__(16) float sbx[2 * (HS + 32)];
 const int lane = threadIdx.x & 31;
@@ -1832,7 +1825,6 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     TRN_JOINTINPARENT=int(types.TrnType.JOINTINPARENT),
     ACTUATION=int(actuation),
     DAMPER=int(damper),
-    FTRI=int(_FTRI),
     IDIAG=int(idiag),
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
   )
