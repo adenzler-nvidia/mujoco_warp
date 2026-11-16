@@ -698,7 +698,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         force = fminf(fmaxf(force, fr[0]), fr[1]);
       }
 #endif
-      AT(float, actuator_force_out, w, a) = force;
+      if (!(SKIP & 16)) AT(float, actuator_force_out, w, a) = force;  // (lean: nothing reads it)
       sAF[a] = force;
     }
     __syncwarp();

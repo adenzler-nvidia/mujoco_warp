@@ -87,6 +87,7 @@ _SRC = r"""
 #define RT {RT}
 #define SPAD {SPAD}
 #define SPARSEM {SPARSEM}
+#define LEANOUT {LEANOUT}
 #define NMS {NMS}
 #define UPD {UPD}  // experiment (MJW_CN_UPD): rank-1 factor updates for up to KUPD changed quadratic rows
 #define KUPD {KUPD}
@@ -1145,8 +1146,11 @@ for (int i = lane; i < NV; i += 32) {{
   ROW(float, qacc_warmstart_in, w)[i] = sV[V_QACC + i];
 #endif
   ROW(float, efc_Ma_out, w)[i] = sV[V_MA + i];
+#if !LEANOUT
   ROW(float, qfrc_constraint_out, w)[i] = sV[V_JTF + i];
+#endif
 }}
+#if !LEANOUT  // (solver_cn.lean_out: nothing reads the constraint forces and states)
 int* ST = ROW(int, efc_state_out, w);
 float* FO = ROW(float, efc_force_out, w);
 for (int r = lane; r < nefc; r += 32) {{
@@ -1154,6 +1158,7 @@ for (int r = lane; r < nefc; r += 32) {{
   ST[r] = piece(sJar[r], D[r], FL[r], kind(r), ds, dd);
   FO[r] = -ds;
 }}
+#endif
 if (lane == 0) solver_niter_out.data[w] = niter;
 #if TAIL
 {{  // implicitfast (forward._implicitfast_fused_launch) into qvel_next / qpos_next: (M - h qDeriv) qacc' = M qacc
@@ -1300,6 +1305,7 @@ def _solve_cn(
   warmout: bool = False,
   sparsem: bool = False,
   nm: int = 0,
+  leanout: bool = False,
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
   npair = hk * (hk + 1) // 2
@@ -1364,6 +1370,7 @@ def _solve_cn(
     UPD=int(_UPD >= 0),
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
     SPARSEM=int(sparsem),
+    LEANOUT=int(leanout),
     NMS=max(4, (nm + 3) // 4 * 4),
     UPDSWEEP=_upd_sweep(nv, _UPD) if _UPD > 0 else "",
     KUPD=max(_UPD, 0),
@@ -1695,6 +1702,23 @@ def _mg(m: types.Model, d: types.Data):
 _WARMOUT = __import__("os").environ.get("MJW_CN_WARMOUT", "0") == "1"  # experiment (solve +6% at 4096 worlds)
 
 
+_LEANOUT = os.environ.get("MJW_CN_LEANOUT", "1") == "1"  # experiment
+
+
+def lean_out(m: types.Model, d: types.Data) -> bool:
+  """Lean mode: whether the solve may skip qfrc_constraint and the rows' forces and states (nothing reads them)."""
+  from mujoco_warp._src import smooth  # noqa: PLC0415
+
+  return (
+    _LEANOUT
+    and smooth._LEAN
+    and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
+    and m.opt.noslip_iterations == 0
+    and not m.opt.run_rne_postconstraint
+    and not (m.opt.enableflags & types.EnableBit.ENERGY)
+  )
+
+
 def warm_out_ok(m: types.Model, d: types.Data, side: bool = False) -> bool:
   """Whether this step's qacc_warmstart is written early (instead of _advance's copy of qacc)."""
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
@@ -1731,7 +1755,22 @@ def launch(
   d._warm_done = warmout
   sparsem = _SPARSEM and getattr(m, "_msp", None) is not None and not _MGLOBAL
   wp.launch_tiled(
-    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail, warmout, sparsem, m.nM),
+    _solve_cn(
+      m.nv,
+      d.njmax,
+      nr,
+      hk,
+      ncs,
+      warmstart,
+      run_qacc_smooth,
+      prof is not None,
+      crows,
+      tail,
+      warmout,
+      sparsem,
+      m.nM,
+      lean_out(m, d),
+    ),
     dim=d.nworld,
     inputs=[
       m.opt.tolerance,
