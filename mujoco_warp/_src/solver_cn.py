@@ -1700,14 +1700,16 @@ _IMPL_SRC = r"""
 #define J_FREE {J_FREE}
 #define TRN_JOINT {TRN_JOINT}
 #define TRN_JOINTINPARENT {TRN_JOINTINPARENT}
-__shared__ float sL[NTRI], sy[NV];
+__shared__ __align__(16) float sL[NTRI];
+__shared__ float sy[NV];
 __shared__ __align__(16) float sbx[2 * (HS + 32)];
 const int lane = threadIdx.x & 31;
 const int w = wid;
 const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
 
 // qDeriv (packed lower triangle in sL): the actuators' velocity derivatives on their moments
-for (int e = lane; e < NTRI; e += 32) sL[e] = 0.f;
+for (int e = lane; e < NTRI / 4; e += 32) reinterpret_cast<float4*>(sL)[e] = make_float4(0.f, 0.f, 0.f, 0.f);
+for (int e = 4 * (NTRI / 4) + lane; e < NTRI; e += 32) sL[e] = 0.f;
 __syncwarp();
 #if {ACTUATION} && !{IDIAG}
 for (int a = lane; a < vel_in.shape[1]; a += 32) {{
