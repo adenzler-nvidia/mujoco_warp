@@ -85,6 +85,9 @@ _SRC = r"""
 #define NTRI {NTRI}
 #define NR {NR}
 #define RT {RT}
+#define UPD {UPD}  // experiment (MJW_CN_UPD): rank-1 factor updates for up to KUPD changed quadratic rows
+#define KUPD {KUPD}
+#define UPD_EPS {UPD_EPS}f
 #define HK {HK}
 #define NPAIR {NPAIR}
 #define HPAIRS {HPAIRS}
@@ -484,10 +487,12 @@ float improvement = 0.f, alpha = 1.f;
 for (int it = 0; it <= opt_iterations; it++) {{
   // zones and forces at the current point (forces to sJv), J' f, whether a zone changed
   int chg = 0, nchg = 0;
+  unsigned qf = 0u;  // (UPD: this lane's rows, bit t: row lane + 32 t, whose quadratic membership changed)
   for (int r = lane; r < nefc; r += 32) {{
     float ds, dd;
     int z = piece(sJar[r], D[r], FL[r], kind(r), ds, dd);
     if (z != ZGET(r)) {{ chg = 1; nchg++; }}
+    if ((z == S_QUAD) != (ZGET(r) == S_QUAD)) qf |= 1u << (r >> 5);
     ZSET(r, z);
     sJv[r] = -ds;
   }}
@@ -574,7 +579,94 @@ for (int it = 0; it <= opt_iterations; it++) {{
   }}
 
   float x0, x1;
+#if UPD
+  // H changes only with the rows entering / leaving the quadratic zone: few of them, rank-1 updates of the factor
+  // (additions first), else (or when a downdate loses too much: r^2 <= UPD_EPS L_kk^2) assembly and factorization
+  int refactor = first;
+  {{
+    unsigned qb[RT];
+    int nq = 0;
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      qb[t] = __ballot_sync(FULL, (qf >> t) & 1u);
+      nq += __popc(qb[t]);
+    }}
+    if (!first && nq > KUPD) refactor = 1;
+    if (!first && nq > 0 && nq <= KUPD) {{
+      int ok = 1;
+      for (int pass = 0; pass < 2 && ok; pass++) {{
+#pragma unroll 1
+        for (int t = 0; t < RT && ok; t++) {{
+          for (unsigned bits = qb[t]; bits && ok; bits &= bits - 1) {{
+            const int r = __ffs(bits) - 1 + 32 * t;
+            const int add = ZGET(r) == S_QUAD;
+            if (add != (pass == 0)) continue;
+            const float sg = add ? 1.f : -1.f, sd = sqrtf(D[r]);
+            float v0 = 0.f, v1 = 0.f;
+            const int mp = sMap[r];
+            if (mp < 0) {{
+              const int dof = sDof(r);
+              if (lane == (dof & 31)) {{
+                if (dof < 32) v0 = sd;
+                else v1 = sd;
+              }}
+            }} else {{
+              const float4 m = META(mp);
+              const unsigned long long mk = MASK(mp);
+              const int q = r - (int)m.x;
+              float a1 = 0.f, a2 = 0.f;
+              if ((int)m.y > 1) {{
+                if (q < 2) a1 = (q & 1) ? -m.z : m.z;
+                else a2 = (q & 1) ? -m.w : m.w;
+              }}
+              const float* J = HJ + 3 * mp * HK;
+              if (i0 < NV && ((mk >> i0) & 1ull)) {{
+                const int p = __popcll(mk & ((1ull << i0) - 1ull));
+                v0 = sd * (J[p] + a1 * J[HK + p] + a2 * J[2 * HK + p]);
+              }}
+              if (i1 < NV && ((mk >> i1) & 1ull)) {{
+                const int p = __popcll(mk & ((1ull << i1) - 1ull));
+                v1 = sd * (J[p] + a1 * J[HK + p] + a2 * J[2 * HK + p]);
+              }}
+            }}
+#pragma unroll 1
+            for (int k = 0; k < NV; k++) {{
+              const float idk = k < 32 ? __shfl_sync(FULL, id0, k & 31) : __shfl_sync(FULL, id1, k & 31);
+              const float vk = k < 32 ? __shfl_sync(FULL, v0, k & 31) : __shfl_sync(FULL, v1, k & 31);
+              if (vk == 0.f) continue;  // (uniform)
+              const float lkk = 1.f / idk, r2 = lkk * lkk + sg * vk * vk;
+              if (r2 <= UPD_EPS * lkk * lkk) {{ ok = 0; break; }}
+              const float rinv = rsqrtf(r2), cinv = lkk * rinv, c = r2 * rinv * idk, sn = vk * idk;
+              if (lane == (k & 31)) {{
+                if (k < 32) id0 = rinv;
+                else id1 = rinv;
+              }}
+              if (i0 > k && i0 < NV) {{
+                const float ln = (sL[TRI(i0, k)] + sg * sn * v0) * cinv;
+                v0 = c * v0 - sn * ln;
+                sL[TRI(i0, k)] = ln;
+              }}
+              if (i1 > k && i1 < NV) {{
+                const float ln = (sL[TRI(i1, k)] + sg * sn * v1) * cinv;
+                v1 = c * v1 - sn * ln;
+                sL[TRI(i1, k)] = ln;
+              }}
+            }}
+          }}
+        }}
+      }}
+      if (!ok) refactor = 1;
+#if PROF
+      if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + (ok ? 18 : 19)] += 1;
+#endif
+      __syncwarp();
+      MARK(2);
+    }}
+  }}
+  if (UNI(refactor)) {{
+#else
   if (UNI(changed || first)) {{
+#endif
 #if PROF
     {{  // (slot 16: rows that changed zone over the refactorizations after the first, 17: those with at most 2)
       const int tc = __reduce_add_sync(FULL, nchg);
@@ -1203,6 +1295,9 @@ def _solve_cn(
     NTRI=nv * (nv + 1) // 2,
     NR=nr,
     RT=nr // 32,
+    UPD=int(_UPD > 0),
+    KUPD=_UPD,
+    UPD_EPS=_UPD_EPS,
     HK=hk,
     NPAIR=npair,
     HPAIRS=(npair + 31) // 32,
@@ -1639,6 +1734,8 @@ def launch(
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
 _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared copies of the packed triangles
+_UPD = int(os.environ.get("MJW_CN_UPD", "4"))  # experiment: max rows for rank-1 updates instead of a refactorization
+_UPD_EPS = repr(float(os.environ.get("MJW_CN_UPD_EPS", "1e-2")))  # experiment: downdate precision floor
 _MSCAT = (
   os.environ.get("MJW_CN_MSCAT", "1") == "1"
 )  # experiment: M loaded in order and scattered  # experiment: implicitfast in the solve's tail when stepping
