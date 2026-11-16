@@ -1315,7 +1315,7 @@ def _advance_activation(m: Model, d: Data):
   )
 
 
-_WARM_IMPL = __import__("os").environ.get("MJW_WARM_IMPL", "1") == "1"  # experiment: warmstart copy in implicitfast
+_WARM_IMPL = __import__("os").environ.get("MJW_WARM_IMPL", "0") == "1"  # experiment: warmstart copy in implicitfast
 
 
 def launch_next_time(m: Model, d: Data, efc_nnz):
