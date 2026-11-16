@@ -115,6 +115,7 @@ _SRC = r"""
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define CROWS {CROWS}
 #define TAIL {TAIL}
+#define VEC4 {VEC4}
 #define MSCAT {MSCAT}
 #define TACT {TACT}
 #define TDAMP {TDAMP}
@@ -131,9 +132,10 @@ _SRC = r"""
 #if MGLOBAL
 #define sM Mrow
 #else
-__shared__ float sM[NTRI];
+__shared__ __align__(16) float sM[NTRI];
 #endif
-__shared__ float sL[NTRI], sV[5 * NV], sJar[NR], sJv[NR];
+__shared__ __align__(16) float sL[NTRI];
+__shared__ float sV[5 * NV], sJar[NR], sJv[NR];
 // the assembly's staging (sGJ) and the factorization's column broadcast (sbx) never live together
 #define NGJ ((HSET ? 3 : 6) * HK)
 __shared__ __align__(16) float sGJbx[(NGJ > 2 * (HS + 32)) ? NGJ : 2 * (HS + 32)];
@@ -348,7 +350,12 @@ if (lane == 0) fallback_out.data[w] = 0;
 float tr = 0.f;
 const float* Mw = ROW(const float, M_in, w);
 #if MSCAT && !MGLOBAL
+#if VEC4  // (16-byte shared stores)
+for (int e = lane; e < NTRI / 4; e += 32) reinterpret_cast<float4*>(sM)[e] = make_float4(0.f, 0.f, 0.f, 0.f);
+for (int e = 4 * (NTRI / 4) + lane; e < NTRI; e += 32) sM[e] = 0.f;
+#else
 for (int e = lane; e < NTRI; e += 32) sM[e] = 0.f;  // (then M's entries, loaded in order, into their places)
+#endif
 __syncwarp();
 for (int k = lane; k < M_in.shape[1]; k += 32) {{
   const int p = madr_tri_d.data[k];
@@ -574,7 +581,12 @@ for (int it = 0; it <= opt_iterations; it++) {{
     long long ts = clock64();
 #endif
     // H = M + the quadratic rows: single-entry rows on the diagonal, contacts per support group
+#if VEC4
+    for (int e = lane; e < NTRI / 4; e += 32) reinterpret_cast<float4*>(sL)[e] = reinterpret_cast<const float4*>(sM)[e];
+    for (int e = 4 * (NTRI / 4) + lane; e < NTRI; e += 32) sL[e] = sM[e];
+#else
     for (int e = lane; e < NTRI; e += 32) sL[e] = sM[e];
+#endif
     __syncwarp();
     SUBMARK(12);
     for (int t = 0; t < RT && 32 * t < nefc; t++) {{
@@ -1137,6 +1149,7 @@ def _solve_cn(
   src = _SRC.format(
     CROWS=int(crows),
     TAIL=int(tail > 0),
+    VEC4=int(_VEC4),
     MSCAT=int(_MSCAT),
     TACT=int(tail & 1),
     TDAMP=int((tail >> 1) & 1),
@@ -1593,6 +1606,7 @@ def launch(
 
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
+_VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared copies of the packed triangles
 _MSCAT = (
   os.environ.get("MJW_CN_MSCAT", "1") == "1"
 )  # experiment: M loaded in order and scattered  # experiment: implicitfast in the solve's tail when stepping
