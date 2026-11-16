@@ -593,63 +593,90 @@ for (int it = 0; it <= opt_iterations; it++) {{
     }}
     if (!first && nq > KUPD) refactor = 1;
     if (!first && nq > 0 && nq <= KUPD) {{
-      int ok = 1;
-      for (int pass = 0; pass < 2 && ok; pass++) {{
-#pragma unroll 1
-        for (int t = 0; t < RT && ok; t++) {{
-          for (unsigned bits = qb[t]; bits && ok; bits &= bits - 1) {{
-            const int r = __ffs(bits) - 1 + 32 * t;
-            const int add = ZGET(r) == S_QUAD;
-            if (add != (pass == 0)) continue;
-            const float sg = add ? 1.f : -1.f, sd = sqrtf(D[r]);
-            float v0 = 0.f, v1 = 0.f;
-            const int mp = sMap[r];
-            if (mp < 0) {{
-              const int dof = sDof(r);
-              if (lane == (dof & 31)) {{
-                if (dof < 32) v0 = sd;
-                else v1 = sd;
-              }}
-            }} else {{
-              const float4 m = META(mp);
-              const unsigned long long mk = MASK(mp);
-              const int q = r - (int)m.x;
-              float a1 = 0.f, a2 = 0.f;
-              if ((int)m.y > 1) {{
-                if (q < 2) a1 = (q & 1) ? -m.z : m.z;
-                else a2 = (q & 1) ? -m.w : m.w;
-              }}
-              const float* J = HJ + 3 * mp * HK;
-              if (i0 < NV && ((mk >> i0) & 1ull)) {{
-                const int p = __popcll(mk & ((1ull << i0) - 1ull));
-                v0 = sd * (J[p] + a1 * J[HK + p] + a2 * J[2 * HK + p]);
-              }}
-              if (i1 < NV && ((mk >> i1) & 1ull)) {{
-                const int p = __popcll(mk & ((1ull << i1) - 1ull));
-                v1 = sd * (J[p] + a1 * J[HK + p] + a2 * J[2 * HK + p]);
-              }}
+      // the changed rows' vectors sqrt(D) j (additions first), then all of them in one wavefront over the columns:
+      // vector j at column k - j (independent rotations per step; vector j - 1 left column k a step earlier)
+      unsigned ab[RT], rb[RT];
+#pragma unroll
+      for (int t = 0; t < RT; t++) {{
+        const int r = lane + 32 * t;
+        const unsigned q = __ballot_sync(FULL, r < nefc && ZGET(r) == S_QUAD);
+        ab[t] = qb[t] & q;
+        rb[t] = qb[t] & ~q;
+      }}
+      float u0[KUPD], u1[KUPD];
+      unsigned down = 0u;
+#pragma unroll
+      for (int j = 0; j < KUPD; j++) {{
+        u0[j] = 0.f;
+        u1[j] = 0.f;
+        if (j < nq) {{
+          int r = -1;
+#pragma unroll
+          for (int t = 0; t < RT; t++)
+            if (r < 0 && ab[t]) {{ r = __ffs(ab[t]) - 1 + 32 * t; ab[t] &= ab[t] - 1; }}
+          if (r < 0) {{
+            down |= 1u << j;
+#pragma unroll
+            for (int t = 0; t < RT; t++)
+              if (r < 0 && rb[t]) {{ r = __ffs(rb[t]) - 1 + 32 * t; rb[t] &= rb[t] - 1; }}
+          }}
+          const float sd = sqrtf(D[r]);
+          const int mp = sMap[r];
+          if (mp < 0) {{
+            const int dof = sDof(r);
+            if (lane == (dof & 31)) {{
+              if (dof < 32) u0[j] = sd;
+              else u1[j] = sd;
             }}
+          }} else {{
+            const float4 m = META(mp);
+            const unsigned long long mk = MASK(mp);
+            const int q = r - (int)m.x;
+            float a1 = 0.f, a2 = 0.f;
+            if ((int)m.y > 1) {{
+              if (q < 2) a1 = (q & 1) ? -m.z : m.z;
+              else a2 = (q & 1) ? -m.w : m.w;
+            }}
+            const float* J = HJ + 3 * mp * HK;
+            if (i0 < NV && ((mk >> i0) & 1ull)) {{
+              const int p = __popcll(mk & ((1ull << i0) - 1ull));
+              u0[j] = sd * (J[p] + a1 * J[HK + p] + a2 * J[2 * HK + p]);
+            }}
+            if (i1 < NV && ((mk >> i1) & 1ull)) {{
+              const int p = __popcll(mk & ((1ull << i1) - 1ull));
+              u1[j] = sd * (J[p] + a1 * J[HK + p] + a2 * J[2 * HK + p]);
+            }}
+          }}
+        }}
+      }}
+      int ok = 1;
 #pragma unroll 1
-            for (int k = 0; k < NV; k++) {{
-              const float idk = k < 32 ? __shfl_sync(FULL, id0, k & 31) : __shfl_sync(FULL, id1, k & 31);
-              const float vk = k < 32 ? __shfl_sync(FULL, v0, k & 31) : __shfl_sync(FULL, v1, k & 31);
-              if (vk == 0.f) continue;  // (uniform)
-              const float lkk = 1.f / idk, r2 = lkk * lkk + sg * vk * vk;
-              if (r2 <= UPD_EPS * lkk * lkk) {{ ok = 0; break; }}
-              const float rinv = rsqrtf(r2), cinv = lkk * rinv, c = r2 * rinv * idk, sn = vk * idk;
-              if (lane == (k & 31)) {{
-                if (k < 32) id0 = rinv;
-                else id1 = rinv;
-              }}
-              if (i0 > k && i0 < NV) {{
-                const float ln = (sL[TRI(i0, k)] + sg * sn * v0) * cinv;
-                v0 = c * v0 - sn * ln;
-                sL[TRI(i0, k)] = ln;
-              }}
-              if (i1 > k && i1 < NV) {{
-                const float ln = (sL[TRI(i1, k)] + sg * sn * v1) * cinv;
-                v1 = c * v1 - sn * ln;
-                sL[TRI(i1, k)] = ln;
+      for (int ts = 0; ts < NV + nq - 1 && ok; ts++) {{
+#pragma unroll
+        for (int j = 0; j < KUPD; j++) {{
+          const int k = ts - j;
+          if (j < nq && k >= 0 && k < NV) {{  // (uniform)
+            const float idk = k < 32 ? __shfl_sync(FULL, id0, k & 31) : __shfl_sync(FULL, id1, k & 31);
+            const float vk = k < 32 ? __shfl_sync(FULL, u0[j], k & 31) : __shfl_sync(FULL, u1[j], k & 31);
+            if (vk != 0.f) {{
+              const float sg = (down >> j) & 1u ? -1.f : 1.f, sn = vk * idk, tq = fmaf(sg * sn, sn, 1.f);
+              if (tq <= UPD_EPS) ok = 0;
+              else {{
+                const float cinv = rsqrtf(tq), c = tq * cinv, ss = sg * sn;
+                if (lane == (k & 31)) {{
+                  if (k < 32) id0 *= cinv;
+                  else id1 *= cinv;
+                }}
+                if (i0 > k && i0 < NV) {{
+                  const float ln = fmaf(ss, u0[j], sL[TRI(i0, k)]) * cinv;
+                  u0[j] = fmaf(c, u0[j], -sn * ln);
+                  sL[TRI(i0, k)] = ln;
+                }}
+                if (i1 > k && i1 < NV) {{
+                  const float ln = fmaf(ss, u1[j], sL[TRI(i1, k)]) * cinv;
+                  u1[j] = fmaf(c, u1[j], -sn * ln);
+                  sL[TRI(i1, k)] = ln;
+                }}
               }}
             }}
           }}
