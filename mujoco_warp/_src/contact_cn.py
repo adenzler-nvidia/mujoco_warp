@@ -33,6 +33,7 @@ _NL = int(os.environ.get("MJW_CF_NL", "8"))  # experiment: lanes per contact (4,
 _SRC = r"""
 #define NL {NL}
 #define EXP {EXP}
+#define PADJ {PADJ}
 #define NLB {NLB}
 #define LEANROWS {LEANROWS}
 #define HK {HK}
@@ -153,6 +154,18 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
       }}
     }}
   }}
+#if PADJ
+  if (hs >= 0) {{  // the record's frame rows in full: whole sectors (cold lines: no read-modify-write)
+    for (int kc = lane; kc < HK; kc += NL) {{
+      if (kc >= rownnz) {{
+        float* hj = &A2(float, hJ_out, w, hs * 3 * HK + kc);
+        hj[0] = 0.f;
+        hj[HK] = 0.f;
+        hj[2 * HK] = 0.f;
+      }}
+    }}
+  }}
+#endif
   for (int o = NL / 2; o > 0; o >>= 1) {{
     a0 += __shfl_xor_sync(gm, a0, o, NL);
     a1 += __shfl_xor_sync(gm, a1, o, NL);
@@ -223,6 +236,7 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8):
     HK=hk,
     NL=nl,
     EXP=int(os.environ.get("MJW_CF_EXP", "0")),
+    PADJ=int(os.environ.get("MJW_CF_PADJ", "1") == "1"),
     NLB=nl.bit_length() - 1,
     LEANROWS=int(lean_rows),
     CON_CONSTRAINT=int(types.ContactType.CONSTRAINT),
