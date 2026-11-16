@@ -273,15 +273,10 @@ def write_contact(
     contact_type |= ContactType.SENSOR
 
   cid = wp.atomic_add(nacon_out, 0, 1)  # kernel_analyzer: ignore[atomic]
-  if wp.static(_WC_EXP) and cid < naconmax_in:  # (timing experiment: no parameter fields)
+  if wp.static(_WC_EXP) and cid < naconmax_in:  # (timing experiment: the minimum)
     contact_dist_out[cid] = dist_in
-    contact_pos_out[cid] = pos_in
-    contact_frame_out[cid] = frame_in
-    contact_geom_out[cid] = geoms_in
-    contact_worldid_out[cid] = worldid_in
-    contact_includemargin_out[cid] = margin_in
-    contact_dim_out[cid] = condim
     contact_type_out[cid] = contact_type
+    contact_worldid_out[cid] = worldid_in
     return int(active)
   if cid < naconmax_in:
     contact_dist_out[cid] = dist_in
