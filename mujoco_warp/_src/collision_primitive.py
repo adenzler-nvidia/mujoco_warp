@@ -1285,7 +1285,7 @@ _PRIMITIVE_COLLISIONS = {
 
 
 @cache_kernel
-def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func):
+def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func, lean: bool = False):
   from mujoco_warp._src.collision_driver import _NOGS_COL  # noqa: PLC0415
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=_NOGS_COL)
@@ -1408,6 +1408,13 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
       worldid,
     )
 
+    if wp.static(lean):  # (contact_cn.np_lean: not written; their loads drop out as dead code)
+      friction = vec5(0.0)
+      solref = wp.vec2(0.0)
+      solreffriction = wp.vec2(0.0)
+      solimp = vec5(0.0)
+      adhesion = float(0.0)
+
     for i in range(wp.static(len(primitive_collisions_func))):
       collision_type1 = wp.static(primitive_collisions_types[i][0])
       collision_type2 = wp.static(primitive_collisions_types[i][1])
@@ -1485,7 +1492,7 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
 
   lean = contact_cn.np_lean(m, d)  # (contact parameters and addresses: the native contact rows recompute / write them)
   wp.launch(
-    _primitive_narrowphase(primitive_collision_types, primitive_collision_func),
+    _primitive_narrowphase(primitive_collision_types, primitive_collision_func, lean),
     dim=d.naconmax,
     inputs=[
       m.geom_type,
