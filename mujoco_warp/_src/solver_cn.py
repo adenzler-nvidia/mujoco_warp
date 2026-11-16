@@ -814,16 +814,13 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #pragma unroll
       for (int grp = 0; grp < (NH + 2) / 4; grp++) {{
 #if FTRI
-        if (4 * grp <= NH - 2 - k) {{  // (columns past the last row: no lane reads them again; uniform)
+        if (4 * grp > NH - 2 - k) break;  // (columns past the last row: no lane reads them again; uniform)
 #endif
         float4 c = *reinterpret_cast<const float4*>(&sbx[bo + HS + 4 * grp]);
         float cc[4] = {{c.x, c.y, c.z, c.w}};
 #pragma unroll
         for (int jj = 0; jj < 4; jj++)
           if (4 * grp + jj < NH - 1) win[4 * grp + jj] = win[4 * grp + jj + 1] - l * cc[jj];
-#if FTRI
-        }}
-#endif
       }}
       win[NH - 1] = 0.f;
     }}
