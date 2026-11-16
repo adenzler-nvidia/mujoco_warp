@@ -110,7 +110,7 @@ _SRC = r"""
 #define ROWS @ROWS@
 #define LOCALT @LOCALT@  // experiment (MJW_KIN_LOCALT): single hinge / slide bodies' local transforms up front
 #define KPROF @KPROF@  // experiment (MJW_KIN_PROF): stage clocks of lane 0 into kprof_out
-#define KMARK(i) if (KPROF && lane == 0 && kprof_out.data) kprof_out.data[(size_t)w * kprof_out.shape[1] + (i)] = clock64();
+#define KMARK(i) if (KPROF && threadIdx.x == 0 && kprof_out.data) kprof_out.data[(size_t)w * kprof_out.shape[1] + (i)] = clock64();
 #define FULL 0xffffffffu
 #define RFRIC @RFRIC@
 #define RLIM @RLIM@
@@ -132,6 +132,8 @@ _SRC = r"""
 #define O_XANC (O_CDOF + 6 * NV)
 #define O_XAX (O_XANC + 3 * NJNT)
 #define O_F @O_F@
+#define O_FRC @O_FRC@
+#define KW2 @KW2@  // experiment (MJW_KIN_KW2): two warps per world (_kw2_src)
 #define J_FREE @J_FREE@
 #define J_BALL @J_BALL@
 #define J_SLIDE @J_SLIDE@
@@ -145,6 +147,10 @@ _SRC = r"""
 
 __shared__ float sP[3 * NBODY], sQ[4 * NBODY];
 float rbias[(NV + 31) / 32];  // qfrc_bias of this lane's dofs (bias sums -> force stage)
+#if KW2
+float rpre[(NV + 31) / 32];  // qfrc_smooth + qfrc_bias of this lane's dofs
+const int warp = threadIdx.x >> 5;
+#endif
 #if VEL
 __shared__ float qv[NV];  // (the velocity and force stages)
 #endif
@@ -582,7 +588,8 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       __syncwarp();
     }
     for (int b = lane; b < ((ABL & 2) ? 0 : NBODY); b += 32) {  // body forces into the cinert slots
-      float* ci = sh + O_CIN + 10 * b;
+      const float* ci = sh + O_CIN + 10 * b;
+      float* fo = sh + O_FRC + 10 * b;  // (one warp: in place of cinert)
       float f[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       if (b > 0) {
         float in[10];
@@ -607,21 +614,21 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         f[4] += cv[2] * ic[3] - cv[0] * ic[5];
         f[5] += cv[0] * ic[4] - cv[1] * ic[3];
       }
-      for (int k = 0; k < 6; k++) ci[k] = f[k];
+      for (int k = 0; k < 6; k++) fo[k] = f[k];
     }
     __syncwarp();
 #if VWRITE
     for (int b = lane + 1; b < NBODY; b += 32) {  // cfrc_int: subtree sums
       float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
-        for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
+        for (int k = 0; k < 6; k++) t6[k] += sh[O_FRC + 10 * j + k];
       for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, b))[k] = t6[k];
     }
     if (lane == 0) {
       float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       for (int r = 1; r < NBODY; r += AT1(int, body_subtreenum, r))
         for (int j = r; j < r + AT1(int, body_subtreenum, r); j++)
-          for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
+          for (int k = 0; k < 6; k++) t6[k] += sh[O_FRC + 10 * j + k];
       for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, 0))[k] = t6[k];
     }
 #endif
@@ -629,7 +636,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       const int b = AT1(int, dof_bodyid, d);
       float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
-        for (int k = 0; k < 6; k++) t6[k] += sh[O_CIN + 10 * j + k];
+        for (int k = 0; k < 6; k++) t6[k] += sh[O_FRC + 10 * j + k];
       const float* c = sh + O_CDOF + 6 * d;
       const float bias = c[0] * t6[0] + c[1] * t6[1] + c[2] * t6[2] + c[3] * t6[3] + c[4] * t6[4] + c[5] * t6[5];
       rbias[d >> 5] = bias;  // (the force stage's lane for dof d is this one)
@@ -756,7 +763,11 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       if (!(SKIP & 16)) {
       AT(float, qfrc_passive_out, w, d) = passive;
       }
+#if KW2  // (the bias comes later on this warp)
+      rpre[d >> 5] = passive + qa + AT(float, qfrc_applied_in, w, d);
+#else
       AT(float, qfrc_smooth_out, w, d) = passive - rbias[d >> 5] + qa + AT(float, qfrc_applied_in, w, d);
+#endif
     }
     __syncwarp();
 #if ACT
@@ -993,6 +1004,56 @@ KMARK(11);
 """
 
 
+_KW2 = float(os.environ.get("MJW_KIN_KW2", "16"))  # experiment: two warps per world up to this many worlds per SM
+
+
+def kw2_on(d, frc: bool) -> bool:
+  return frc and d.qpos.device.is_cuda and d.nworld <= _KW2 * d.qpos.device.sm_count
+
+
+def _kw2_src(src: str) -> str:
+  """Two warps per world: warp 0 frames, crb, M, geoms; warp 1 forces, rows, then com_vel / rne."""
+  cut = [
+    src.index(k)
+    for k in (
+      "KMARK(1);",
+      "  KMARK(5);",
+      "  KMARK(6);",
+      "  KMARK(7);",
+      "  KMARK(8);",
+      "KMARK(9);",
+      "KMARK(10);",
+      "__syncwarp();\nKMARK(11);",
+    )
+  ]
+  p0, chain, crb, vel, frc, mm, geoms, rows, end = (src[a:b] for a, b in zip([0] + cut, cut + [len(src)]))
+  opened = "#if WITH_COM\n{\n"
+  assert chain.count(opened) == 1 and mm.rstrip().endswith("}\n#endif")
+  chain = chain.replace(opened, "")  # (WITH_COM: the stage block's scope spans both warps' parts)
+  mm = mm.rstrip()[: -len("}\n#endif")] + "\n"
+  qv = "for (int d = lane; d < NV_REAL; d += 32) qv[d] = AT(float, qvel_in, w, d);\n__syncwarp();\n"
+  smooth = "for (int d = lane; d < NV_REAL; d += 32) AT(float, qfrc_smooth_out, w, d) = rpre[d >> 5] - rbias[d >> 5];\n"
+  return (
+    p0
+    + "if (warp == 0) {\n"
+    + chain
+    + "} else {\n"
+    + qv
+    + frc
+    + rows
+    + "}\n__syncthreads();\n"
+    + "if (warp == 0) {\n"
+    + crb
+    + mm
+    + geoms
+    + "} else {\n"
+    + vel
+    + smooth
+    + "}\n"
+    + end
+  )
+
+
 @cache_kernel
 def _kinematics_native(
   nbody: int,
@@ -1011,7 +1072,9 @@ def _kinematics_native(
   damper: bool = True,
   rows: int = 0,
   geom_mode: int = 0,
+  kw2: bool = False,
 ):
+  kw2 = kw2 and frc and vel and with_com and geom_mode != 1
   njnt1 = max(njnt, 1)
   nv1 = max(nv, 1)
   o_xanc = 3 * nbody + 4 * nbody + 3 * nbody + 10 * nbody + 10 * nbody + 6 * nv1
@@ -1022,6 +1085,10 @@ def _kinematics_native(
   if vel:
     nsh = max(nsh, o_vacc + 6 * nbody)
     assert 6 * nbody <= 3 * nbody + 4 * nbody + 3 * nbody  # cvel in the dead inertial frame / subtree com scratch
+  o_frc = 3 * nbody + 4 * nbody + 3 * nbody  # (one warp: the body forces in place of cinert)
+  if kw2:  # (concurrent stages: M's F, the body forces and cacc in their own space)
+    o_f, o_frc, o_vacc = nsh, nsh + 6 * nv1, nsh + 6 * nv1 + 10 * nbody
+    nsh = o_vacc + 6 * nbody
   subs = {
     "NBODY": nbody,
     "NBK": (nbody + 31) // 32,
@@ -1058,6 +1125,8 @@ def _kinematics_native(
     "O_VACC": o_vacc,
     "NSH": nsh,
     "O_F": o_f,
+    "O_FRC": o_frc,
+    "KW2": int(kw2),
     "J_FREE": int(types.JointType.FREE),
     "J_BALL": int(types.JointType.BALL),
     "J_SLIDE": int(types.JointType.SLIDE),
@@ -1066,7 +1135,8 @@ def _kinematics_native(
     "TRN_JOINTINPARENT": int(types.TrnType.JOINTINPARENT),
     "MINVAL": repr(float(types.MJ_MINVAL)),
   }
-  src = _SRC.replace("NJNT_REAL", str(njnt)).replace("NV_REAL", str(nv))
+  src = _kw2_src(_SRC) if kw2 else _SRC
+  src = src.replace("NJNT_REAL", str(njnt)).replace("NV_REAL", str(nv))
   for k, v in subs.items():
     src = src.replace(f"@{k}@", str(v))
   assert "@" not in src

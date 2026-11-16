@@ -1072,6 +1072,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       not (m.opt.disableflags & DisableBit.DAMPER),
       rows,
       getattr(d, "_kin_geom_mode", 0),
+      kin_cn.kw2_on(d, frc),
     )
   d._kin_vel_done = vel
   d._kin_frc = frc
@@ -1228,7 +1229,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       *com_outputs,
       *extra,
     ],
-    block_dim=32,
+    block_dim=64 if native and kin_cn.kw2_on(d, frc) and getattr(d, "_kin_geom_mode", 0) != 1 else 32,
   )
 
 
