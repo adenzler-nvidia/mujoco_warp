@@ -514,6 +514,7 @@ const int i0 = lane, i1 = lane + 32;
 int niter = 0, first = 1;
 float id0 = 1.f, id1 = 1.f;
 float improvement = 0.f, alpha = 1.f;
+#pragma unroll 1  // (a compile-time iteration count, e.g. Warp's graph specialization, must not unroll the solve)
 for (int it = 0; it <= opt_iterations; it++) {{
   // zones and forces at the current point (forces to sJv), J' f, whether a zone changed
   int chg = 0, nchg = 0;
