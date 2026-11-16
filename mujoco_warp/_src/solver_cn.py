@@ -87,6 +87,7 @@ _SRC = r"""
 #define RT {RT}
 #define SPAD {SPAD}
 #define JVG {JVG}
+#define JVL {JVL}
 #define STALE {STALE}
 #define SPARSEM {SPARSEM}
 #define LEANOUT {LEANOUT}
@@ -452,8 +453,8 @@ auto matvec = [&](int off, int out) {{
 #endif
 auto rows_jv = [&](int off) {{  // J v for every row into sJv
 #if JVG  // 8 lanes per contact over its support entries (coalesced record loads), sums by shuffles in the group
-  const int jg = lane >> 3, jl = lane & 7;
-  for (int c0 = 0; c0 < ncw; c0 += 4) {{
+  const int jg = lane / JVL, jl = lane % JVL;
+  for (int c0 = 0; c0 < ncw; c0 += 32 / JVL) {{
     const int c = c0 + jg;
     float un = 0.f, u1 = 0.f, u2 = 0.f;
     float4 m = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -464,8 +465,8 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
       const unsigned lo = (unsigned)mk, hi = (unsigned)(mk >> 32);
       const int plo = __popc(lo), nsup = plo + __popc(hi);
 #pragma unroll
-      for (int t = 0; t < (HK + 7) / 8; t++) {{
-        const int k = jl + 8 * t;
+      for (int t = 0; t < (HK + JVL - 1) / JVL; t++) {{
+        const int k = jl + JVL * t;
         if (k < nsup) {{
           const int dof = k < plo ? __fns(lo, 0, k + 1) : 32 + __fns(hi, 0, k - plo + 1);
           const float v = sV[off + dof];
@@ -476,7 +477,7 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
       }}
     }}
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) {{
+    for (int o = JVL / 2; o > 0; o >>= 1) {{
       un += __shfl_xor_sync(FULL, un, o);
       u1 += __shfl_xor_sync(FULL, u1, o);
       u2 += __shfl_xor_sync(FULL, u2, o);
@@ -1423,6 +1424,7 @@ def _solve_cn(
     STALE=_STALE,
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
     JVG=int(__import__("os").environ.get("MJW_CN_JVG", "1") == "1"),
+    JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     SPARSEM=int(sparsem),
     LEANOUT=int(leanout),
     NMS=max(4, (nm + 3) // 4 * 4),
