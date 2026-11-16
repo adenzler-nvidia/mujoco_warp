@@ -1156,6 +1156,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     d.efc.frictionloss,
     _fb_flag(m, d, frc),
     *_col_counters(m, d),
+    getattr(d, "_kprof_g" if getattr(d, "_kin_geom_mode", 0) == 1 else "_kprof", None),  # (MJW_KIN_PROF)
   ]
   d._kin_rows = rows
   if not native:

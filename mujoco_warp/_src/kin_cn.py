@@ -108,6 +108,9 @@ _SRC = r"""
 #define NU @NU@
 #define B_AFFINE @B_AFFINE@
 #define ROWS @ROWS@
+#define LOCALT @LOCALT@  // experiment (MJW_KIN_LOCALT): single hinge / slide bodies' local transforms up front
+#define KPROF @KPROF@  // experiment (MJW_KIN_PROF): stage clocks of lane 0 into kprof_out
+#define KMARK(i) if (KPROF && lane == 0 && kprof_out.data) kprof_out.data[(size_t)w * kprof_out.shape[1] + (i)] = clock64();
 #define FULL 0xffffffffu
 #define RFRIC @RFRIC@
 #define RLIM @RLIM@
@@ -158,6 +161,7 @@ if (w < 0) kpad[lane] = 0.f;  // (keeps the padding)
 #endif
 const float* qpos = &AT(float, qpos_in, w, 0);
 if (w == 0 && lane == 0 && any_fallback_out.data) any_fallback_out.data[0] = 0;  // (solver_c.fallback_flag)
+KMARK(0);
 if (w == 0 && lane == 0 && ncollision_out.data) {  // (collision follows: smooth._col_counters)
   ncollision_out.data[0] = 0;
   nacon_out.data[0] = 0;
@@ -245,10 +249,35 @@ for (int kk = 0; kk < NBK; kk++) {
         st3(o_pos[kk], &BAT(float, body_pos, b));
         st4(o_quat[kk], &BAT(float, body_quat, b));
       }
+#if LOCALT
+      if (jn == 1 && (jt == J_HINGE || jt == J_SLIDE)) {  // the local transform, off the level chain (kind 3)
+        float bq[4], a[3], ax[3];
+        st4(bq, o_quat[kk]);
+        rot(bq, o_jpos[kk], a);
+        a[0] += o_pos[kk][0]; a[1] += o_pos[kk][1]; a[2] += o_pos[kk][2];
+        rot(bq, o_jaxis[kk], ax);
+        const float q0 = o_q[kk][0];
+        if (jt == J_HINGE) {
+          float sn, cs;
+          sincosf(q0 * 0.5f, &sn, &cs);
+          const float aq[4] = {cs, o_jaxis[kk][0] * sn, o_jaxis[kk][1] * sn, o_jaxis[kk][2] * sn};
+          float t[3];
+          qmul(bq, aq, o_quat[kk]);
+          rot(o_quat[kk], o_jpos[kk], t);
+          o_pos[kk][0] = a[0] - t[0]; o_pos[kk][1] = a[1] - t[1]; o_pos[kk][2] = a[2] - t[2];
+        } else {
+          o_pos[kk][0] += ax[0] * q0; o_pos[kk][1] += ax[1] * q0; o_pos[kk][2] += ax[2] * q0;
+        }
+        st3(o_jpos[kk], a);  // (anchor and axis in the parent's frame)
+        st3(o_jaxis[kk], ax);
+        o_kind[kk] = 3;
+      }
+#endif
     }
   }
 }
 
+KMARK(1);
 for (int lev = 1; lev < nlevel; lev++) {
 #pragma unroll
   for (int kk = 0; kk < NBK; kk++) {
@@ -274,7 +303,7 @@ for (int lev = 1; lev < nlevel; lev++) {
       rot(pq, o_pos[kk], xpos);
       xpos[0] += sP[3 * pid]; xpos[1] += sP[3 * pid + 1]; xpos[2] += sP[3 * pid + 2];
       qmul(pq, o_quat[kk], xquat);
-      for (int j = 0; j < o_jntnum[kk]; j++) {
+      for (int j = 0; j < (o_kind[kk] == 3 ? 0 : o_jntnum[kk]); j++) {
         int jt = o_jtype[kk];
         float jaxis[3], jpos[3], q[4];
         st3(jaxis, o_jaxis[kk]);
@@ -327,6 +356,26 @@ for (int lev = 1; lev < nlevel; lev++) {
   __syncwarp();
 }
 
+#if LOCALT && (WITH_COM || !LEAN)
+#pragma unroll
+for (int kk = 0; kk < NBK; kk++) {  // kind 3: anchors and axes from the parents' frames
+  if (o_lev[kk] < 1 || o_kind[kk] != 3) continue;
+  const int pid = o_pid[kk], ja = o_jntadr[kk];
+  float xanchor[3], xaxis[3];
+  rot(sQ + 4 * pid, o_jpos[kk], xanchor);
+  xanchor[0] += sP[3 * pid]; xanchor[1] += sP[3 * pid + 1]; xanchor[2] += sP[3 * pid + 2];
+  rot(sQ + 4 * pid, o_jaxis[kk], xaxis);
+#if !LEAN
+  st3(&AT(float, xanchor_out, w, ja), xanchor);
+  st3(&AT(float, xaxis_out, w, ja), xaxis);
+#endif
+#if WITH_COM
+  st3(sh + O_XANC + 3 * ja, xanchor);
+  st3(sh + O_XAX + 3 * ja, xaxis);
+#endif
+}
+#endif
+KMARK(2);
 for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   float xipos[3], xiquat[4];
   rot(sQ + 4 * b, &BAT(float, body_ipos, b), xipos);
@@ -346,6 +395,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 {
   const int mid = w % body_mass.shape[0], smid = w % body_subtreemass.shape[0];
   __syncwarp();
+  KMARK(3);
 #if FLATW  // (flat copies of contiguous shared blocks: whole sectors per store, no partial-sector fills)
   for (int e = lane; e < 3 * NBODY; e += 32) (&AT(float, xipos_out, w, 0))[e] = sh[O_XIPOS + e];
 #endif
@@ -380,6 +430,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 #if FLATW
   for (int e = lane; e < 3 * NBODY; e += 32) (&AT(float, subtree_com_out, w, 0))[e] = sh[O_SCOM + e];
 #endif
+  KMARK(4);
   for (int b = lane; b < NBODY; b += 32) {  // cinert
     float m[9];
     qmat(sh + O_XIQUAT + 4 * b, m);
@@ -450,6 +501,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     for (int k = 0; k < 6; k++) co[k] = sh[O_CDOF + 6 * d + k];
   }
 #endif
+  KMARK(5);
   for (int b = lane; b < NBODY; b += 32) {  // crb
     float crb[10];
     for (int k = 0; k < 10; k++) crb[k] = sh[O_CIN + 10 * b + k];
@@ -465,6 +517,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     }
   }
   __syncwarp();
+  KMARK(6);
 #if VEL
   // com_vel and rne (flg_acc = False), as smooth._velocity_fused: cvel / cacc down the tree (in the dead inertial
   // frame and joint scratch), body forces in place of cinert, qfrc_bias from their subtree sums
@@ -586,6 +639,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   }
 #endif
 
+  KMARK(7);
 #if FRC
   // actuation, passive forces and qfrc_smooth for the supported subset (kin_cn.frc_supported): joint transmissions on
   // hinge / slide joints, at most one actuator per joint, dyntype none, fixed gain, affine or no bias; dof springs on
@@ -723,6 +777,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 #endif
   }
 #endif
+  KMARK(8);
   // M: F_i = crb cdof_i per dof and the diagonal, then the other entries one per lane
   for (int d = lane; d < NV_REAL; d += 32) {
     const float* i = sh + O_CRB + 10 * AT1(int, dof_bodyid, d);
@@ -764,6 +819,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 }
 #endif
 
+KMARK(9);
 #if GEOMMODE == 2
 // (geom frames: a concurrent geoms-only kernel, smooth.split_collision)
 #elif FLATW && WITH_COM
@@ -811,6 +867,7 @@ for (int s = lane; s < nsite; s += 32) {  // site frames
   st4(&AT(float, site_xquat_out, w, s), q);
 }
 #endif
+KMARK(10);
 #if ROWS
 // constraint rows ahead of the contacts (kin_cn.rows_supported): the counters, then dof friction and hinge / slide limit
 // rows in that order (constraint._friction_dof, _limit_slide_hinge); every lane walks the active rows in the same
@@ -931,6 +988,8 @@ for (int s = lane; s < nsite; s += 32) {  // site frames
   }
 }
 #endif
+__syncwarp();
+KMARK(11);
 """
 
 
@@ -977,6 +1036,8 @@ def _kinematics_native(
     "KPAD": int(os.environ.get("MJW_KIN_PAD", "0")),
     "FLATW": int(os.environ.get("MJW_KIN_FLATW", "1") == "1"),
     "GEOMMODE": geom_mode,
+    "LOCALT": int(os.environ.get("MJW_KIN_LOCALT", "1") == "1"),
+    "KPROF": int(os.environ.get("MJW_KIN_PROF", "0") == "1"),
     "ROWS": int(rows > 0),
     "RFRIC": int(rows & 1),
     "RLIM": int((rows >> 1) & 1),
@@ -1154,6 +1215,7 @@ def _kinematics_native(
     any_fallback_out: wp.array[int],
     ncollision_out: wp.array[int],
     nacon_out: wp.array[int],
+    kprof_out: wp.array2d[wp.int64],
   ): ...
 
   # no grid-stride loop: the compiler would keep loop-invariant addresses live through the whole body (222 vs 72
@@ -1301,6 +1363,7 @@ def _kinematics_native(
     any_fallback_out: wp.array[int],
     ncollision_out: wp.array[int],
     nacon_out: wp.array[int],
+    kprof_out: wp.array2d[wp.int64],
   ):
     wid, lane = wp.tid()
     kin_world(
@@ -1446,6 +1509,7 @@ def _kinematics_native(
       any_fallback_out,
       ncollision_out,
       nacon_out,
+      kprof_out,
     )
 
   return kernel
