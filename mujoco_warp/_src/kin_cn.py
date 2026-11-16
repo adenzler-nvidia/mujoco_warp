@@ -1004,7 +1004,8 @@ KMARK(11);
 """
 
 
-_KW2 = float(os.environ.get("MJW_KIN_KW2", "16"))  # experiment: two warps per world up to this many worlds per SM
+_KW2 = float(os.environ.get("MJW_KIN_KW2", "16"))
+_KW2_MINB = int(os.environ.get("MJW_KIN_KW2_MINB", "12"))  # experiment: __launch_bounds__ min blocks per SM  # experiment: two warps per world up to this many worlds per SM
 
 
 def kw2_on(d, frc: bool) -> bool:
@@ -1290,7 +1291,10 @@ def _kinematics_native(
 
   # no grid-stride loop: the compiler would keep loop-invariant addresses live through the whole body (222 vs 72
   # registers on sm_89 with the force stage)
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  # (two warps: a register cap, else the concurrent geoms-only kernel's blocks find no room; smooth.split_collision)
+  lb = (64, _KW2_MINB) if kw2 and _KW2_MINB else None
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=lb)
   def kernel(
     ngeom: int,
     nsite: int,
