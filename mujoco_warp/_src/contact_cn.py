@@ -94,11 +94,11 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   for (int dim = lane; dim < ndim; dim += NL) {{
     const int efcid = base + dim;
     if (dim < nrow) {{
-      if (!(EXP & 4)) A2(int, efc_address_out, conid, dim) = efcid;
-      if (!(EXP & 4)) A2(int, J_rowadr_out, w, efcid) = rowadr + dim * rownnz;
-      if (!(EXP & 4)) A2(int, J_rownnz_out, w, efcid) = rownnz;
+      if (!(EXP & 4) && !(EXP & 32)) A2(int, efc_address_out, conid, dim) = efcid;
+      if (!(EXP & 4) && !(EXP & 32)) A2(int, J_rowadr_out, w, efcid) = rowadr + dim * rownnz;
+      if (!(EXP & 4) && !(EXP & 32)) A2(int, J_rownnz_out, w, efcid) = rownnz;
     }} else {{
-      if (!(EXP & 4)) A2(int, efc_address_out, conid, dim) = -1;
+      if (!(EXP & 4) && !(EXP & 32)) A2(int, efc_address_out, conid, dim) = -1;
     }}
   }}
 
@@ -137,9 +137,9 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     a2 += j2 * qv;
     if (hs >= 0) {{
       float* hj = &A2(float, hJ_out, w, hs * 3 * HK + kc);
-      if (!(EXP & 4)) hj[0] = j0;
-      if (!(EXP & 4)) hj[HK] = j1;
-      if (!(EXP & 4)) hj[2 * HK] = j2;
+      if (!(EXP & 4) && !(EXP & 8)) hj[0] = j0;
+      if (!(EXP & 4) && !(EXP & 8)) hj[HK] = j1;
+      if (!(EXP & 4) && !(EXP & 8)) hj[2 * HK] = j2;
     }} else {{
       for (int dimid = 0; dimid < nrow; dimid++) {{
         float J = j0;
@@ -148,8 +148,8 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
           J = (dimid & 1) ? j0 - t : j0 + t;
         }}
         const int sp = rowadr + dimid * rownnz + nnz;
-        if (!(EXP & 4)) A3(int, J_colind_out, w, 0, sp) = dof;
-        if (!(EXP & 4)) A3(float, J_out, w, 0, sp) = J;
+        if (!(EXP & 4) && !(EXP & 32)) A3(int, J_colind_out, w, 0, sp) = dof;
+        if (!(EXP & 4) && !(EXP & 32)) A3(float, J_out, w, 0, sp) = J;
       }}
     }}
   }}
@@ -159,8 +159,8 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     a2 += __shfl_xor_sync(gm, a2, o, NL);
   }}
   if (hs >= 0 && lane == 0) {{
-    if (!(EXP & 4)) A2(unsigned long long, hmask_out, w, hs) = smask;
-    if (!(EXP & 4)) A2(float4, hmeta_out, w, hs) = make_float4((float)base, (float)nrow, mu1, mu2);
+    if (!(EXP & 4) && !(EXP & 8)) A2(unsigned long long, hmask_out, w, hs) = smask;
+    if (!(EXP & 4) && !(EXP & 8)) A2(float4, hmeta_out, w, hs) = make_float4((float)base, (float)nrow, mu1, mu2);
   }}
 
   // rows (constraint._efc_row, _contact_kbimp; not discrete)
@@ -202,16 +202,16 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
       jqv = (dimid & 1) ? a0 - t : a0 + t;
     }}
 #if !LEANROWS
-    if (!(EXP & 4)) A2(float, Jqvel_out, w, efcid) = jqv;
-    if (!(EXP & 4)) A2(float, pos_out, w, efcid) = pos + incl;
-    if (!(EXP & 4)) A2(float, margin_out, w, efcid) = incl;
-    if (!(EXP & 4)) A2(float, vel_out, w, efcid) = jqv;
+    if (!(EXP & 4) && !(EXP & 16)) A2(float, Jqvel_out, w, efcid) = jqv;
+    if (!(EXP & 4) && !(EXP & 16)) A2(float, pos_out, w, efcid) = pos + incl;
+    if (!(EXP & 4) && !(EXP & 16)) A2(float, margin_out, w, efcid) = incl;
+    if (!(EXP & 4) && !(EXP & 16)) A2(float, vel_out, w, efcid) = jqv;
 #endif
-    if (!(EXP & 4)) A2(int, type_out, w, efcid) = type;
-    if (!(EXP & 4)) A2(int, id_out, w, efcid) = conid;
-    if (!(EXP & 4)) A2(float, D_out, w, efcid) = D;
-    if (!(EXP & 4)) A2(float, aref_out, w, efcid) = -k * imp * pos - b * jqv;
-    if (!(EXP & 4)) A2(float, frictionloss_out, w, efcid) = 0.f;
+    if (!(EXP & 4) && !(EXP & 16)) A2(int, type_out, w, efcid) = type;
+    if (!(EXP & 4) && !(EXP & 16)) A2(int, id_out, w, efcid) = conid;
+    if (!(EXP & 4) && !(EXP & 16)) A2(float, D_out, w, efcid) = D;
+    if (!(EXP & 4) && !(EXP & 16)) A2(float, aref_out, w, efcid) = -k * imp * pos - b * jqv;
+    if (!(EXP & 4) && !(EXP & 16)) A2(float, frictionloss_out, w, efcid) = 0.f;
   }}
 }}
 """
