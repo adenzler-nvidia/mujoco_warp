@@ -110,7 +110,8 @@ _SRC = r"""
 #define ROWS @ROWS@
 #define LOCALT @LOCALT@  // experiment (MJW_KIN_LOCALT): single hinge / slide bodies' local transforms up front
 #define PERSIST @PERSIST@
-#define PACK @PACK@  // experiment (MJW_KIN_PACK): model tables packed per dof / M entry (2: with the total armature)
+#define PACK @PACK@
+#define MONE @MONE@  // experiment (MJW_KIN_MONE): M written in one in-order pass  // experiment (MJW_KIN_PACK): model tables packed per dof / M entry (2: with the total armature)
 #define KPROF @KPROF@  // experiment (MJW_KIN_PROF): stage clocks of lane 0 into kprof_out
 #define KMARK(i) if (KPROF && threadIdx.x == 0 && kprof_out.data) kprof_out.data[(size_t)w * kprof_out.shape[1] + (i)] = clock64();
 #define FULL 0xffffffffu
@@ -804,6 +805,9 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 #endif
   KMARK(8);
   // M: F_i = crb cdof_i per dof and the diagonal, then the other entries one per lane
+#if MONE
+  __shared__ float sMd[NV];
+#endif
   for (int d = lane; d < NV_REAL; d += 32) {
     const float* i = sh + O_CRB + 10 * AT1(int, dof_bodyid, d);
     const float* v = sh + O_CDOF + 6 * d;
@@ -838,7 +842,9 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       }
     }
     float dot = v[0] * f[0] + v[1] * f[1] + v[2] * f[2] + v[3] * f[3] + v[4] * f[4] + v[5] * f[5];
-#if PACK
+#if MONE  // (the diagonal into the single in-order pass below: whole sectors, each written once)
+    sMd[d] = (BAT(float, dof_armature, d) + arm) + dot;
+#elif PACK
     AT(float, M_out, w, AT1(int, M_rownnz, d)) = (BAT(float, dof_armature, d) + arm) + dot;
 #else
     AT(float, M_out, w, AT1(int, M_rowadr, d) + AT1(int, M_rownnz, d) - 1) = (BAT(float, dof_armature, d) + arm) + dot;
@@ -857,6 +863,9 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       const float* f = sh + O_F + 6 * mi;
       AT(float, M_out, w, madr) = a[0] * f[0] + a[1] * f[1] + a[2] * f[2] + a[3] * f[3] + a[4] * f[4] + a[5] * f[5];
     }
+#if MONE
+    else AT(float, M_out, w, madr) = sMd[mi];
+#endif
   }
 }
 #endif
@@ -1172,6 +1181,7 @@ def _kinematics_native(
     "LOCALT": int(os.environ.get("MJW_KIN_LOCALT", "1") == "1"),
     "PERSIST": int(persist),
     "PACK": pack,
+    "MONE": int(os.environ.get("MJW_KIN_MONE", "1") == "1"),
     "KPROF": int(os.environ.get("MJW_KIN_PROF", "0") == "1"),
     "ROWS": int(rows > 0),
     "RFRIC": int(rows & 1),
