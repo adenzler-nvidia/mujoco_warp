@@ -1315,6 +1315,7 @@ def _advance_activation(m: Model, d: Data):
   )
 
 
+_SIDE_WARM = __import__("os").environ.get("MJW_SIDE_WARM", "1") == "1"  # experiment: warmstart copy on the time stream
 _WARM_IMPL = __import__("os").environ.get("MJW_WARM_IMPL", "0") == "1"  # experiment: warmstart copy in implicitfast
 
 
@@ -5071,6 +5072,11 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
     side = smooth._side_stream(d.nefc.device, 1)
     with wp.ScopedStream(side, sync_enter=True):
       launch_next_time(m, d, _take_nnz_check(d))
+      from mujoco_warp._src import solver_cn  # noqa: PLC0415
+
+      if _SIDE_WARM and solver_cn.warm_out_ok(m, d, side=True) and not getattr(d, "_warm_done", False):
+        wp.copy(d.qacc_warmstart, d.qacc)  # (qacc is final: the integrators below only read it)
+        d._warm_done = True
     d._side_time = side
   if m.opt.integrator == IntegratorType.DISCRETE:
     _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)

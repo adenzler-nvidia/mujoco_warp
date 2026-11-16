@@ -1513,15 +1513,15 @@ def _mg(m: types.Model, d: types.Data):
   return _MG[key][1]
 
 
-_WARMOUT = __import__("os").environ.get("MJW_CN_WARMOUT", "1") == "1"  # experiment
+_WARMOUT = __import__("os").environ.get("MJW_CN_WARMOUT", "0") == "1"  # experiment (solve +6% at 4096 worlds)
 
 
-def warm_out_ok(m: types.Model, d: types.Data) -> bool:
-  """Whether the solve writes this step's qacc_warmstart (instead of _advance's copy of qacc)."""
+def warm_out_ok(m: types.Model, d: types.Data, side: bool = False) -> bool:
+  """Whether this step's qacc_warmstart is written early (instead of _advance's copy of qacc)."""
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
   return (
-    _WARMOUT
+    (_WARMOUT or side)
     and solver_fused._STEP
     and m.opt.integrator in (types.IntegratorType.EULER, types.IntegratorType.IMPLICITFAST)
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
