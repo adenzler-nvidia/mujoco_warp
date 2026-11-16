@@ -1702,7 +1702,7 @@ def _mg(m: types.Model, d: types.Data):
 _WARMOUT = __import__("os").environ.get("MJW_CN_WARMOUT", "0") == "1"  # experiment (solve +6% at 4096 worlds)
 
 
-_LEANOUT = os.environ.get("MJW_CN_LEANOUT", "1") == "1"  # experiment
+_LEANOUT = os.environ.get("MJW_CN_LEANOUT", "0") == "1"  # experiment (slower: +1-2% at 8k+)
 
 
 def lean_out(m: types.Model, d: types.Data) -> bool:
