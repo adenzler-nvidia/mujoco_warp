@@ -32,6 +32,7 @@ _NL = int(os.environ.get("MJW_CF_NL", "8"))  # experiment: lanes per contact (4,
 
 _SRC = r"""
 #define NL {NL}
+#define EXP {EXP}
 #define NLB {NLB}
 #define LEANROWS {LEANROWS}
 #define HK {HK}
@@ -70,7 +71,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   int rowadr = 0, base = 0, hs = -1;
   if (lane == 0) {{
     const int nr = min(ndim, njmax - nefc_out.data[w]);
-    if (nr > 0) {{
+    if (nr > 0 && !EXP) {{
       rowadr = atomicAdd(&efc_nnz_out.data[w], nr * rownnz);
       if (rowadr + nr * rownnz > njmax_nnz) rowadr = -1;
     }}
@@ -220,6 +221,7 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8):
   src = _SRC.format(
     HK=hk,
     NL=nl,
+    EXP=int(os.environ.get("MJW_CF_EXP", "0")),
     NLB=nl.bit_length() - 1,
     LEANROWS=int(lean_rows),
     CON_CONSTRAINT=int(types.ContactType.CONSTRAINT),
