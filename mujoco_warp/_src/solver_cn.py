@@ -211,8 +211,9 @@ float* Mrow = ROW(float, Mg, w);
 const float* QSM = ROW(const float, qfrc_smooth_in, w);
 const float* D = ROW(const float, efc_D_in, w);
 const float* FL = ROW(const float, efc_frictionloss_in, w);
-const float4* META = ROW(const float4, hmeta_in, w);
-const unsigned long long* MASK = ROW(const unsigned long long, hmask_in, w);
+// the slot records (strided: constraint.contact_hand packs meta and mask)
+#define META(c) AT(const float4, hmeta_in, w, c)
+#define MASK(c) AT(const unsigned long long, hmask_in, w, c)
 const float* HJ = ROW(const float, hJ_in, w);
 
 #if CROWS
@@ -220,8 +221,8 @@ const float* HJ = ROW(const float, hJ_in, w);
 // 4 lanes per contact, lane k of a group takes the support entries k, k + 4, ... (ascending dofs)
 {{
   float* HJw = ROW(float, hJ_in, w);
-  float4* METAw = ROW(float4, hmeta_in, w);
-  unsigned long long* MASKw = ROW(unsigned long long, hmask_in, w);
+#define METAw(c) AT(float4, hmeta_in, w, c)
+#define MASKw(c) AT(unsigned long long, hmask_in, w, c)
   const int ncr = min(ncw, hncs);
   const int grp = lane >> 2, sub = lane & 3;
   const unsigned gmask = 0xfu << (lane & 28);
@@ -231,7 +232,7 @@ const float* HJ = ROW(const float, hJ_in, w);
     if (c < ncr) {{  // (uniform within the group)
       const int4 rec = ROW(const int4, hconid_in, w)[c];  // (contact, body1, body2, condim)
       const int conid = rec.x, body1 = rec.y, body2 = rec.z, condim = rec.w;
-      const float4 meta = METAw[c];
+      const float4 meta = METAw(c);
       const float2 ab = ROW(const float2, hab_in, w)[c];
       const int base = (int)meta.x, nrow = (int)meta.y;
       const unsigned long long bm1 = AT1(unsigned long long, body_dofmask, body1);
@@ -281,7 +282,7 @@ const float* HJ = ROW(const float, hJ_in, w);
         v1 += __shfl_xor_sync(gmask, v1, off, 4);
         v2 += __shfl_xor_sync(gmask, v2, off, 4);
       }}
-      if (sub == 0) MASKw[c] = rownnz > HK ? 0ull : smask;
+      if (sub == 0) MASKw(c) = rownnz > HK ? 0ull : smask;
       for (int r = sub; r < nrow; r += 4) {{  // aref = aref0 - b J qvel (_efc_row, not discrete)
         float Jqv = vn;
         if (condim > 1) {{
@@ -311,7 +312,7 @@ if (!bad) {{
 #endif
   __syncwarp();
   for (int c = lane; c < ncw; c += 32) {{
-    float4 m = META[c];
+    float4 m = META(c);
     for (int i = 0; i < (int)m.y; i++) sMap[(int)m.x + i] = c;
   }}
   __syncwarp();
@@ -407,8 +408,8 @@ auto matvec = [&](int off, int out) {{
 #endif
 auto rows_jv = [&](int off) {{  // J v for every row into sJv
   for (int c = lane; c < ncw; c += 32) {{
-    float4 m = META[c];
-    unsigned long long mk = MASK[c];
+    float4 m = META(c);
+    unsigned long long mk = MASK(c);
     const float* J = HJ + 3 * c * HK;
     float un = 0.f, u1 = 0.f, u2 = 0.f;
 #if UNROLL == 0
@@ -504,13 +505,13 @@ for (int it = 0; it <= opt_iterations; it++) {{
     unsigned glo = 0, ghi = 0;
     float g0 = 0.f, g1 = 0.f, g2 = 0.f;
     if (hc < ncw) {{
-      float4 m = META[hc];
+      float4 m = META(hc);
       int r0 = (int)m.x, nr = (int)m.y;
       float f0 = sJv[r0], f1 = nr > 1 ? sJv[r0 + 1] : 0.f, f2 = nr > 2 ? sJv[r0 + 2] : 0.f, f3 = nr > 3 ? sJv[r0 + 3] : 0.f;
       g0 = f0 + f1 + f2 + f3;
       g1 = m.z * (f0 - f1);
       g2 = m.w * (f2 - f3);
-      unsigned long long hm = MASK[hc];
+      unsigned long long hm = MASK(hc);
       glo = (unsigned)hm;
       ghi = (unsigned)(hm >> 32);
     }}
@@ -595,7 +596,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
       float k0 = 0.f, k1 = 0.f, k2 = 0.f, k3 = 0.f, k4 = 0.f;
       unsigned long long hm = 0ull;
       if (hc < ncw) {{
-        float4 m = META[hc];
+        float4 m = META(hc);
         int r0 = (int)m.x, nr = (int)m.y;
         float d0 = ZGET(r0) == S_QUAD ? D[r0] : 0.f;
         float d1 = nr > 1 && ZGET(r0 + 1) == S_QUAD ? D[r0 + 1] : 0.f;
@@ -606,7 +607,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
         k2 = m.z * m.z * (d0 + d1);
         k3 = m.w * (d2 - d3);
         k4 = m.w * m.w * (d2 + d3);
-        hm = MASK[hc];
+        hm = MASK(hc);
       }}
       SUBMARK(14);
       bool hact = k0 != 0.f;

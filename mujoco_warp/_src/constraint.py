@@ -4717,14 +4717,20 @@ def contact_hand(m: types.Model, d: types.Data):
   if key not in _HAND_BUF or _HAND_BUF[key][0] is not d.contact.dist:
     k = _CONTACT_K[id(m.body_tree)][0]
     dev = d.contact.dist.device
+    # meta (16 bytes) and mask (8) of a slot in one 32-byte record: written as one whole sector (contact_cn)
+    rec = wp.zeros((d.nworld, HAND_NCS, 8), dtype=float, device=dev)
+    st = (HAND_NCS * 32, 32)
+    meta = wp.array(ptr=rec.ptr, dtype=wp.vec4, shape=(d.nworld, HAND_NCS), strides=st, device=dev, copy=False)
+    mask = wp.array(ptr=rec.ptr + 16, dtype=wp.uint64, shape=(d.nworld, HAND_NCS), strides=st, device=dev, copy=False)
     _HAND_BUF[key] = (
       d.contact.dist,
       wp.zeros(d.nworld, dtype=int, device=dev),
-      wp.zeros((d.nworld, HAND_NCS), dtype=wp.vec4, device=dev),
-      wp.zeros((d.nworld, HAND_NCS), dtype=wp.uint64, device=dev),
+      meta,
+      mask,
       wp.zeros((d.nworld, HAND_NCS * 3 * k), dtype=float, device=dev),
+      rec,
     )
-  return _HAND_BUF[key][1:]
+  return _HAND_BUF[key][1:5]
 
 
 @wp.func_native("return __shfl_xor_sync(0xffu << (threadIdx.x & 24), v, off, 8);")

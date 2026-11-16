@@ -164,9 +164,17 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     a1 += __shfl_xor_sync(gm, a1, o, NL);
     a2 += __shfl_xor_sync(gm, a2, o, NL);
   }}
-  if (hs >= 0 && lane == 0) {{
-    if (!(EXP & 4) && !(EXP & 8)) A2(unsigned long long, hmask_out, w, hs) = smask;
-    if (!(EXP & 4) && !(EXP & 8)) A2(float4, hmeta_out, w, hs) = make_float4((float)base, (float)nrow, mu1, mu2);
+  if (hs >= 0 && lane < 2 && !(EXP & 4) && !(EXP & 8)) {{  // the slot's 32-byte record (meta, mask) by one store
+    float4* dst;
+    float4 v;
+    if (lane == 0) {{
+      dst = &A2(float4, hmeta_out, w, hs);
+      v = make_float4((float)base, (float)nrow, mu1, mu2);
+    }} else {{
+      dst = (float4*)&A2(unsigned long long, hmask_out, w, hs);
+      v = make_float4(__int_as_float((int)(smask & 0xffffffffull)), __int_as_float((int)(smask >> 32)), 0.f, 0.f);
+    }}
+    *dst = v;
   }}
 
   // rows (constraint._efc_row, _contact_kbimp; not discrete)
