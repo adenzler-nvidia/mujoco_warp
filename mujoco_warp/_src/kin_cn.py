@@ -1004,12 +1004,18 @@ KMARK(11);
 """
 
 
-_KW2 = float(os.environ.get("MJW_KIN_KW2", "32"))  # experiment: two warps per world up to this many worlds per SM
+# experiment: two warps per world up to this many worlds per SM (-1: all on Blackwell, else 32; measured on
+# L40S and RTX PRO 6000 Blackwell: above 32 worlds per SM it costs 1-2% on the one and saves 3-5% on the other)
+_KW2 = float(os.environ.get("MJW_KIN_KW2", "-1"))
 _KW2_MINB = int(os.environ.get("MJW_KIN_KW2_MINB", "14"))  # experiment: __launch_bounds__ min blocks per SM
 
 
 def kw2_on(d, frc: bool) -> bool:
-  return frc and d.qpos.device.is_cuda and d.nworld <= _KW2 * d.qpos.device.sm_count
+  dev = d.qpos.device
+  if not (frc and dev.is_cuda):
+    return False
+  lim = _KW2 if _KW2 >= 0 else (float("inf") if dev.arch >= 100 else 32.0)
+  return d.nworld <= lim * dev.sm_count
 
 
 def _kw2_src(src: str) -> str:
