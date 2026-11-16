@@ -28,11 +28,30 @@ from mujoco_warp._src.warp_util import cache_kernel
 
 _NATIVE = os.environ.get("MJW_CF_NATIVE", "1") == "1"
 _LEANROWS = os.environ.get("MJW_CF_LEANROWS", "1") == "1"
-_NL = int(os.environ.get("MJW_CF_NL", "8"))  # experiment: lanes per contact (4, 8)
+_NL = int(os.environ.get("MJW_CF_NL", "8"))
+_LEANREC = os.environ.get("MJW_CF_LEANREC", "1") == "1"
+
+
+def _native_solve_follows(m: types.Model, d: types.Data) -> bool:
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+  from mujoco_warp._src import solver_c  # noqa: PLC0415
+
+  return (
+    getattr(d, "_in_forward", False)
+    and solver_c.supported(m, d)
+    and solver_c._NATIVE
+    and m.nv <= 40
+    and not constraint.crows_active(m, d)
+    and d.njmax > 0
+    and not (m.opt.disableflags & types.DisableBit.CONSTRAINT)
+    and m.opt.noslip_iterations == 0
+  )  # experiment: lanes per contact (4, 8)
+
 
 _SRC = r"""
 #define NL {NL}
 #define PADJ {PADJ}
+#define LEANREC {LEANREC}
 #define NLB {NLB}
 #define LEANROWS {LEANROWS}
 #define HK {HK}
@@ -95,8 +114,10 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     const int efcid = base + dim;
     if (dim < nrow) {{
       A2(int, efc_address_out, conid, dim) = efcid;
-      A2(int, J_rowadr_out, w, efcid) = rowadr + dim * rownnz;
-      A2(int, J_rownnz_out, w, efcid) = rownnz;
+      if (!(LEANREC && hs >= 0)) {{  // (LEANREC: a record's layout fields only for a fallback world: solver_cn)
+        A2(int, J_rowadr_out, w, efcid) = rowadr + dim * rownnz;
+        A2(int, J_rownnz_out, w, efcid) = rownnz;
+      }}
     }} else {{
       A2(int, efc_address_out, conid, dim) = -1;
     }}
@@ -170,7 +191,8 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
       v = make_float4((float)base, (float)nrow, mu1, mu2);
     }} else {{
       dst = (float4*)&A2(unsigned long long, hmask_out, w, hs);
-      v = make_float4(__int_as_float((int)(smask & 0xffffffffull)), __int_as_float((int)(smask >> 32)), 0.f, 0.f);
+      v = make_float4(__int_as_float((int)(smask & 0xffffffffull)), __int_as_float((int)(smask >> 32)),
+                      __int_as_float(rowadr), __int_as_float(conid | (condim << 28)));
     }}
     *dst = v;
   }}
@@ -219,10 +241,11 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     A2(float, margin_out, w, efcid) = incl;
     A2(float, vel_out, w, efcid) = jqv;
 #endif
-    A2(int, type_out, w, efcid) = type;
-    A2(int, id_out, w, efcid) = conid;
     A2(float, D_out, w, efcid) = D;
     A2(float, aref_out, w, efcid) = -k * imp * pos - b * jqv;
+    if (LEANREC && hs >= 0) continue;
+    A2(int, type_out, w, efcid) = type;
+    A2(int, id_out, w, efcid) = conid;
     A2(float, frictionloss_out, w, efcid) = 0.f;
   }}
 }}
@@ -230,11 +253,12 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
 
 
 @cache_kernel
-def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8):
+def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec: bool = False):
   src = _SRC.format(
     HK=hk,
     NL=nl,
     PADJ=int(os.environ.get("MJW_CF_PADJ", "1") == "1"),
+    LEANREC=int(leanrec),
     NLB=nl.bit_length() - 1,
     LEANROWS=int(lean_rows),
     CON_CONSTRAINT=int(types.ContactType.CONSTRAINT),
@@ -418,8 +442,11 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8):
 def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame2d, friction2d, hand, hncs: int, dim: int):
   # lean (MJW_CF_LEANROWS): no efc pos / margin / vel / Jqvel for the contact rows (no solver reads them; sensors can)
   lean_rows = _LEANROWS and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
+  # lean: a record contact's type / id / frictionloss / J layout only for a world the native solve hands to the fallback
+  leanrec = _LEANREC and lean_rows and _native_solve_follows(m, d)
+  d._leanrec = leanrec
   wp.launch(
-    _contact_rows_native(hk, lean_rows, _NL),
+    _contact_rows_native(hk, lean_rows, _NL, leanrec),
     dim=dim // 8 * _NL,
     inputs=[
       m.opt.timestep,
