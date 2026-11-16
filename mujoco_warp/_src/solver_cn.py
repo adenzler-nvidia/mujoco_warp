@@ -86,6 +86,7 @@ _SRC = r"""
 #define NR {NR}
 #define RT {RT}
 #define SPAD {SPAD}
+#define STALE {STALE}
 #define SPARSEM {SPARSEM}
 #define LEANOUT {LEANOUT}
 #define NMS {NMS}
@@ -623,7 +624,15 @@ for (int it = 0; it <= opt_iterations; it++) {{
       qb[t] = __ballot_sync(FULL, (qf >> t) & 1u);
       nq += __popc(qb[t]);
     }}
+#if !STALE
     if (!first && nq > KUPD) refactor = 1;
+#endif
+#if STALE  // experiment: up to STALE rows changed, the last factor stays (inexact Newton, exact gradient and line search)
+    if (!first && nq > STALE) refactor = 1;
+#if PROF
+    if (lane == 0 && !first && nq > 0 && nq <= STALE) prof_out.data[(size_t)w * prof_out.shape[1] + 18] += 1;
+#endif
+#endif
 #if KUPD > 0
     if (!first && nq > 0 && nq <= KUPD) {{
       // the changed rows' vectors sqrt(D) j (additions first), then all of them in one wavefront over the columns:
@@ -1367,7 +1376,8 @@ def _solve_cn(
     NTRI=nv * (nv + 1) // 2,
     NR=nr,
     RT=nr // 32,
-    UPD=int(_UPD >= 0),
+    UPD=int(_UPD >= 0 or _STALE > 0),
+    STALE=_STALE,
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
     SPARSEM=int(sparsem),
     LEANOUT=int(leanout),
@@ -1856,6 +1866,7 @@ _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared 
 # experiment: -1 off, 0 refactor only when rows enter / leave the quadratic zone, k > 0 also rank-1 updates of the
 # factor for up to k such rows (slower: a rank-2 update costs about a refactorization)
 _UPD = int(os.environ.get("MJW_CN_UPD", "-1"))
+_STALE = int(os.environ.get("MJW_CN_STALE", "0"))  # experiment: keep the factor for up to this many changed rows
 _UPD_EPS = repr(float(os.environ.get("MJW_CN_UPD_EPS", "1e-2")))  # experiment: downdate precision floor
 _MSCAT = (
   os.environ.get("MJW_CN_MSCAT", "1") == "1"
