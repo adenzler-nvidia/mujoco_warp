@@ -86,6 +86,7 @@ _SRC = r"""
 #define NR {NR}
 #define RT {RT}
 #define SPAD {SPAD}
+#define JVG {JVG}
 #define STALE {STALE}
 #define SPARSEM {SPARSEM}
 #define LEANOUT {LEANOUT}
@@ -450,6 +451,47 @@ auto matvec = [&](int off, int out) {{
 }};
 #endif
 auto rows_jv = [&](int off) {{  // J v for every row into sJv
+#if JVG  // 8 lanes per contact over its support entries (coalesced record loads), sums by shuffles in the group
+  const int jg = lane >> 3, jl = lane & 7;
+  for (int c0 = 0; c0 < ncw; c0 += 4) {{
+    const int c = c0 + jg;
+    float un = 0.f, u1 = 0.f, u2 = 0.f;
+    float4 m = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (c < ncw) {{
+      m = META(c);
+      const unsigned long long mk = MASK(c);
+      const float* J = HJ + 3 * c * HK;
+      const unsigned lo = (unsigned)mk, hi = (unsigned)(mk >> 32);
+      const int plo = __popc(lo), nsup = plo + __popc(hi);
+#pragma unroll
+      for (int t = 0; t < (HK + 7) / 8; t++) {{
+        const int k = jl + 8 * t;
+        if (k < nsup) {{
+          const int dof = k < plo ? __fns(lo, 0, k + 1) : 32 + __fns(hi, 0, k - plo + 1);
+          const float v = sV[off + dof];
+          un += J[k] * v;
+          u1 += J[HK + k] * v;
+          u2 += J[2 * HK + k] * v;
+        }}
+      }}
+    }}
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {{
+      un += __shfl_xor_sync(FULL, un, o);
+      u1 += __shfl_xor_sync(FULL, u1, o);
+      u2 += __shfl_xor_sync(FULL, u2, o);
+    }}
+    if (c < ncw && jl == 0) {{
+      int r0 = (int)m.x, nr = (int)m.y;
+      u1 *= m.z;
+      u2 *= m.w;
+      sJv[r0] = un + u1;
+      if (nr > 1) sJv[r0 + 1] = un - u1;
+      if (nr > 2) sJv[r0 + 2] = un + u2;
+      if (nr > 3) sJv[r0 + 3] = un - u2;
+    }}
+  }}
+#else
   for (int c = lane; c < ncw; c += 32) {{
     float4 m = META(c);
     unsigned long long mk = MASK(c);
@@ -476,6 +518,7 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
     if (nr > 2) sJv[r0 + 2] = un + u2;
     if (nr > 3) sJv[r0 + 3] = un - u2;
   }}
+#endif
   for (int r = lane; r < nefc; r += 32)
     if (sMap[r] < 0) sJv[r] = sCoef(r) * sV[off + sDof(r)];
   __syncwarp();
@@ -1379,6 +1422,7 @@ def _solve_cn(
     UPD=int(_UPD >= 0 or _STALE > 0),
     STALE=_STALE,
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
+    JVG=int(__import__("os").environ.get("MJW_CN_JVG", "1") == "1"),
     SPARSEM=int(sparsem),
     LEANOUT=int(leanout),
     NMS=max(4, (nm + 3) // 4 * 4),
