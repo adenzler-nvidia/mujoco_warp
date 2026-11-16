@@ -1220,7 +1220,6 @@ if (lane == 0) {{
 """
 
 
-@cache_kernel
 def _upd_sweep(nv: int, kupd: int) -> str:
   """The rank-1 updates' wavefront, unrolled: vector j at column k = step - j, compile-time k (no branches)."""
   out = []
@@ -1247,6 +1246,7 @@ def _upd_sweep(nv: int, kupd: int) -> str:
   return "\n".join(out)
 
 
+@cache_kernel
 def _solve_cn(
   nv: int,
   njmax: int,

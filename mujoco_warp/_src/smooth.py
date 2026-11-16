@@ -1074,6 +1074,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       getattr(d, "_kin_geom_mode", 0),
       kin_cn.kw2_on(d, frc),
       bool(kin_cn.persist_grid(d)),
+      kin_cn.pack_level(m),
     )
   d._kin_vel_done = vel
   d._kin_frc = frc
@@ -1164,6 +1165,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   if not native:
     extra = []
   com_outputs = [d.subtree_com, d.cinert, d.cdof, d.crb, d.M] if with_com else [None, None, None, None, None]
+  pk = m._kin_pack if native and kin_cn.pack_level(m) else None  # (kin_cn PACK: the packed tables in their places)
   wp.launch_tiled(
     kernel,
     dim=(kin_cn.persist_grid(d) or d.nworld) if native else d.nworld,
@@ -1201,17 +1203,17 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       m.jnt_bodyid,
       m.jnt_actuatorid,
       m.dof_bodyid,
-      m.dof_jntid,
+      pk[0] if pk else m.dof_jntid,
       m.dof_parentid,
-      m.dof_armature,
+      pk[3] if pk and pk[3] is not None else m.dof_armature,
       m.actuator_trntype,
       m.actuator_trnid,
       m.actuator_armature,
       m.actuator_gear,
-      m.M_rownnz,
+      pk[1] if pk else m.M_rownnz,
       m.M_rowadr,
       m.M_colind,
-      m.M_hinit_i,
+      pk[2] if pk else m.M_hinit_i,
       d.qpos,
       d.mocap_pos,
       d.mocap_quat,

@@ -1792,6 +1792,21 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   if frc_ok and nact:
     jnt_act[mjm.actuator_trnid[:, 0]] = np.arange(nact)
   m._jnt_act = wp.array(jnt_act, dtype=int)
+  # kin_cn PACK: per dof jnt | (its actuator + 1) << 8 | (jnt_actuatorid + 2) << 16, M's diagonal addresses, M entries
+  # as row | column << 8, and the total armature where nothing it depends on is batched (else None: unpacked)
+  m._kin_pack = None
+  if mjm.nv and mjm.njnt < 256 and nact < 254 and mjm.nv < 256:
+    jid = mjm.dof_jntid
+    pack = jid | (jnt_act[jid] + 1) << 8 | (np.asarray(m.jnt_actuatorid.numpy())[jid] + 2) << 16
+    mdiag = mjm.M_rowadr + mjm.M_rownnz - 1
+    mpair = np.asarray(m.M_hinit_i.numpy()) | np.asarray(m.M_colind.numpy()) << 8
+    armtot = None  # (not precomputed: the model may change on the device after put_model)
+    m._kin_pack = (
+      wp.array(pack.astype(np.int32), dtype=int),
+      wp.array(mdiag.astype(np.int32), dtype=int),
+      wp.array(mpair.astype(np.int32), dtype=int),
+      armtot,
+    )
   warp_util.mark_batched(m)
   return m
 

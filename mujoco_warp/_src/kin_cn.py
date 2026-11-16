@@ -110,6 +110,7 @@ _SRC = r"""
 #define ROWS @ROWS@
 #define LOCALT @LOCALT@  // experiment (MJW_KIN_LOCALT): single hinge / slide bodies' local transforms up front
 #define PERSIST @PERSIST@
+#define PACK @PACK@  // experiment (MJW_KIN_PACK): model tables packed per dof / M entry (2: with the total armature)
 #define KPROF @KPROF@  // experiment (MJW_KIN_PROF): stage clocks of lane 0 into kprof_out
 #define KMARK(i) if (KPROF && threadIdx.x == 0 && kprof_out.data) kprof_out.data[(size_t)w * kprof_out.shape[1] + (i)] = clock64();
 #define FULL 0xffffffffu
@@ -702,10 +703,18 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     }
     __syncwarp();
     for (int d = lane; d < NV_REAL; d += 32) {
+#if PACK  // (io: m._kin_pack, in dof_jntid's place)
+      const int pk = AT1(int, dof_jntid, d), jnt = pk & 255, act = ((pk >> 16) & 255) - 2;
+#else
       const int jnt = AT1(int, dof_jntid, d), act = AT1(int, jnt_actuatorid, jnt);
+#endif
       float qa = 0.f, idg = 0.f;  // idg: implicitfast's diagonal (h idg on M's), see IDIAG
 #if ACT
+#if PACK
+      const int ja = ((pk >> 8) & 255) - 1;
+#else
       const int ja = AT1(int, jnt_act, jnt);  // (jnt_actuatorid: only actuators with damping / armature)
+#endif
       if (ja >= 0) qa = BAT(float, actuator_gear, ja) * sAF[ja];
       const float qa0 = qa;
       if (AT1(bool, jnt_actfrclimited, jnt)) {
@@ -807,7 +816,15 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     f[5] = i[7] * v[0] - i[6] * v[1] + i[9] * v[5];
     for (int k = 0; k < 6; k++) sh[O_F + 6 * d + k] = f[k];
     // armature (util_misc.dof_armature_total)
+#if PACK == 2  // (the total armature in dof_armature's place, the diagonal's address in M_rownnz's)
+    AT(float, M_out, w, AT1(int, M_rownnz, d)) = BAT(float, dof_armature, d) + (v[0] * f[0] + v[1] * f[1] + v[2] * f[2] + v[3] * f[3] + v[4] * f[4] + v[5] * f[5]);
+  }
+#else
+#if PACK
+    const int pk = AT1(int, dof_jntid, d), jn = pk & 255, act = ((pk >> 16) & 255) - 2;
+#else
     const int jn = AT1(int, dof_jntid, d), act = AT1(int, jnt_actuatorid, jn);
+#endif
     float arm = 0.f;
     if (act >= 0) {
       float g = AT(float, actuator_gear, w % actuator_gear.shape[0], act);
@@ -821,11 +838,20 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       }
     }
     float dot = v[0] * f[0] + v[1] * f[1] + v[2] * f[2] + v[3] * f[3] + v[4] * f[4] + v[5] * f[5];
+#if PACK
+    AT(float, M_out, w, AT1(int, M_rownnz, d)) = (BAT(float, dof_armature, d) + arm) + dot;
+#else
     AT(float, M_out, w, AT1(int, M_rowadr, d) + AT1(int, M_rownnz, d) - 1) = (BAT(float, dof_armature, d) + arm) + dot;
+#endif
   }
+#endif
   __syncwarp();
   for (int madr = lane; madr < M_colind.shape[0]; madr += 32) {
+#if PACK
+    const int mp = AT1(int, M_hinit_i, madr), mi = mp & 255, mj = mp >> 8;
+#else
     const int mi = AT1(int, M_hinit_i, madr), mj = AT1(int, M_colind, madr);
+#endif
     if (mj != mi) {
       const float* a = sh + O_CDOF + 6 * mj;
       const float* f = sh + O_F + 6 * mi;
@@ -1019,6 +1045,17 @@ _KW2 = float(os.environ.get("MJW_KIN_KW2", "-1"))
 _PERSIST = int(os.environ.get("MJW_KIN_PERSIST", "0"))  # experiment: persistent warps, this many blocks per SM
 
 
+_PACK = os.environ.get("MJW_KIN_PACK", "1") == "1"  # experiment
+
+
+def pack_level(m) -> int:
+  """kin_cn PACK: 0 off, 1 packed indices, 2 also the total armature (io: m._kin_pack)."""
+  p = getattr(m, "_kin_pack", None)
+  if not _PACK or p is None:
+    return 0
+  return 2 if p[3] is not None else 1
+
+
 def persist_grid(d) -> int:
   """Blocks of the persistent kinematics kernel (0: one per world)."""
   if not _PERSIST or not d.qpos.device.is_cuda:
@@ -1101,6 +1138,7 @@ def _kinematics_native(
   geom_mode: int = 0,
   kw2: bool = False,
   persist: bool = False,
+  pack: int = 0,
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
   njnt1 = max(njnt, 1)
@@ -1133,6 +1171,7 @@ def _kinematics_native(
     "GEOMMODE": geom_mode,
     "LOCALT": int(os.environ.get("MJW_KIN_LOCALT", "1") == "1"),
     "PERSIST": int(persist),
+    "PACK": pack,
     "KPROF": int(os.environ.get("MJW_KIN_PROF", "0") == "1"),
     "ROWS": int(rows > 0),
     "RFRIC": int(rows & 1),
