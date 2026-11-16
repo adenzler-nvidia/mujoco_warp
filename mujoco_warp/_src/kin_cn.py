@@ -93,6 +93,7 @@ _SRC = r"""
 #define WITH_COM @WITH_COM@
 #define LEAN @LEAN@
 #define KPAD @KPAD@
+#define FLATW @FLATW@
 #define VEL @VEL@
 #define GRAV @GRAV@
 #define VWRITE @VWRITE@
@@ -325,7 +326,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   rot(sQ + 4 * b, &BAT(float, body_ipos, b), xipos);
   xipos[0] += sP[3 * b]; xipos[1] += sP[3 * b + 1]; xipos[2] += sP[3 * b + 2];
   qmul(sQ + 4 * b, &BAT(float, body_iquat, b), xiquat);
-  st3(&AT(float, xipos_out, w, b), xipos);
+  if (!(FLATW && WITH_COM)) st3(&AT(float, xipos_out, w, b), xipos);
 #if !LEAN
   st4(&AT(float, xiquat_out, w, b), xiquat);
 #endif
@@ -339,6 +340,9 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 {
   const int mid = w % body_mass.shape[0], smid = w % body_subtreemass.shape[0];
   __syncwarp();
+#if FLATW  // (flat copies of contiguous shared blocks: whole sectors per store, no partial-sector fills)
+  for (int e = lane; e < 3 * NBODY; e += 32) (&AT(float, xipos_out, w, 0))[e] = sh[O_XIPOS + e];
+#endif
   for (int b = lane + 1; b < NBODY; b += 32) {  // subtree com over the contiguous subtree range
     float com[3] = {0.f, 0.f, 0.f};
     const int n = AT1(int, body_subtreenum, b);
@@ -350,7 +354,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     if (sm < MINVAL) st3(com, sh + O_XIPOS + 3 * b);
     else { com[0] /= sm; com[1] /= sm; com[2] /= sm; }
     st3(sh + O_SCOM + 3 * b, com);
-    st3(&AT(float, subtree_com_out, w, b), com);
+    if (!FLATW) st3(&AT(float, subtree_com_out, w, b), com);
   }
   __syncwarp();
   if (lane == 0) {
@@ -364,9 +368,12 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     if (sm < MINVAL) st3(com, sh + O_XIPOS);
     else { com[0] /= sm; com[1] /= sm; com[2] /= sm; }
     st3(sh + O_SCOM, com);
-    st3(&AT(float, subtree_com_out, w, 0), com);
+    if (!FLATW) st3(&AT(float, subtree_com_out, w, 0), com);
   }
   __syncwarp();
+#if FLATW
+  for (int e = lane; e < 3 * NBODY; e += 32) (&AT(float, subtree_com_out, w, 0))[e] = sh[O_SCOM + e];
+#endif
   for (int b = lane; b < NBODY; b += 32) {  // cinert
     float m[9];
     qmat(sh + O_XIQUAT + 4 * b, m);
@@ -429,10 +436,14 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     }
   }
   __syncwarp();
+#if FLATW
+  for (int e = lane; e < 6 * NV_REAL; e += 32) (&AT(float, cdof_out, w, 0))[e] = sh[O_CDOF + e];
+#else
   for (int d = lane; d < NV_REAL; d += 32) {
     float* co = &AT(float, cdof_out, w, d);
     for (int k = 0; k < 6; k++) co[k] = sh[O_CDOF + 6 * d + k];
   }
+#endif
   for (int b = lane; b < NBODY; b += 32) {  // crb
     float crb[10];
     for (int k = 0; k < 10; k++) crb[k] = sh[O_CIN + 10 * b + k];
@@ -747,6 +758,28 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 }
 #endif
 
+#if FLATW && WITH_COM
+// geom frames, all geoms (a static geom's is its own value again): quaternions as one float4 store each, positions
+// staged in the dead joint scratch and copied flat (whole sectors)
+{
+  const bool stage = 3 * ngeom <= 6 * NJNT;
+  __syncwarp();
+  for (int g = lane; g < ngeom; g += 32) {
+    const int b = AT1(int, geom_bodyid, g);
+    float p[3], q[4];
+    rot(sQ + 4 * b, &BAT(float, geom_pos, g), p);
+    p[0] += sP[3 * b]; p[1] += sP[3 * b + 1]; p[2] += sP[3 * b + 2];
+    qmul(sQ + 4 * b, &BAT(float, geom_quat, g), q);
+    if (stage) st3(sh + O_XANC + 3 * g, p);
+    else st3(&AT(float, geom_xpos_out, w, g), p);
+    *(float4*)&AT(float, geom_xquat_out, w, g) = make_float4(q[0], q[1], q[2], q[3]);
+  }
+  if (stage) {
+    __syncwarp();
+    for (int e = lane; e < 3 * ngeom; e += 32) (&AT(float, geom_xpos_out, w, 0))[e] = sh[O_XANC + e];
+  }
+}
+#else
 for (int g = lane; g < ngeom; g += 32) {  // geom frames (bodies that move)
   const int b = AT1(int, geom_bodyid, g);
   if (AT1(int, body_weldid, b) != 0 || AT1(int, body_mocapid, AT1(int, body_rootid, b)) != -1) {
@@ -758,6 +791,7 @@ for (int g = lane; g < ngeom; g += 32) {  // geom frames (bodies that move)
     st4(&AT(float, geom_xquat_out, w, g), q);
   }
 }
+#endif
 #if !LEAN
 for (int s = lane; s < nsite; s += 32) {  // site frames
   const int b = AT1(int, site_bodyid, s);
@@ -932,6 +966,7 @@ def _kinematics_native(
     "VWRITE": int(vwrite),
     "SKIP": (_KIN_SKIP & ~(0 if skip64_ok() else 64)) if lean else 0,
     "KPAD": int(os.environ.get("MJW_KIN_PAD", "0")),
+    "FLATW": int(os.environ.get("MJW_KIN_FLATW", "1") == "1"),
     "ROWS": int(rows > 0),
     "RFRIC": int(rows & 1),
     "RLIM": int((rows >> 1) & 1),
