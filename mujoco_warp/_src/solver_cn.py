@@ -1483,6 +1483,7 @@ def _solve_cn(
     module="unique",
     enable_backward=False,
     module_options={"fast_math": True, "lineinfo": os.environ.get("MJW_CN_LINEINFO") == "1"},
+    **_NOSPEC,
     cuda_max_registers=_MAXREG or None,
   )
   def kernel(
@@ -1808,7 +1809,9 @@ def launch(
 
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
-_SPARSEM = os.environ.get("MJW_CN_SPARSEM", "1") == "1"  # experiment: M in its sparse order (less shared memory)
+# experiment (Warp's graph-specialize prototype): the solver and implicitfast kernels opt out
+_NOSPEC = {"specialize": False} if os.environ.get("MJW_CN_NOSPEC") == "1" else {}
+_SPARSEM = os.environ.get("MJW_CN_SPARSEM", "0") == "1"  # experiment: M in its sparse order (14 blocks per SM, but slower)
 _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared copies of the packed triangles
 # experiment: -1 off, 0 refactor only when rows enter / leave the quadratic zone, k > 0 also rank-1 updates of the
 # factor for up to k such rows (slower: a rank-2 update costs about a refactorization)
@@ -2083,7 +2086,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     madr_tri: wp.array[int],
   ): ...
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, **_NOSPEC)
   def kernel(
     opt_timestep: wp.array[float],
     jnt_type: wp.array[int],
