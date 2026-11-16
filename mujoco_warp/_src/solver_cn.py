@@ -592,6 +592,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
       nq += __popc(qb[t]);
     }}
     if (!first && nq > KUPD) refactor = 1;
+#if KUPD > 0
     if (!first && nq > 0 && nq <= KUPD) {{
       // the changed rows' vectors sqrt(D) j (additions first), then all of them in one wavefront over the columns:
       // vector j at column k - j (independent rotations per step; vector j - 1 left column k a step earlier)
@@ -659,6 +660,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
       __syncwarp();
       MARK(2);
     }}
+#endif
   }}
   if (UNI(refactor)) {{
 #else
@@ -1318,9 +1320,9 @@ def _solve_cn(
     NTRI=nv * (nv + 1) // 2,
     NR=nr,
     RT=nr // 32,
-    UPD=int(_UPD > 0),
+    UPD=int(_UPD >= 0),
     UPDSWEEP=_upd_sweep(nv, _UPD) if _UPD > 0 else "",
-    KUPD=_UPD,
+    KUPD=max(_UPD, 0),
     UPD_EPS=_UPD_EPS,
     HK=hk,
     NPAIR=npair,
@@ -1759,7 +1761,9 @@ def launch(
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
 _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared copies of the packed triangles
-_UPD = int(os.environ.get("MJW_CN_UPD", "0"))  # experiment (slower: a rank-2 update costs about a refactorization)
+# experiment: -1 off, 0 refactor only when rows enter / leave the quadratic zone, k > 0 also rank-1 updates of the
+# factor for up to k such rows (slower: a rank-2 update costs about a refactorization)
+_UPD = int(os.environ.get("MJW_CN_UPD", "-1"))
 _UPD_EPS = repr(float(os.environ.get("MJW_CN_UPD_EPS", "1e-2")))  # experiment: downdate precision floor
 _MSCAT = (
   os.environ.get("MJW_CN_MSCAT", "1") == "1"
