@@ -279,15 +279,23 @@ def write_contact(
     includemargin = margin_in
     contact_includemargin_out[cid] = includemargin
     contact_dim_out[cid] = condim
-    contact_friction_out[cid] = friction_in
-    contact_solref_out[cid] = solref_in
-    contact_solreffriction_out[cid] = solreffriction_in
-    contact_solimp_out[cid] = solimp_in
-    contact_adhesion_out[cid] = adhesion_in
+    # (null arrays: fields this step does not need, contact_cn.np_lean recomputes them from the geoms)
+    if contact_friction_out:
+      contact_friction_out[cid] = friction_in
+    if contact_solref_out:
+      contact_solref_out[cid] = solref_in
+    if contact_solreffriction_out:
+      contact_solreffriction_out[cid] = solreffriction_in
+    if contact_solimp_out:
+      contact_solimp_out[cid] = solimp_in
+    if contact_adhesion_out:
+      contact_adhesion_out[cid] = adhesion_in
     contact_type_out[cid] = contact_type
-    contact_geomcollisionid_out[cid] = id_
-    for i in range(contact_efc_address_out.shape[1]):
-      contact_efc_address_out[cid, i] = -1
+    if contact_geomcollisionid_out:
+      contact_geomcollisionid_out[cid] = id_
+    if contact_efc_address_out:
+      for i in range(contact_efc_address_out.shape[1]):
+        contact_efc_address_out[cid, i] = -1
     return int(active)
   return 0
 

@@ -1481,6 +1481,9 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       primitive_collision_types.append(types)
       primitive_collision_func.append(func)
 
+  from mujoco_warp._src import contact_cn  # noqa: PLC0415
+
+  lean = contact_cn.np_lean(m, d)  # (contact parameters and addresses: the native contact rows recompute / write them)
   wp.launch(
     _primitive_narrowphase(primitive_collision_types, primitive_collision_func),
     dim=d.naconmax,
@@ -1532,17 +1535,18 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       d.contact.pos,
       d.contact.frame,
       d.contact.includemargin,
-      d.contact.friction,
-      d.contact.solref,
-      d.contact.solreffriction,
-      d.contact.solimp,
+      None if lean else d.contact.friction,
+      None if lean else d.contact.solref,
+      None if lean else d.contact.solreffriction,
+      None if lean else d.contact.solimp,
       d.contact.dim,
       d.contact.geom,
-      d.contact.efc_address,
+      None if lean else d.contact.efc_address,
       d.contact.worldid,
       d.contact.type,
-      d.contact.geomcollisionid,
-      d.contact.adhesion,
+      None if lean else d.contact.geomcollisionid,
+      None if lean else d.contact.adhesion,
       d.nacon,
     ],
   )
+  d._np_lean = lean

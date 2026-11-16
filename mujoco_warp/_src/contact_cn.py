@@ -30,6 +30,28 @@ _NATIVE = os.environ.get("MJW_CF_NATIVE", "1") == "1"
 _LEANROWS = os.environ.get("MJW_CF_LEANROWS", "1") == "1"
 _NL = int(os.environ.get("MJW_CF_NL", "8"))
 _LEANREC = os.environ.get("MJW_CF_LEANREC", "1") == "1"
+_NP_LEAN = os.environ.get("MJW_NP_LEAN", "1") == "1"
+
+
+def np_lean(m: types.Model, d: types.Data) -> bool:
+  """Lean: the narrowphase skips contact friction / solref / solimp / addresses; this step's native rows need none."""
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+  from mujoco_warp._src import smooth  # noqa: PLC0415
+
+  hand = constraint.hand_mode(m, d)
+  return (
+    _NP_LEAN
+    and _NATIVE
+    and constraint._CF_SLIM
+    and smooth._LEAN
+    and _LEANROWS
+    and hand == (True, True)
+    and m.opt.cone == types.ConeType.PYRAMIDAL
+    and not m.flg_adhesion
+    and m.npair == 0
+    and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
+    and _native_solve_follows(m, d)
+  )
 
 
 @wp.kernel(enable_backward=False)
@@ -115,6 +137,8 @@ def _native_solve_follows(m: types.Model, d: types.Data) -> bool:
 _SRC = r"""
 #define NL {NL}
 #define PADJ {PADJ}
+#define NPLEAN {NPLEAN}
+#define MINMU {MINMU}f
 #define LEANREC {LEANREC}
 #define NLB {NLB}
 #define LEANROWS {LEANROWS}
@@ -134,16 +158,55 @@ const int lane = tid & (NL - 1);
 const unsigned gm = ((1u << NL) - 1u) << (threadIdx.x & (32 - NL));
 const int ncon = min(nacon_in.data[0], naconmax);
 for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
-  if (!(A1(int, type_in, conid) & CON_CONSTRAINT)) continue;
   const float incl = A1(float, includemargin_in, conid);
   const float pos = A1(float, dist_in, conid) - incl;
-  if (!(pos < 0.f)) continue;
+  if (!(A1(int, type_in, conid) & CON_CONSTRAINT) || !(pos < 0.f)) {{
+#if NPLEAN  // (the narrowphase left the addresses to us)
+    for (int dim = lane; dim < efc_address_out.shape[1]; dim += NL) A2(int, efc_address_out, conid, dim) = -1;
+#endif
+    continue;
+  }}
   const int condim = A1(int, dim_in, conid);
   const int ndim = condim == 1 ? 1 : 2 * (condim - 1);
   const int w = A1(int, worldid_in, conid);
   const int* gg = &A1(int, geom_in, conid);
   const int gb1 = A1(int, geom_bodyid, gg[0]), gb2 = A1(int, geom_bodyid, gg[1]);
   const int body1 = A1(int, body_weldid, gb1), body2 = A1(int, body_weldid, gb2);
+#if NPLEAN
+  // collision_core.contact_material_params (geom pairs only: np_lean): friction[0], solref, solimp
+  float pf0, psr[2], psi[5];
+  {{
+    const int g1 = gg[0], g2 = gg[1];
+    const int sm = w % geom_solmix.shape[0], fr = w % geom_friction.shape[0];
+    const int rf = w % geom_solref.shape[0], im = w % geom_solimp.shape[0];
+    const float s1 = A2(float, geom_solmix, sm, g1), s2 = A2(float, geom_solmix, sm, g2);
+    const int p1 = A1(int, geom_priority, g1), p2 = A1(int, geom_priority, g2);
+    const float f1 = A2(float, geom_friction, fr, g1), f2 = A2(float, geom_friction, fr, g2);
+    float mix;
+    if (p1 > p2) {{ mix = 1.f; pf0 = f1; }}
+    else if (p2 > p1) {{ mix = 0.f; pf0 = f2; }}
+    else {{
+      mix = s1 / (s1 + s2 != 0.f ? s1 + s2 : MINVAL);
+      if (s1 < MINVAL && s2 < MINVAL) mix = 0.5f;
+      else if (s1 < MINVAL) mix = 0.f;
+      else if (s2 < MINVAL) mix = 1.f;
+      pf0 = fmaxf(f1, f2);
+    }}
+    pf0 = fmaxf(MINMU, pf0);
+    const float* r1 = &A2(float, geom_solref, rf, g1);
+    const float* r2 = &A2(float, geom_solref, rf, g2);
+    if (r1[0] > 0.f && r2[0] > 0.f) {{
+      psr[0] = mix * r1[0] + (1.f - mix) * r2[0];
+      psr[1] = mix * r1[1] + (1.f - mix) * r2[1];
+    }} else {{
+      psr[0] = fminf(r1[0], r2[0]);
+      psr[1] = fminf(r1[1], r2[1]);
+    }}
+    const float* i1 = &A2(float, geom_solimp, im, g1);
+    const float* i2 = &A2(float, geom_solimp, im, g2);
+    for (int q = 0; q < 5; q++) psi[q] = mix * i1[q] + (1.f - mix) * i2[q];
+  }}
+#endif
 
   // the support: the dofs on exactly one of the two chains (ancestor dof masks), ascending
   const unsigned long long bm2 = A1(unsigned long long, body_dofmask, body2);
@@ -174,6 +237,9 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     continue;
   }}
   const int nrow = min(ndim, njmax - base);
+#if NPLEAN
+  for (int dim = ndim + lane; dim < efc_address_out.shape[1]; dim += NL) A2(int, efc_address_out, conid, dim) = -1;
+#endif
   for (int dim = lane; dim < ndim; dim += NL) {{
     const int efcid = base + dim;
     if (dim < nrow) {{
@@ -190,8 +256,12 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   // Jacobian: lane k the nonzeros k, k + NL, ...; a dof of the merged chain is on exactly one body's chain
   const float* P = &A1(float, pos_in, conid);
   const float* F = &A2(float, frame_in, conid, 0);
+#if NPLEAN
+  const float mu1 = condim > 1 ? pf0 : 0.f, mu2 = mu1;  // (friction = (f0, f0, ...): pyramidal condim 3)
+#else
   const float mu1 = condim > 1 ? A2(float, friction2d_in, conid, 0) : 0.f;
   const float mu2 = condim > 1 ? A2(float, friction2d_in, conid, 1) : 0.f;
+#endif
   const float* c1 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body1));
   const float* c2 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body2));
   float a0 = 0.f, a1 = 0.f, a2 = 0.f;
@@ -267,12 +337,21 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   const int bw = w % body_invweight0.shape[0];
   float invw = A2(float, body_invweight0, bw, gb1) + A2(float, body_invweight0, bw, gb2);
   if (condim > 1) {{
+#if NPLEAN
+    const float f0 = pf0;
+#else
     const float f0 = A1(float, friction_in, conid);
+#endif
     invw = invw + f0 * f0 * invw;
     invw = invw * 2.f * f0 * f0 * iri * iri;
   }}
+#if NPLEAN
+  const float* sr = psr;
+  const float* si = psi;
+#else
   const float* sr = &A1(float, solref_in, conid);
   const float* si = &A1(float, solimp_in, conid);
+#endif
   float timeconst = sr[0];
   const float dampratio = sr[1];
   if (!(disableflags & DSBL_REFSAFE)) timeconst = fmaxf(timeconst, 2.f * dt);
@@ -317,11 +396,13 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
 
 
 @cache_kernel
-def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec: bool = False):
+def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec: bool = False, nplean: bool = False):
   src = _SRC.format(
     HK=hk,
     NL=nl,
     PADJ=int(os.environ.get("MJW_CF_PADJ", "1") == "1"),
+    NPLEAN=int(nplean),
+    MINMU=repr(float(types.MJ_MINMU)),
     LEANREC=int(leanrec),
     NLB=nl.bit_length() - 1,
     LEANROWS=int(lean_rows),
@@ -388,6 +469,11 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec:
     hmask_out: wp.array2d[wp.uint64],
     hJ_out: wp.array2d[float],
     hncs: int,
+    geom_priority: wp.array[int],
+    geom_solmix: wp.array2d[float],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[types.vec5],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -443,6 +529,11 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec:
     hmask_out: wp.array2d[wp.uint64],
     hJ_out: wp.array2d[float],
     hncs: int,
+    geom_priority: wp.array[int],
+    geom_solmix: wp.array2d[float],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[types.vec5],
   ):
     tid = wp.tid()
     rows(
@@ -498,6 +589,11 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec:
       hmask_out,
       hJ_out,
       hncs,
+      geom_priority,
+      geom_solmix,
+      geom_friction,
+      geom_solref,
+      geom_solimp,
     )
 
   return kernel
@@ -509,8 +605,10 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
   # lean: a record contact's type / id / frictionloss / J layout only for a world the native solve hands to the fallback
   leanrec = _LEANREC and lean_rows and _native_solve_follows(m, d)
   d._leanrec = leanrec
+  nplean = bool(getattr(d, "_np_lean", False))  # (this step's narrowphase left contact parameters / addresses to us)
+  d._np_lean = False
   wp.launch(
-    _contact_rows_native(hk, lean_rows, _NL, leanrec),
+    _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean),
     dim=dim // 8 * _NL,
     inputs=[
       m.opt.timestep,
@@ -561,5 +659,10 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
       efc_nnz,
       *hand,
       hncs,
+      m.geom_priority,
+      m.geom_solmix,
+      m.geom_friction,
+      m.geom_solref,
+      m.geom_solimp,
     ],
   )
