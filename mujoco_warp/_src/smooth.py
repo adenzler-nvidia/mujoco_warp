@@ -1075,6 +1075,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       kin_cn.kw2_on(d, frc),
       bool(kin_cn.persist_grid(d)),
       kin_cn.pack_level(m),
+      kin_cn.l2hint(m, d),
     )
   d._kin_vel_done = vel
   d._kin_frc = frc

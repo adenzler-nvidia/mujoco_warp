@@ -112,14 +112,13 @@ _SRC = r"""
 #define PERSIST @PERSIST@
 #define PACK @PACK@
 #define MONE @MONE@
-#define L2HINT @L2HINT@  // experiment (MJW_KIN_L2HINT): hand-offs read later this substep (M, cdof, subtree com, geom
-                         // positions) stored with an L2 evict-last policy
-#if L2HINT
-#define STK(p, v) do { unsigned long long _pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(_pol)); \
-  asm volatile("st.global.L2::cache_hint.f32 [%0], %1, %2;" :: "l"(p), "f"(v), "l"(_pol) : "memory"); } while (0)
-#else
-#define STK(p, v) (*(p) = (v))
-#endif  // experiment (MJW_KIN_MONE): M written in one in-order pass  // experiment (MJW_KIN_PACK): model tables packed per dof / M entry (2: with the total armature)
+// L2HINT (bits: 1 cdof and subtree com for contact rows, 2 M, 4 geom positions): hand-offs read later this substep
+// stored with an L2 evict-last policy (kin_cn.l2hint: only while they fit the L2)
+#define L2HINT @L2HINT@
+#define STK(bit, p, v) do { if (L2HINT & (bit)) { unsigned long long _pol; \
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(_pol)); \
+  asm volatile("st.global.L2::cache_hint.f32 [%0], %1, %2;" :: "l"(p), "f"(v), "l"(_pol) : "memory"); } \
+  else *(p) = (v); } while (0)  // experiment (MJW_KIN_MONE): M written in one in-order pass  // experiment (MJW_KIN_PACK): model tables packed per dof / M entry (2: with the total armature)
 #define KPROF @KPROF@  // experiment (MJW_KIN_PROF): stage clocks of lane 0 into kprof_out
 #define KMARK(i) if (KPROF && threadIdx.x == 0 && kprof_out.data) kprof_out.data[(size_t)w * kprof_out.shape[1] + (i)] = clock64();
 #define FULL 0xffffffffu
@@ -449,7 +448,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   }
   __syncwarp();
 #if FLATW
-  for (int e = lane; e < 3 * NBODY; e += 32) STK(&(&AT(float, subtree_com_out, w, 0))[e], sh[O_SCOM + e]);
+  for (int e = lane; e < 3 * NBODY; e += 32) STK(1, &(&AT(float, subtree_com_out, w, 0))[e], sh[O_SCOM + e]);
 #endif
   KMARK(4);
   for (int b = lane; b < NBODY; b += 32) {  // cinert
@@ -515,7 +514,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   }
   __syncwarp();
 #if FLATW
-  for (int e = lane; e < 6 * NV_REAL; e += 32) STK(&(&AT(float, cdof_out, w, 0))[e], sh[O_CDOF + e]);
+  for (int e = lane; e < 6 * NV_REAL; e += 32) STK(1, &(&AT(float, cdof_out, w, 0))[e], sh[O_CDOF + e]);
 #else
   for (int d = lane; d < NV_REAL; d += 32) {
     float* co = &AT(float, cdof_out, w, d);
@@ -869,10 +868,10 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     if (mj != mi) {
       const float* a = sh + O_CDOF + 6 * mj;
       const float* f = sh + O_F + 6 * mi;
-      STK(&AT(float, M_out, w, madr), a[0] * f[0] + a[1] * f[1] + a[2] * f[2] + a[3] * f[3] + a[4] * f[4] + a[5] * f[5]);
+      STK(2, &AT(float, M_out, w, madr), a[0] * f[0] + a[1] * f[1] + a[2] * f[2] + a[3] * f[3] + a[4] * f[4] + a[5] * f[5]);
     }
 #if MONE
-    else STK(&AT(float, M_out, w, madr), sMd[mi]);
+    else STK(2, &AT(float, M_out, w, madr), sMd[mi]);
 #endif
   }
 }
@@ -899,7 +898,7 @@ KMARK(9);
   }
   if (stage) {
     __syncwarp();
-    for (int e = lane; e < 3 * ngeom; e += 32) STK(&(&AT(float, geom_xpos_out, w, 0))[e], sh[O_XANC + e]);
+    for (int e = lane; e < 3 * ngeom; e += 32) STK(4, &(&AT(float, geom_xpos_out, w, 0))[e], sh[O_XANC + e]);
   }
 }
 #else
@@ -1073,6 +1072,45 @@ def pack_level(m) -> int:
   return 2 if p[3] is not None else 1
 
 
+_L2HINT = int(os.environ.get("MJW_KIN_L2HINT", "1"))  # experiment: bits as the L2HINT define
+_L2HINT_FRAC = float(os.environ.get("MJW_KIN_L2HINT_FRAC", "0.5"))  # experiment: of the L2
+
+
+_L2 = {}
+
+
+def _l2_size(dev) -> int:
+  """The device's L2 bytes (driver attribute 38), 0 if unknown."""
+  if dev.ordinal not in _L2:
+    import ctypes  # noqa: PLC0415
+
+    v = ctypes.c_int(0)
+    try:
+      cu = ctypes.CDLL("libcuda.so.1")
+      h = ctypes.c_int(0)
+      if cu.cuDeviceGet(ctypes.byref(h), dev.ordinal) == 0:
+        cu.cuDeviceGetAttribute(ctypes.byref(v), 38, h)
+    except OSError:
+      pass
+    _L2[dev.ordinal] = v.value
+  return _L2[dev.ordinal]
+
+
+def l2hint(m, d) -> int:
+  """kin_cn L2HINT bits whose hinted data per substep fits a fraction of the L2."""
+  dev = d.qpos.device
+  if not _L2HINT or not dev.is_cuda or dev.arch < 80:
+    return 0
+  l2 = _l2_size(dev)
+  per = {1: 4 * (6 * m.nv + 3 * m.nbody), 2: 4 * m.nM, 4: 4 * 3 * m.ngeom}
+  bits, tot = 0, 0
+  for b in (1, 2, 4):
+    if _L2HINT & b and tot + per[b] * d.nworld <= _L2HINT_FRAC * l2:
+      bits |= b
+      tot += per[b] * d.nworld
+  return bits
+
+
 def persist_grid(d) -> int:
   """Blocks of the persistent kinematics kernel (0: one per world)."""
   if not _PERSIST or not d.qpos.device.is_cuda:
@@ -1156,6 +1194,7 @@ def _kinematics_native(
   kw2: bool = False,
   persist: bool = False,
   pack: int = 0,
+  l2hint: int = 0,
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
   njnt1 = max(njnt, 1)
@@ -1189,7 +1228,7 @@ def _kinematics_native(
     "LOCALT": int(os.environ.get("MJW_KIN_LOCALT", "1") == "1"),
     "PERSIST": int(persist),
     "PACK": pack,
-    "L2HINT": int(os.environ.get("MJW_KIN_L2HINT", "0") == "1"),
+    "L2HINT": l2hint,
     "MONE": int(os.environ.get("MJW_KIN_MONE", "1") == "1"),
     "KPROF": int(os.environ.get("MJW_KIN_PROF", "0") == "1"),
     "ROWS": int(rows > 0),
