@@ -649,39 +649,9 @@ for (int it = 0; it <= opt_iterations; it++) {{
           }}
         }}
       }}
-      int ok = 1;
-#pragma unroll 1
-      for (int ts = 0; ts < NV + nq - 1 && ok; ts++) {{
-#pragma unroll
-        for (int j = 0; j < KUPD; j++) {{
-          const int k = ts - j;
-          if (j < nq && k >= 0 && k < NV) {{  // (uniform)
-            const float idk = k < 32 ? __shfl_sync(FULL, id0, k & 31) : __shfl_sync(FULL, id1, k & 31);
-            const float vk = k < 32 ? __shfl_sync(FULL, u0[j], k & 31) : __shfl_sync(FULL, u1[j], k & 31);
-            if (vk != 0.f) {{
-              const float sg = (down >> j) & 1u ? -1.f : 1.f, sn = vk * idk, tq = fmaf(sg * sn, sn, 1.f);
-              if (tq <= UPD_EPS) ok = 0;
-              else {{
-                const float cinv = rsqrtf(tq), c = tq * cinv, ss = sg * sn;
-                if (lane == (k & 31)) {{
-                  if (k < 32) id0 *= cinv;
-                  else id1 *= cinv;
-                }}
-                if (i0 > k && i0 < NV) {{
-                  const float ln = fmaf(ss, u0[j], sL[TRI(i0, k)]) * cinv;
-                  u0[j] = fmaf(c, u0[j], -sn * ln);
-                  sL[TRI(i0, k)] = ln;
-                }}
-                if (i1 > k && i1 < NV) {{
-                  const float ln = fmaf(ss, u1[j], sL[TRI(i1, k)]) * cinv;
-                  u1[j] = fmaf(c, u1[j], -sn * ln);
-                  sL[TRI(i1, k)] = ln;
-                }}
-              }}
-            }}
-          }}
-        }}
-      }}
+      int bad = 0;
+{UPDSWEEP}
+      const int ok = !__any_sync(FULL, bad);
       if (!ok) refactor = 1;
 #if PROF
       if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + (ok ? 18 : 19)] += 1;
@@ -1249,6 +1219,32 @@ if (lane == 0) {{
 
 
 @cache_kernel
+def _upd_sweep(nv: int, kupd: int) -> str:
+  """The rank-1 updates' wavefront, unrolled: vector j at column k = step - j, compile-time k (no branches)."""
+  out = []
+  for ts in range(nv + kupd - 1):
+    for j in range(kupd):
+      k = ts - j
+      if not 0 <= k < nv:
+        continue
+      h, kl = ("0", k) if k < 32 else ("1", k - 32)
+      out.append(f"""      if ({j} < nq) {{
+        const float idk = __shfl_sync(FULL, id{h}, {kl}), vk = __shfl_sync(FULL, u{h}[{j}], {kl});
+        const float sg = (down >> {j}) & 1u ? -1.f : 1.f, sn = vk * idk, tq0 = fmaf(sg * sn, sn, 1.f);
+        bad |= tq0 <= UPD_EPS;
+        const float tq = fmaxf(tq0, UPD_EPS), cinv = rsqrtf(tq), c = tq * cinv, ss = sg * sn;
+        if (lane == {kl}) id{h} *= cinv;""")
+      for row, u in (("i0", "u0"), ("i1", "u1")):
+        if (k < 31 and row == "i0") or (row == "i1" and 32 + 31 > k and nv > 32):
+          out.append(f"""        if ({row} > {k} && {row} < NV) {{
+          const float ln = fmaf(ss, {u}[{j}], sL[TRI({row}, {k})]) * cinv;
+          {u}[{j}] = fmaf(c, {u}[{j}], -sn * ln);
+          sL[TRI({row}, {k})] = ln;
+        }}""")
+      out.append("      }")
+  return "\n".join(out)
+
+
 def _solve_cn(
   nv: int,
   njmax: int,
@@ -1323,6 +1319,7 @@ def _solve_cn(
     NR=nr,
     RT=nr // 32,
     UPD=int(_UPD > 0),
+    UPDSWEEP=_upd_sweep(nv, _UPD) if _UPD > 0 else "",
     KUPD=_UPD,
     UPD_EPS=_UPD_EPS,
     HK=hk,
