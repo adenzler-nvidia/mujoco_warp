@@ -211,6 +211,9 @@ def geom_collision_pair(
   )
 
 
+_WC_EXP = __import__("os").environ.get("MJW_WC_EXP") == "1"
+
+
 @wp.func
 def write_contact(
   # Data in:
@@ -270,6 +273,11 @@ def write_contact(
     contact_type |= ContactType.SENSOR
 
   cid = wp.atomic_add(nacon_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+  if wp.static(_WC_EXP) and cid < naconmax_in:  # (timing experiment: the minimum)
+    contact_dist_out[cid] = dist_in
+    contact_type_out[cid] = contact_type
+    contact_worldid_out[cid] = worldid_in
+    return int(active)
   if cid < naconmax_in:
     contact_dist_out[cid] = dist_in
     contact_pos_out[cid] = pos_in
