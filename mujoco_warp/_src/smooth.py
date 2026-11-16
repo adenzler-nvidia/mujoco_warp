@@ -1073,6 +1073,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       rows,
       getattr(d, "_kin_geom_mode", 0),
       kin_cn.kw2_on(d, frc),
+      bool(kin_cn.persist_grid(d)),
     )
   d._kin_vel_done = vel
   d._kin_frc = frc
@@ -1165,7 +1166,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   com_outputs = [d.subtree_com, d.cinert, d.cdof, d.crb, d.M] if with_com else [None, None, None, None, None]
   wp.launch_tiled(
     kernel,
-    dim=d.nworld,
+    dim=(kin_cn.persist_grid(d) or d.nworld) if native else d.nworld,
     inputs=[
       m.ngeom,
       m.nsite,

@@ -109,6 +109,7 @@ _SRC = r"""
 #define B_AFFINE @B_AFFINE@
 #define ROWS @ROWS@
 #define LOCALT @LOCALT@  // experiment (MJW_KIN_LOCALT): single hinge / slide bodies' local transforms up front
+#define PERSIST @PERSIST@
 #define KPROF @KPROF@  // experiment (MJW_KIN_PROF): stage clocks of lane 0 into kprof_out
 #define KMARK(i) if (KPROF && threadIdx.x == 0 && kprof_out.data) kprof_out.data[(size_t)w * kprof_out.shape[1] + (i)] = clock64();
 #define FULL 0xffffffffu
@@ -161,7 +162,11 @@ volatile __shared__ float kpad[KPAD];  // experiment (MJW_KIN_PAD): occupancy se
 #endif
 #endif
 const int lane = threadIdx.x & 31;
+#if PERSIST  // (each warp loops over worlds: the model data it keeps, kin_cn._PERSIST)
+for (int w = wid; w < qpos_in.shape[0]; w += gridDim.x) {
+#else
 const int w = wid;
+#endif
 #if KPAD
 if (w < 0) kpad[lane] = 0.f;  // (keeps the padding)
 #endif
@@ -1001,12 +1006,27 @@ KMARK(10);
 #endif
 __syncwarp();
 KMARK(11);
+#if PERSIST
+__syncthreads();
+}
+#endif
 """
 
 
 # experiment: two warps per world up to this many worlds per SM (-1: all on Blackwell, else 32; measured on
 # L40S and RTX PRO 6000 Blackwell: above 32 worlds per SM it costs 1-2% on the one and saves 3-5% on the other)
 _KW2 = float(os.environ.get("MJW_KIN_KW2", "-1"))
+_PERSIST = int(os.environ.get("MJW_KIN_PERSIST", "0"))  # experiment: persistent warps, this many blocks per SM
+
+
+def persist_grid(d) -> int:
+  """Blocks of the persistent kinematics kernel (0: one per world)."""
+  if not _PERSIST or not d.qpos.device.is_cuda:
+    return 0
+  g = _PERSIST * d.qpos.device.sm_count
+  return g if g < d.nworld else 0
+
+
 _KW2_MINB = int(os.environ.get("MJW_KIN_KW2_MINB", "14"))  # experiment: __launch_bounds__ min blocks per SM
 
 
@@ -1080,6 +1100,7 @@ def _kinematics_native(
   rows: int = 0,
   geom_mode: int = 0,
   kw2: bool = False,
+  persist: bool = False,
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
   njnt1 = max(njnt, 1)
@@ -1111,6 +1132,7 @@ def _kinematics_native(
     "FLATW": int(os.environ.get("MJW_KIN_FLATW", "1") == "1"),
     "GEOMMODE": geom_mode,
     "LOCALT": int(os.environ.get("MJW_KIN_LOCALT", "1") == "1"),
+    "PERSIST": int(persist),
     "KPROF": int(os.environ.get("MJW_KIN_PROF", "0") == "1"),
     "ROWS": int(rows > 0),
     "RFRIC": int(rows & 1),
