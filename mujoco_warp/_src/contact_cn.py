@@ -95,11 +95,11 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   for (int dim = lane; dim < ndim; dim += NL) {{
     const int efcid = base + dim;
     if (dim < nrow) {{
-      if (!(EXP & 4) && !(EXP & 32)) A2(int, efc_address_out, conid, dim) = efcid;
-      if (!(EXP & 4) && !(EXP & 32)) A2(int, J_rowadr_out, w, efcid) = rowadr + dim * rownnz;
-      if (!(EXP & 4) && !(EXP & 32)) A2(int, J_rownnz_out, w, efcid) = rownnz;
+      if (!(EXP & 4) && !(EXP & 32) && !(EXP & 64)) A2(int, efc_address_out, conid, dim) = efcid;
+      if (!(EXP & 4) && !(EXP & 32) && !(EXP & 128)) A2(int, J_rowadr_out, w, efcid) = rowadr + dim * rownnz;
+      if (!(EXP & 4) && !(EXP & 32) && !(EXP & 128)) A2(int, J_rownnz_out, w, efcid) = rownnz;
     }} else {{
-      if (!(EXP & 4) && !(EXP & 32)) A2(int, efc_address_out, conid, dim) = -1;
+      if (!(EXP & 4) && !(EXP & 32) && !(EXP & 64)) A2(int, efc_address_out, conid, dim) = -1;
     }}
   }}
 
