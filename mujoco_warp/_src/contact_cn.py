@@ -114,58 +114,51 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   float a0 = 0.f, a1 = 0.f, a2 = 0.f;
   unsigned long long rest = smask;
   for (int q = 0; q < lane && rest; q++) rest &= rest - 1;  // this lane's first entry
-  for (int kc = lane; kc < rownnz; kc += NL) {{  // kc: ascending index, nnz: the (descending) sparse order
-    const int nnz = rownnz - 1 - kc;
-    const int dof = __ffsll((long long)rest) - 1;
-    for (int q = 0; q < NL && rest; q++) rest &= rest - 1;
-    const float* cd = &A2(float, cdof_in, wd, dof);  // (angular, linear)
-    const bool on2 = (bm2 >> dof) & 1ull;
-    const float* c = on2 ? c2 : c1;
-    const float o0 = P[0] - c[0], o1 = P[1] - c[1], o2 = P[2] - c[2];
-    const float sg = on2 ? 1.f : -1.f;
-    const float jp0 = sg * (cd[3] + cd[1] * o2 - cd[2] * o1);
-    const float jp1 = sg * (cd[4] + cd[2] * o0 - cd[0] * o2);
-    const float jp2 = sg * (cd[5] + cd[0] * o1 - cd[1] * o0);
-    const float j0 = F[0] * jp0 + F[1] * jp1 + F[2] * jp2;
-    float j1 = 0.f, j2 = 0.f;
-    if (condim > 1) {{
-      j1 = F[3] * jp0 + F[4] * jp1 + F[5] * jp2;
-      j2 = F[6] * jp0 + F[7] * jp1 + F[8] * jp2;
+  // (PADJ: a record's frame rows in full, zeros past the support, each sector by one store: no partial sectors)
+  const int kmax = (PADJ && hs >= 0) ? HK : rownnz;
+  for (int kc = lane; kc < kmax; kc += NL) {{  // kc: ascending index, nnz: the (descending) sparse order
+    float j0 = 0.f, j1 = 0.f, j2 = 0.f;
+    if (kc < rownnz) {{
+      const int nnz = rownnz - 1 - kc;
+      const int dof = __ffsll((long long)rest) - 1;
+      for (int q = 0; q < NL && rest; q++) rest &= rest - 1;
+      const float* cd = &A2(float, cdof_in, wd, dof);  // (angular, linear)
+      const bool on2 = (bm2 >> dof) & 1ull;
+      const float* c = on2 ? c2 : c1;
+      const float o0 = P[0] - c[0], o1 = P[1] - c[1], o2 = P[2] - c[2];
+      const float sg = on2 ? 1.f : -1.f;
+      const float jp0 = sg * (cd[3] + cd[1] * o2 - cd[2] * o1);
+      const float jp1 = sg * (cd[4] + cd[2] * o0 - cd[0] * o2);
+      const float jp2 = sg * (cd[5] + cd[0] * o1 - cd[1] * o0);
+      j0 = F[0] * jp0 + F[1] * jp1 + F[2] * jp2;
+      if (condim > 1) {{
+        j1 = F[3] * jp0 + F[4] * jp1 + F[5] * jp2;
+        j2 = F[6] * jp0 + F[7] * jp1 + F[8] * jp2;
+      }}
+      const float qv = A2(float, qvel_in, wd, dof);
+      a0 += j0 * qv;
+      a1 += j1 * qv;
+      a2 += j2 * qv;
+      if (hs < 0) {{
+        for (int dimid = 0; dimid < nrow; dimid++) {{
+          float J = j0;
+          if (condim > 1) {{
+            const float t = dimid < 2 ? j1 * mu1 : j2 * mu2;
+            J = (dimid & 1) ? j0 - t : j0 + t;
+          }}
+          const int sp = rowadr + dimid * rownnz + nnz;
+          if (!(EXP & 4) && !(EXP & 32)) A3(int, J_colind_out, w, 0, sp) = dof;
+          if (!(EXP & 4) && !(EXP & 32)) A3(float, J_out, w, 0, sp) = J;
+        }}
+      }}
     }}
-    const float qv = A2(float, qvel_in, wd, dof);
-    a0 += j0 * qv;
-    a1 += j1 * qv;
-    a2 += j2 * qv;
-    if (hs >= 0) {{
+    if (hs >= 0) {{  // (one store per sector of the frame rows: the support's entries and the zeros after them)
       float* hj = &A2(float, hJ_out, w, hs * 3 * HK + kc);
       if (!(EXP & 4) && !(EXP & 8)) hj[0] = j0;
       if (!(EXP & 4) && !(EXP & 8)) hj[HK] = j1;
       if (!(EXP & 4) && !(EXP & 8)) hj[2 * HK] = j2;
-    }} else {{
-      for (int dimid = 0; dimid < nrow; dimid++) {{
-        float J = j0;
-        if (condim > 1) {{
-          const float t = dimid < 2 ? j1 * mu1 : j2 * mu2;
-          J = (dimid & 1) ? j0 - t : j0 + t;
-        }}
-        const int sp = rowadr + dimid * rownnz + nnz;
-        if (!(EXP & 4) && !(EXP & 32)) A3(int, J_colind_out, w, 0, sp) = dof;
-        if (!(EXP & 4) && !(EXP & 32)) A3(float, J_out, w, 0, sp) = J;
-      }}
     }}
   }}
-#if PADJ
-  if (hs >= 0) {{  // the record's frame rows in full: whole sectors (cold lines: no read-modify-write)
-    for (int kc = lane; kc < HK; kc += NL) {{
-      if (kc >= rownnz) {{
-        float* hj = &A2(float, hJ_out, w, hs * 3 * HK + kc);
-        hj[0] = 0.f;
-        hj[HK] = 0.f;
-        hj[2 * HK] = 0.f;
-      }}
-    }}
-  }}
-#endif
   for (int o = NL / 2; o > 0; o >>= 1) {{
     a0 += __shfl_xor_sync(gm, a0, o, NL);
     a1 += __shfl_xor_sync(gm, a1, o, NL);
