@@ -28,9 +28,11 @@ from mujoco_warp._src.warp_util import cache_kernel
 
 _NATIVE = os.environ.get("MJW_CF_NATIVE", "1") == "1"
 _LEANROWS = os.environ.get("MJW_CF_LEANROWS", "1") == "1"
+_NL = int(os.environ.get("MJW_CF_NL", "8"))  # experiment: lanes per contact (4, 8)
 
 _SRC = r"""
-#define NL 8
+#define NL {NL}
+#define NLB {NLB}
 #define LEANROWS {LEANROWS}
 #define HK {HK}
 #define CON_CONSTRAINT {CON_CONSTRAINT}
@@ -44,10 +46,10 @@ _SRC = r"""
 #define A2(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
 #define A3(T, a, i, j, k) \
   (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1] + (size_t)(k) * (a).strides[2]))
-const int lane = tid & 7;
-const unsigned gm = 0xffu << (threadIdx.x & 24);
+const int lane = tid & (NL - 1);
+const unsigned gm = ((1u << NL) - 1u) << (threadIdx.x & (32 - NL));
 const int ncon = min(nacon_in.data[0], naconmax);
-for (int conid = tid >> 3; conid < ncon; conid += per_pass) {{
+for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   if (!(A1(int, type_in, conid) & CON_CONSTRAINT)) continue;
   const float incl = A1(float, includemargin_in, conid);
   const float pos = A1(float, dist_in, conid) - incl;
@@ -80,9 +82,9 @@ for (int conid = tid >> 3; conid < ncon; conid += per_pass) {{
       }}
     }}
   }}
-  rowadr = __shfl_sync(gm, rowadr, 0, 8);
-  base = __shfl_sync(gm, base, 0, 8);
-  hs = __shfl_sync(gm, hs, 0, 8);
+  rowadr = __shfl_sync(gm, rowadr, 0, NL);
+  base = __shfl_sync(gm, base, 0, NL);
+  hs = __shfl_sync(gm, hs, 0, NL);
   if (rowadr < 0) {{
     for (int dim = lane; dim < ndim; dim += NL) A2(int, efc_address_out, conid, dim) = -1;
     continue;
@@ -149,10 +151,10 @@ for (int conid = tid >> 3; conid < ncon; conid += per_pass) {{
       }}
     }}
   }}
-  for (int o = 4; o > 0; o >>= 1) {{
-    a0 += __shfl_xor_sync(gm, a0, o, 8);
-    a1 += __shfl_xor_sync(gm, a1, o, 8);
-    a2 += __shfl_xor_sync(gm, a2, o, 8);
+  for (int o = NL / 2; o > 0; o >>= 1) {{
+    a0 += __shfl_xor_sync(gm, a0, o, NL);
+    a1 += __shfl_xor_sync(gm, a1, o, NL);
+    a2 += __shfl_xor_sync(gm, a2, o, NL);
   }}
   if (hs >= 0 && lane == 0) {{
     A2(unsigned long long, hmask_out, w, hs) = smask;
@@ -214,9 +216,11 @@ for (int conid = tid >> 3; conid < ncon; conid += per_pass) {{
 
 
 @cache_kernel
-def _contact_rows_native(hk: int, lean_rows: bool = False):
+def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8):
   src = _SRC.format(
     HK=hk,
+    NL=nl,
+    NLB=nl.bit_length() - 1,
     LEANROWS=int(lean_rows),
     CON_CONSTRAINT=int(types.ContactType.CONSTRAINT),
     T_PYR=int(types.ConstraintType.CONTACT_PYRAMIDAL),
@@ -400,8 +404,8 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
   # lean (MJW_CF_LEANROWS): no efc pos / margin / vel / Jqvel for the contact rows (no solver reads them; sensors can)
   lean_rows = _LEANROWS and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
   wp.launch(
-    _contact_rows_native(hk, lean_rows),
-    dim=dim,
+    _contact_rows_native(hk, lean_rows, _NL),
+    dim=dim // 8 * _NL,
     inputs=[
       m.opt.timestep,
       int(m.opt.disableflags),
