@@ -1637,7 +1637,8 @@ def _mg(m: types.Model, d: types.Data):
     return None
   key = id(d.qacc)
   if key not in _MG or _MG[key][0] is not d.qacc:
-    _MG[key] = (d.qacc, wp.empty((d.nworld, m.nv * (m.nv + 1) // 2), dtype=float, device=d.qacc.device))
+    ntri4 = (m.nv * (m.nv + 1) // 2 + 3) // 4 * 4  # (16-byte rows: VEC4)
+    _MG[key] = (d.qacc, wp.empty((d.nworld, ntri4), dtype=float, device=d.qacc.device))
   return _MG[key][1]
 
 
