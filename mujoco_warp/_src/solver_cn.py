@@ -1423,7 +1423,7 @@ def _solve_cn(
     UPD=int(_UPD >= 0 or _STALE > 0),
     STALE=_STALE,
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
-    JVG=int(__import__("os").environ.get("MJW_CN_JVG", "1") == "1"),
+    JVG=int(__import__("os").environ.get("MJW_CN_JVG", "0") == "1"),  # (slower: the solve is latency- and register-bound)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     SPARSEM=int(sparsem),
     LEANOUT=int(leanout),
