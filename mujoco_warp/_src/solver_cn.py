@@ -2126,7 +2126,12 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     madr_tri: wp.array[int],
   ): ...
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, **_NOSPEC)
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"fast_math": True, "lineinfo": os.environ.get("MJW_CN_LINEINFO") == "1"},
+    **_NOSPEC,
+  )
   def kernel(
     opt_timestep: wp.array[float],
     jnt_type: wp.array[int],
