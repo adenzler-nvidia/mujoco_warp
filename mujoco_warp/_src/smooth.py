@@ -1001,7 +1001,8 @@ def _velderiv_buffer(m: Model, d: Data):
   return _VELDERIV[key][1]
 
 
-_SPLIT_COL = int(__import__("os").environ.get("MJW_SPLIT_COL", "2048"))  # experiment: up to this many worlds
+# experiment: up to this many worlds (default: 32 per SM; latency-bound, the GPU has room for the duplicate walk)
+_SPLIT_COL = int(__import__("os").environ.get("MJW_SPLIT_COL", "-1"))
 
 
 def split_collision(m: Model, d: Data) -> bool:
@@ -1009,7 +1010,7 @@ def split_collision(m: Model, d: Data) -> bool:
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
   return (
-    d.nworld <= _SPLIT_COL
+    d.nworld <= (_SPLIT_COL if _SPLIT_COL >= 0 else 32 * d.qpos.device.sm_count)
     and d.qpos.device.is_cuda
     and kin_cn._KIN_NATIVE
     and _M_ELEM
