@@ -1239,7 +1239,17 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       order,
       prof,
     )
-    wp.capture_if(any_fallback, on_true=lambda: solver_fused.solve_fused(m, d, worlds=fallback, order=False))
+    leanrec = bool(getattr(d, "_leanrec", False))  # (contact_cn left record rows' fields to the fallback worlds)
+    d._leanrec = False
+
+    def _fallback():
+      if leanrec:
+        from mujoco_warp._src import contact_cn  # noqa: PLC0415
+
+        contact_cn.fallback_rows(m, d, fallback)
+      solver_fused.solve_fused(m, d, worlds=fallback, order=False)
+
+    wp.capture_if(any_fallback, on_true=_fallback)
     return
   kernel = _solve_c(m.nv, njmax, nr, hk, constraint.HAND_NCS, warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None)
   wp.launch_tiled(

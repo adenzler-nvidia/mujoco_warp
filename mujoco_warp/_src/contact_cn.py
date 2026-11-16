@@ -32,6 +32,70 @@ _NL = int(os.environ.get("MJW_CF_NL", "8"))
 _LEANREC = os.environ.get("MJW_CF_LEANREC", "1") == "1"
 
 
+@wp.kernel(enable_backward=False)
+def _leanrec_fallback_rows(
+  ct_pyramidal: int,
+  ct_frictionless: int,
+  fallback_in: wp.array[int],
+  hcount_in: wp.array[int],
+  hmeta_in: wp.array2d[wp.vec4],
+  hmask_in: wp.array2d[wp.uint64],
+  efc_type_out: wp.array2d[int],
+  efc_id_out: wp.array2d[int],
+  efc_frictionloss_out: wp.array2d[float],
+  efc_J_rowadr_out: wp.array2d[int],
+  efc_J_rownnz_out: wp.array2d[int],
+):
+  # LEANREC: the record rows' fields contact_cn left out, for the worlds the fallback solve takes
+  w, q = wp.tid()
+  c = q // 4
+  i = q - 4 * c
+  if fallback_in[w] == 0 or c >= wp.min(hcount_in[w], hmeta_in.shape[1]):
+    return
+  meta = hmeta_in[w, c]
+  if i >= int(meta[1]):
+    return
+  r = int(meta[0]) + i
+  ext = _rec_ext(hmeta_in, w, c)
+  rownnz = _popc64(hmask_in[w, c])
+  efc_frictionloss_out[w, r] = 0.0
+  efc_type_out[w, r] = wp.where((ext[1] >> 28) == 1, ct_frictionless, ct_pyramidal)
+  efc_id_out[w, r] = ext[1] & 0x0FFFFFFF
+  efc_J_rowadr_out[w, r] = ext[0] + i * rownnz
+  efc_J_rownnz_out[w, r] = rownnz
+
+
+@wp.func_native(
+  "const char* p = (const char*)&hmeta.data[0] + (size_t)w * hmeta.strides[0] + (size_t)c * hmeta.strides[1];"
+  "return wp::vec2i(*(const int*)(p + 24), *(const int*)(p + 28));"
+)
+def _rec_ext(hmeta: wp.array2d[wp.vec4], w: int, c: int) -> wp.vec2i: ...
+
+
+@wp.func_native("return __popcll(x);")
+def _popc64(x: wp.uint64) -> int: ...
+
+
+def fallback_rows(m: types.Model, d: types.Data, fallback: wp.array):
+  """For the worlds in fallback: the record rows' fields a LEANREC contact_cn left out (solver_c's fallback branch)."""
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  hand = constraint.contact_hand(m, d)
+  wp.launch(
+    _leanrec_fallback_rows,
+    dim=(d.nworld, 4 * constraint.HAND_NCS),
+    inputs=[
+      int(types.ConstraintType.CONTACT_PYRAMIDAL),
+      int(types.ConstraintType.CONTACT_FRICTIONLESS),
+      fallback,
+      hand[0],
+      hand[1],
+      hand[2],
+    ],
+    outputs=[d.efc.type, d.efc.id, d.efc.frictionloss, d.efc.J_rowadr, d.efc.J_rownnz],
+  )
+
+
 def _native_solve_follows(m: types.Model, d: types.Data) -> bool:
   from mujoco_warp._src import constraint  # noqa: PLC0415
   from mujoco_warp._src import solver_c  # noqa: PLC0415

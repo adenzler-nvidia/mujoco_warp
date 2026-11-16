@@ -115,7 +115,6 @@ _SRC = r"""
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define CROWS {CROWS}
 #define TAIL {TAIL}
-#define LEANREC {LEANREC}
 #define MSCAT {MSCAT}
 #define TACT {TACT}
 #define TDAMP {TDAMP}
@@ -341,21 +340,6 @@ if (!bad) {{
 }}
 if (__any_sync(FULL, bad)) {{
   if (lane == 0) {{ fallback_out.data[w] = 1; any_fallback_out.data[0] = 1; }}
-#if LEANREC
-  for (int q = lane; q < 4 * ncw; q += 32) {{  // the record rows' fields contact_cn left out (the fallback reads them)
-    const int c = q >> 2, i = q & 3;
-    const float* rb = (const float*)&META(c);
-    if (i < (int)rb[1]) {{
-      const int r = (int)rb[0] + i, rowadr = __float_as_int(rb[6]), idc = __float_as_int(rb[7]);
-      const int rownnz = __popcll(MASK(c));
-      AT(float, efc_frictionloss_in, w, r) = 0.f;
-      AT(int, efc_type_out, w, r) = ((unsigned)idc >> 28) == 1 ? CT_FRICTIONLESS : CT_PYRAMIDAL;
-      AT(int, efc_id_out, w, r) = idc & 0x0fffffff;
-      AT(int, efc_J_rowadr_in, w, r) = rowadr + i * rownnz;
-      AT(int, efc_J_rownnz_in, w, r) = rownnz;
-    }}
-  }}
-#endif
   return;
 }}
 if (lane == 0) fallback_out.data[w] = 0;
@@ -1132,7 +1116,6 @@ def _solve_cn(
   prof: bool = False,
   crows: bool = False,
   tail: int = 0,
-  leanrec: bool = False,
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
   npair = hk * (hk + 1) // 2
@@ -1154,7 +1137,6 @@ def _solve_cn(
   src = _SRC.format(
     CROWS=int(crows),
     TAIL=int(tail > 0),
-    LEANREC=int(leanrec),
     MSCAT=int(_MSCAT),
     TACT=int(tail & 1),
     TDAMP=int((tail >> 1) & 1),
@@ -1532,10 +1514,8 @@ def launch(
   crows = constraint.crows_active(m, d)
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   tail, tail_in = _tail(m, d, fallback, any_fallback)
-  leanrec = bool(getattr(d, "_leanrec", False))  # (contact_cn left the record rows' type / id / layout to fallback worlds)
-  d._leanrec = False
   wp.launch_tiled(
-    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail, leanrec),
+    _solve_cn(m.nv, d.njmax, nr, hk, ncs, warmstart, run_qacc_smooth, prof is not None, crows, tail),
     dim=d.nworld,
     inputs=[
       m.opt.tolerance,
