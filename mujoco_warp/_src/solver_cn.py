@@ -483,11 +483,11 @@ float id0 = 1.f, id1 = 1.f;
 float improvement = 0.f, alpha = 1.f;
 for (int it = 0; it <= opt_iterations; it++) {{
   // zones and forces at the current point (forces to sJv), J' f, whether a zone changed
-  int chg = 0;
+  int chg = 0, nchg = 0;
   for (int r = lane; r < nefc; r += 32) {{
     float ds, dd;
     int z = piece(sJar[r], D[r], FL[r], kind(r), ds, dd);
-    if (z != ZGET(r)) chg = 1;
+    if (z != ZGET(r)) {{ chg = 1; nchg++; }}
     ZSET(r, z);
     sJv[r] = -ds;
   }}
@@ -576,7 +576,16 @@ for (int it = 0; it <= opt_iterations; it++) {{
   float x0, x1;
   if (UNI(changed || first)) {{
 #if PROF
-    if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + 8] += 1;
+    {{  // (slot 10: rows that changed zone over the refactorizations after the first, 11: those with at most 2)
+      const int tc = __reduce_add_sync(FULL, nchg);
+      if (lane == 0) {{
+        prof_out.data[(size_t)w * prof_out.shape[1] + 8] += 1;
+        if (!first) {{
+          prof_out.data[(size_t)w * prof_out.shape[1] + 10] += tc;
+          prof_out.data[(size_t)w * prof_out.shape[1] + 11] += tc <= 2;
+        }}
+      }}
+    }}
 #endif
 #if PROF
     long long ts = clock64();
