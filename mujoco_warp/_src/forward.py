@@ -1315,6 +1315,9 @@ def _advance_activation(m: Model, d: Data):
   )
 
 
+_WARM_IMPL = __import__("os").environ.get("MJW_WARM_IMPL", "1") == "1"  # experiment: warmstart copy in implicitfast
+
+
 def launch_next_time(m: Model, d: Data, efc_nnz):
   wp.launch(
     _next_time_builder(int(m.opt.warn_overflow)),
@@ -1565,7 +1568,9 @@ def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.arra
   else:
     launch_next_time(m, d, _take_nnz_check(d))
 
-  wp.copy(d.qacc_warmstart, d.qacc)
+  if not getattr(d, "_warm_done", False):
+    wp.copy(d.qacc_warmstart, d.qacc)
+  d._warm_done = False
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
   if sleep_enabled:
@@ -2813,6 +2818,9 @@ def _implicitfast_fused_launch(m: Model, d: Data):
     kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, tail is not None, idiag is not None)
     extra = [tail[2], tail[0], tail[1]] if tail is not None else [None, None, None]
     extra += [idiag, m._madr_tri]
+    warm = _WARM_IMPL and tail is None  # (the warmstart copy here instead of _advance's memcpy)
+    extra += [d.qacc, d.qacc_warmstart if warm else None]
+    d._warm_done = warm
   wp.launch_tiled(
     kernel,
     dim=d.nworld,

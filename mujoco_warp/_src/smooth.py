@@ -977,6 +977,14 @@ _IDIAG = {}
 _IDIAG_ON = __import__("os").environ.get("MJW_IDIAG", "1") == "1"  # experiment: implicitfast's diagonal from here
 
 
+def _fb_flag(m: Model, d: Data, frc: bool):
+  from mujoco_warp._src import solver_c  # noqa: PLC0415
+
+  f = solver_c.fallback_flag(m, d) if frc else None  # (frc: inside _forward, whose solve follows)
+  d._fb_zeroed = f is not None
+  return f
+
+
 def _idiag_buffer(m: Model, d: Data):
   if not _IDIAG_ON:
     return None
@@ -1104,6 +1112,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     d.efc.vel,
     d.efc.aref,
     d.efc.frictionloss,
+    _fb_flag(m, d, frc),
   ]
   d._kin_rows = rows
   if not native:

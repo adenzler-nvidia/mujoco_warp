@@ -1190,6 +1190,19 @@ def supported(m: types.Model, d: types.Data) -> bool:
 
 
 _FALLBACK = {}
+_FB_ZERO_KIN = os.environ.get("MJW_FB_ZERO_KIN", "1") == "1"  # experiment: the native kinematics zeroes any_fallback
+
+
+def fallback_flag(m: types.Model, d: types.Data):
+  """The any-fallback flag of solve_c if this step's solve is native (the kinematics kernel zeroes it), else None."""
+  if not (_FB_ZERO_KIN and _NATIVE and m.nv <= 40 and supported(m, d)):
+    return None
+  key = id(d.qacc)
+  if key not in _FALLBACK or _FALLBACK[key][0] is not d.qacc:
+    _FALLBACK[key] = (d.qacc, wp.zeros(d.nworld, dtype=int, device=d.qacc.device), wp.zeros(1, dtype=int, device=d.qacc.device))
+  return _FALLBACK[key][2]
+
+
 _MG = {}
 
 
@@ -1213,7 +1226,9 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   if key not in _FALLBACK or _FALLBACK[key][0] is not d.qacc:  # (ids of freed arrays are reused)
     _FALLBACK[key] = (d.qacc, wp.zeros(d.nworld, dtype=int, device=d.qacc.device), wp.zeros(1, dtype=int, device=d.qacc.device))
   fallback, any_fallback = _FALLBACK[key][1], _FALLBACK[key][2]
-  any_fallback.zero_()
+  if not getattr(d, "_fb_zeroed", False):  # (else this step's native kinematics zeroed it: fallback_flag)
+    any_fallback.zero_()
+  d._fb_zeroed = False
   njmax = d.njmax
   nr = min(NR_MAX, (njmax + 31) // 32 * 32)
   hk = hand[3].shape[1] // (3 * constraint.HAND_NCS)

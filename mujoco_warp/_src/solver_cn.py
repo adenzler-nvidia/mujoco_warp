@@ -1891,8 +1891,13 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     qpos_next: wp.array2d[float],
     idiag_in: wp.array2d[float],
     madr_tri: wp.array[int],
+    qacc_in: wp.array2d[float],
+    qacc_warm_out: wp.array2d[float],
   ):
     wid, lane = wp.tid()
+    if qacc_warm_out:  # (forward._advance's warmstart copy: qacc is final, the next solve reads it)
+      for i in range(lane, wp.static(nv), 32):
+        qacc_warm_out[wid, i] = qacc_in[wid, i]
     if wp.static(masked):  # (the solve's tail integrated the worlds it kept: copy those)
       if mask[wid] == 0:
         for i in range(lane, wp.static(nv), 32):
