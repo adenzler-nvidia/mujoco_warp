@@ -28,11 +28,30 @@ from mujoco_warp._src.warp_util import cache_kernel
 
 _NATIVE = os.environ.get("MJW_CF_NATIVE", "1") == "1"
 _LEANROWS = os.environ.get("MJW_CF_LEANROWS", "1") == "1"
-_NL = int(os.environ.get("MJW_CF_NL", "8"))  # experiment: lanes per contact (4, 8)
+_NL = int(os.environ.get("MJW_CF_NL", "8"))
+_RECROWS = os.environ.get("MJW_CF_RECROWS", "1") == "1"  # experiment: records carry their rows, the solve writes efc
+
+
+def _recrows_ok(m: types.Model, d: types.Data) -> bool:
+  """Whether this _forward's native solve follows (it writes the record contacts' efc rows)."""
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+  from mujoco_warp._src import solver_c  # noqa: PLC0415
+
+  return (
+    getattr(d, "_in_forward", False)
+    and solver_c.supported(m, d)
+    and solver_c._NATIVE
+    and m.nv <= 40
+    and not constraint.crows_active(m, d)
+    and d.njmax > 0
+    and not (m.opt.disableflags & types.DisableBit.CONSTRAINT)
+  )  # experiment: lanes per contact (4, 8)
+
 
 _SRC = r"""
 #define NL {NL}
 #define PADJ {PADJ}
+#define RECROWS {RECROWS}
 #define NLB {NLB}
 #define LEANROWS {LEANROWS}
 #define HK {HK}
@@ -95,8 +114,10 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     const int efcid = base + dim;
     if (dim < nrow) {{
       A2(int, efc_address_out, conid, dim) = efcid;
-      A2(int, J_rowadr_out, w, efcid) = rowadr + dim * rownnz;
-      A2(int, J_rownnz_out, w, efcid) = rownnz;
+      if (!(RECROWS && hs >= 0)) {{  // (RECROWS: the native solve writes a record's rows)
+        A2(int, J_rowadr_out, w, efcid) = rowadr + dim * rownnz;
+        A2(int, J_rownnz_out, w, efcid) = rownnz;
+      }}
     }} else {{
       A2(int, efc_address_out, conid, dim) = -1;
     }}
@@ -162,6 +183,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     a1 += __shfl_xor_sync(gm, a1, o, NL);
     a2 += __shfl_xor_sync(gm, a2, o, NL);
   }}
+#if !RECROWS
   if (hs >= 0 && lane < 2) {{  // the slot's 32-byte record (meta, mask) by one store
     float4* dst;
     float4 v;
@@ -174,6 +196,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     }}
     *dst = v;
   }}
+#endif
 
   // rows (constraint._efc_row, _contact_kbimp; not discrete)
   const float dt = A1(float, opt_timestep, w % opt_timestep.shape[0]);
@@ -219,22 +242,47 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     A2(float, margin_out, w, efcid) = incl;
     A2(float, vel_out, w, efcid) = jqv;
 #endif
+    if (RECROWS && hs >= 0) continue;
     A2(int, type_out, w, efcid) = type;
     A2(int, id_out, w, efcid) = conid;
     A2(float, D_out, w, efcid) = D;
     A2(float, aref_out, w, efcid) = -k * imp * pos - b * jqv;
     A2(float, frictionloss_out, w, efcid) = 0.f;
   }}
+#if RECROWS
+  if (hs >= 0 && lane < 4) {{  // the slot's 64-byte record by one store: meta | mask, rowadr, id | D x4 | aref x4
+    float4 v;
+    if (lane == 0) v = make_float4((float)base, (float)nrow, mu1, mu2);
+    else if (lane == 1)
+      v = make_float4(__int_as_float((int)(smask & 0xffffffffull)), __int_as_float((int)(smask >> 32)),
+                      __int_as_float(rowadr), __int_as_float(conid | (condim << 28)));
+    else if (lane == 2) v = make_float4(D, D, D, D);
+    else {{
+      float ar[4];
+      for (int q = 0; q < 4; q++) {{
+        float jqv = a0;
+        if (condim > 1) {{
+          const float t = q < 2 ? a1 * mu1 : a2 * mu2;
+          jqv = (q & 1) ? a0 - t : a0 + t;
+        }}
+        ar[q] = -k * imp * pos - b * jqv;
+      }}
+      v = make_float4(ar[0], ar[1], ar[2], ar[3]);
+    }}
+    ((float4*)&A2(float4, hmeta_out, w, hs))[lane] = v;
+  }}
+#endif
 }}
 """
 
 
 @cache_kernel
-def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8):
+def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, recrows: bool = False):
   src = _SRC.format(
     HK=hk,
     NL=nl,
     PADJ=int(os.environ.get("MJW_CF_PADJ", "1") == "1"),
+    RECROWS=int(recrows),
     NLB=nl.bit_length() - 1,
     LEANROWS=int(lean_rows),
     CON_CONSTRAINT=int(types.ContactType.CONSTRAINT),
@@ -418,8 +466,10 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8):
 def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame2d, friction2d, hand, hncs: int, dim: int):
   # lean (MJW_CF_LEANROWS): no efc pos / margin / vel / Jqvel for the contact rows (no solver reads them; sensors can)
   lean_rows = _LEANROWS and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
+  recrows = _RECROWS and _recrows_ok(m, d)
+  d._recrows = recrows
   wp.launch(
-    _contact_rows_native(hk, lean_rows, _NL),
+    _contact_rows_native(hk, lean_rows, _NL, recrows),
     dim=dim // 8 * _NL,
     inputs=[
       m.opt.timestep,
