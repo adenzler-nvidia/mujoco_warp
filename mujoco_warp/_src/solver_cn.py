@@ -576,13 +576,13 @@ for (int it = 0; it <= opt_iterations; it++) {{
   float x0, x1;
   if (UNI(changed || first)) {{
 #if PROF
-    {{  // (slot 10: rows that changed zone over the refactorizations after the first, 11: those with at most 2)
+    {{  // (slot 16: rows that changed zone over the refactorizations after the first, 17: those with at most 2)
       const int tc = __reduce_add_sync(FULL, nchg);
       if (lane == 0) {{
         prof_out.data[(size_t)w * prof_out.shape[1] + 8] += 1;
         if (!first) {{
-          prof_out.data[(size_t)w * prof_out.shape[1] + 10] += tc;
-          prof_out.data[(size_t)w * prof_out.shape[1] + 11] += tc <= 2;
+          prof_out.data[(size_t)w * prof_out.shape[1] + 16] += tc;
+          prof_out.data[(size_t)w * prof_out.shape[1] + 17] += tc <= 2;
         }}
       }}
     }}
