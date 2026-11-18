@@ -747,6 +747,12 @@ for (int it = 0; it <= opt_iterations; it++) {{
     }}
     if (nq > KCAP) refactor = 1;
     if (!refactor && nq > 0) {{
+#if PROF  // (slots 9, 10, 19: the vectors, the forward solves, the capacitance)
+#define CSUB(sl) do {{ __syncwarp(); long long _t = clock64(); if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + (sl)] += _t - tc; tc = _t; }} while (0)
+      long long tc = clock64();
+#else
+#define CSUB(sl) do {{}} while (0)
+#endif
       float cx0[KCAP + 1], cx1[KCAP + 1], sg[KCAP + 1];
       cx0[0] = i0 < NV ? sV[V_GRAD + i0] : 0.f;
       cx1[0] = i1 < NV ? sV[V_GRAD + i1] : 0.f;
@@ -792,6 +798,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
           }}
         }}
       }}
+      CSUB(9);
       // L0^-1 [g u_1 .. u_nq]: independent chains per column step
 #pragma unroll 1
       for (int k = 0; k < NV; k++) {{
@@ -805,6 +812,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
             cx1[j] = i1 == k ? xk : cx1[j] - l1 * xk;
           }}
       }}
+      CSUB(10);
       // capacitance S = diag(s) + V'V and V'y (lane 0, scratch sbx), solved on lane 0
 #pragma unroll
       for (int a = 1; a <= KCAP; a++)
@@ -844,6 +852,8 @@ for (int it = 0; it <= opt_iterations; it++) {{
       }}
       bad = __shfl_sync(FULL, bad, 0);
       __syncwarp();
+      CSUB(19);
+#undef CSUB
       if (!bad) {{
         float y0 = cx0[0], y1 = cx1[0];
 #pragma unroll
