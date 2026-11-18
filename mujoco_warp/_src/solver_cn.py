@@ -90,6 +90,7 @@ _SRC = r"""
 #define JVG {JVG}
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
+#define FSEG {FSEG}
 #define JV4 {JV4}
 #define JVL {JVL}
 #define STALE {STALE}
@@ -1022,10 +1023,21 @@ for (int it = 0; it <= opt_iterations; it++) {{
     float y = lane < NH ? sV[V_GRAD + lane] : 0.f;
     __syncwarp();
     float dn = win[0];
+#if FSEG  // (segments of FSEG columns, each with a compile-time window bound: FSHRINK's saving, less code)
+#pragma unroll
+    for (int seg = 0; seg < (NH + FSEG - 1) / FSEG; seg++)
+#pragma unroll 1
+    for (int k = seg * FSEG; k < ((seg + 1) * FSEG < NH ? (seg + 1) * FSEG : NH); k++) {{
+#define WBOUND (NH - 1 - seg * FSEG)
+#else
 #if FSHRINK  // (compile-time columns: the window updates past the head block's last column drop out)
 #pragma unroll
+#define WBOUND (NH - 1 - k)
+#else
+#define WBOUND (NH - 1)
 #endif
     for (int k = 0; k < NH; k++) {{
+#endif
       const int bo = (k & 1) * (HS + 32);
       float dkk = fmaxf(__shfl_sync(FULL, dn, k), MINVAL);
       float inv = 1.f / sqrtf(dkk);
@@ -1074,12 +1086,12 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #endif
 #pragma unroll
       for (int grp = 0; grp < (NH + 2) / 4; grp++) {{
-        if (FSHRINK && 4 * grp >= NH - 1 - k) break;  // (window entries m >= NH - 1 - k: columns past the head)
+        if (4 * grp >= WBOUND) break;  // (window entries m >= NH - 1 - k: columns past the head)
         float4 c = *reinterpret_cast<const float4*>(&sbx[bo + HS + 4 * grp]);
         float cc[4] = {{c.x, c.y, c.z, c.w}};
 #pragma unroll
         for (int jj = 0; jj < 4; jj++)
-          if (4 * grp + jj < (FSHRINK ? NH - 1 - k : NH - 1) && !(FSHFL && grp == 0 && jj == 0))
+          if (4 * grp + jj < WBOUND && !(FSHFL && grp == 0 && jj == 0))
             win[4 * grp + jj] = win[4 * grp + jj + 1] - l * cc[jj];
       }}
 #if FSHFL
@@ -1087,6 +1099,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #endif
       win[NH - 1] = 0.f;
     }}
+#undef WBOUND
     // the tail block (every lane), forward and backward
     float xt[NT1];
 #pragma unroll
@@ -1490,7 +1503,8 @@ def _solve_cn(
     ),
     JVG=int(__import__("os").environ.get("MJW_CN_JVG", "0") == "1"),
     FSHFL=int(_FSHFL),
-    FSHRINK=int(_FSHRINK),  # (slower: the solve is latency- and register-bound)
+    FSHRINK=int(_FSHRINK),
+    FSEG=_FSEG,  # (slower: the solve is latency- and register-bound)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
     SPARSEM=int(sparsem),
@@ -1983,7 +1997,8 @@ _NOSPEC = {"specialize": False} if os.environ.get("MJW_CN_NOSPEC") == "1" else {
 _BAKE_IMPL = os.environ.get("MJW_CN_BAKE_IMPL", "0") == "1"  # experiment: implicitfast with baked layouts (+2%)
 _BAKE_SOLVE = os.environ.get("MJW_CN_BAKE_SOLVE", "0") == "1"  # experiment: the solve with baked layouts
 _FSHFL = os.environ.get("MJW_CN_FSHFL", "0") == "1"  # experiment: factorization multiplier by shuffle (solve; slower)
-_FSHRINK = os.environ.get("MJW_CN_FSHRINK", "1") == "1"  # experiment: unrolled columns, shrinking window (solve)
+_FSHRINK = os.environ.get("MJW_CN_FSHRINK", "0") == "1"  # experiment: unrolled columns, shrinking window (solve; +16%)
+_FSEG = int(os.environ.get("MJW_CN_FSEG", "8"))  # experiment: the solve's columns in segments with a static window bound
 _FSHRINK_IMPL = os.environ.get("MJW_CN_FSHRINK_IMPL", "1") == "1"  # experiment: the same in implicitfast
 _FSHFL_IMPL = os.environ.get("MJW_CN_FSHFL_IMPL", "0") == "1"  # experiment: the same in implicitfast (slower)
 _SPARSEM = os.environ.get("MJW_CN_SPARSEM", "0") == "1"  # experiment: M in its sparse order (14 blocks per SM, but slower)
@@ -2077,6 +2092,7 @@ _IMPL_SRC = r"""
 #define HS {HS}
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
+#define FSEG 0
 #define MINVAL {MINVAL}f
 #define FULL 0xffffffffu
 #define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
