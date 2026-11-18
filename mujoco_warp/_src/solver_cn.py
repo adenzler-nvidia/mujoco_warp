@@ -86,6 +86,7 @@ _SRC = r"""
 #define NR {NR}
 #define RT {RT}
 #define SPAD {SPAD}
+#define GJALIAS {GJALIAS}
 #define JVG {JVG}
 #define JV4 {JV4}
 #define JVL {JVL}
@@ -154,12 +155,23 @@ __shared__ __align__(16) float sL[NTRI];
 #if SPAD
 volatile __shared__ float spad[SPAD];  // experiment (MJW_CN_SPAD): occupancy sensitivity
 #endif
+#if GJALIAS  // (the assembly's staging and the factorization's broadcast live in sJv: dead from the gradient to the
+             // line search's J p, MJW_CN_GJALIAS)
+__shared__ float sV[5 * NV], sJar[NR];
+__shared__ __align__(16) float sJv[NR];
+#else
 __shared__ float sV[5 * NV], sJar[NR], sJv[NR];
+#endif
 // the assembly's staging (sGJ) and the factorization's column broadcast (sbx) never live together
 #define NGJ ((HSET ? 3 : 6) * HK)
+#if GJALIAS
+#define sGJ sJv
+#define sbx sJv
+#else
 __shared__ __align__(16) float sGJbx[(NGJ > 2 * (HS + 32)) ? NGJ : 2 * (HS + 32)];
 #define sGJ sGJbx
 #define sbx sGJbx
+#endif
 // sMap: the contact slot (>= 0), or a single-entry row: -1 - dof (entry +1), -65 - dof (entry -1)
 __shared__ signed char sMap[NR];
 // row states, two rows per byte (rows r, r + 32 of one lane: only the owner lane writes them)
@@ -1457,6 +1469,9 @@ def _solve_cn(
     UPD=int(_UPD >= 0 or _STALE > 0),
     STALE=_STALE,
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
+    GJALIAS=int(
+      __import__("os").environ.get("MJW_CN_GJALIAS", "1") == "1" and nr >= max(3 * hk if _HSET else 6 * hk, 2 * (4 * hv + 32))
+    ),
     JVG=int(__import__("os").environ.get("MJW_CN_JVG", "0") == "1"),  # (slower: the solve is latency- and register-bound)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
