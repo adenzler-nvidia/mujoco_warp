@@ -1208,7 +1208,7 @@ def kw2_on(d, frc: bool) -> bool:
 _COMPACT = os.environ.get("MJW_KIN_COMPACT", "1") == "1"  # experiment
 
 
-_COMPACT2 = os.environ.get("MJW_KIN_COMPACT2", "1") == "1"  # experiment
+_COMPACT2 = os.environ.get("MJW_KIN_COMPACT2", "0") == "1"  # experiment (16 blocks per SM, slower than 15)
 _MONE = os.environ.get("MJW_KIN_MONE", "1") == "1"
 
 
