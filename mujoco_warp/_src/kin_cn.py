@@ -120,6 +120,8 @@ _SRC = r"""
 #define T6ADD(t, j) do { for (int k = 0; k < 6; k++) t[k] += sh[O_FRC + 10 * (j) + k]; } while (0)
 #endif
 #define MONE @MONE@
+#define COMPACT2 @COMPACT2@
+#define O_QV @O_QV@
 // L2HINT (bits: 1 cdof and subtree com for contact rows, 2 M, 4 geom positions): hand-offs read later this substep
 // stored with an L2 evict-last policy (kin_cn.l2hint: only while they fit the L2)
 #define L2HINT @L2HINT@
@@ -170,7 +172,11 @@ float rpre[(NV + 31) / 32];  // qfrc_smooth + qfrc_bias of this lane's dofs
 const int warp = threadIdx.x >> 5;
 #endif
 #if VEL
+#if COMPACT2  // (the velocity and force stages' qvel in the space crb leaves after M)
+#define qv (sh + O_QV)
+#else
 __shared__ float qv[NV];  // (the velocity and force stages)
+#endif
 #endif
 #if WITH_COM
 __shared__ __align__(16) float sh[NSH];
@@ -682,7 +688,11 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   // hinge / slide joints, at most one actuator per joint, dyntype none, fixed gain, affine or no bias; dof springs on
   // hinge / slide joints, dof dampers; no gravcomp, tendons, plasticity (forward.fwd_actuation, passive.passive)
   {
+#if COMPACT2  // (the actuator forces over the dead cinert / body forces)
+    float* sAF = sh + O_CIN;
+#else
     __shared__ float sAF[NU > 0 ? NU : 1];
+#endif
     for (int a = lane; a < NU; a += 32) {
       const int jnt = (&AT1(int, actuator_trnid, a))[0];
       const int dof = AT1(int, jnt_dofadr, jnt), qa = AT1(int, jnt_qposadr, jnt);
@@ -829,7 +839,13 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   KMARK(8);
   // M: F_i = crb cdof_i per dof and the diagonal, then the other entries one per lane
 #if MONE
+#if COMPACT2  // (the diagonal in registers: lane d % 32, broadcast by shuffle in the in-order pass)
+  float dg0 = 0.f, dg1 = 0.f;
+#define sMd_SET(d, v) do { if ((d) < 32) dg0 = (v); else dg1 = (v); } while (0)
+#else
   __shared__ float sMd[NV];
+#define sMd_SET(d, v) (sMd[d] = (v))
+#endif
 #endif
   for (int d = lane; d < NV_REAL; d += 32) {
     const float* i = sh + O_CRB + 10 * AT1(int, dof_bodyid, d);
@@ -866,7 +882,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     }
     float dot = v[0] * f[0] + v[1] * f[1] + v[2] * f[2] + v[3] * f[3] + v[4] * f[4] + v[5] * f[5];
 #if MONE  // (the diagonal into the single in-order pass below: whole sectors, each written once)
-    sMd[d] = (BAT(float, dof_armature, d) + arm) + dot;
+    sMd_SET(d, (BAT(float, dof_armature, d) + arm) + dot);
 #elif PACK
     AT(float, M_out, w, AT1(int, M_rownnz, d)) = (BAT(float, dof_armature, d) + arm) + dot;
 #else
@@ -875,18 +891,32 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   }
 #endif
   __syncwarp();
+#if COMPACT2
+  for (int mb = 0; mb < M_colind.shape[0]; mb += 32) {  // (uniform trip count: the diagonal shuffles)
+    const int madr = mb + lane, inb = madr < M_colind.shape[0];
+#if PACK
+    const int mp = inb ? AT1(int, M_hinit_i, madr) : 0, mi = mp & 255, mj = mp >> 8;
+#else
+    const int mi = inb ? AT1(int, M_hinit_i, madr) : 0, mj = inb ? AT1(int, M_colind, madr) : 0;
+#endif
+    const float d0 = __shfl_sync(FULL, dg0, mi & 31), d1 = __shfl_sync(FULL, dg1, mi & 31);
+    if (!inb) continue;
+#else
   for (int madr = lane; madr < M_colind.shape[0]; madr += 32) {
 #if PACK
     const int mp = AT1(int, M_hinit_i, madr), mi = mp & 255, mj = mp >> 8;
 #else
     const int mi = AT1(int, M_hinit_i, madr), mj = AT1(int, M_colind, madr);
 #endif
+#endif
     if (mj != mi) {
       const float* a = sh + O_CDOF + 6 * mj;
       const float* f = sh + O_F + 6 * mi;
       STK(2, &AT(float, M_out, w, madr), a[0] * f[0] + a[1] * f[1] + a[2] * f[2] + a[3] * f[3] + a[4] * f[4] + a[5] * f[5]);
     }
-#if MONE
+#if COMPACT2
+    else STK(2, &AT(float, M_out, w, madr), mi < 32 ? d0 : d1);
+#elif MONE
     else STK(2, &AT(float, M_out, w, madr), sMd[mi]);
 #endif
   }
@@ -1178,6 +1208,10 @@ def kw2_on(d, frc: bool) -> bool:
 _COMPACT = os.environ.get("MJW_KIN_COMPACT", "1") == "1"  # experiment
 
 
+_COMPACT2 = os.environ.get("MJW_KIN_COMPACT2", "1") == "1"  # experiment
+_MONE = os.environ.get("MJW_KIN_MONE", "1") == "1"
+
+
 def _compact_src(src: str) -> str:
   """One warp, compact shared layout: M right after crb (crb then dead before the velocity stage reuses its space)."""
   i6, i7, i8, i9 = (src.index(k) for k in ("  KMARK(6);", "  KMARK(7);", "  KMARK(8);", "KMARK(9);"))
@@ -1276,6 +1310,9 @@ def _kinematics_native(
     o_xax = o_xanc + 3 * njnt1
     o_f = o_vacc = o_xanc
     nsh = max(o_xax + 3 * njnt1, o_xanc + 6 * nv1, o_xanc + 6 * nbody)
+  # COMPACT2: qvel after cvel in the frames / crb space, actuator forces over cinert, the M diagonal in registers
+  o_qv = 6 * nbody
+  compact2 = compact and _COMPACT2 and o_qv + nv1 <= 10 * nbody and nu <= 10 * nbody and _MONE and nv1 <= 64
   if kw2:  # (concurrent stages: M's F, the body forces and cacc in their own space)
     o_f, o_frc, o_vacc = nsh, nsh + 6 * nv1, nsh + 6 * nv1 + 10 * nbody
     nsh = o_vacc + 6 * nbody
@@ -1298,7 +1335,9 @@ def _kinematics_native(
     "PACK": pack,
     "SUM2": int(os.environ.get("MJW_KIN_SUM2", "1") == "1" and o_frc % 2 == 0 and (3 + 4 + 3) * nbody % 2 == 0),
     "L2HINT": l2hint,
-    "MONE": int(os.environ.get("MJW_KIN_MONE", "1") == "1"),
+    "COMPACT2": int(compact2),
+    "O_QV": o_qv,
+    "MONE": int(_MONE),
     "KPROF": int(os.environ.get("MJW_KIN_PROF", "0") == "1"),
     "ROWS": int(rows > 0),
     "RFRIC": int(rows & 1),
