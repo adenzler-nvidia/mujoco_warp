@@ -89,7 +89,7 @@ _P_FACTORS = 8
 _P_TOTAL = 9
 _P_NEFC = 10
 _P_NITER = 11
-NPROF = 20  # 18, 19: factor updates done / abandoned; 12..15: assembly sub-phases (M copy, single-entry rows, contact coefficients, groups); 16, 17: zone changes
+NPROF = 24  # 18, 19: factor updates done / abandoned; 12..15: assembly sub-phases (M copy, single-entry rows, contact coefficients, groups); 16, 17: zone changes
 
 
 @wp.func_native('int r; asm volatile("mov.b32 %0, %1;" : "=r"(r) : "r"(x)); return r;')
