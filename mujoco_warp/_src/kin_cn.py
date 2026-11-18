@@ -145,10 +145,10 @@ _SRC = r"""
 #define O_XIQUAT (O_XIPOS + 3 * NBODY)
 #define O_SCOM (O_XIQUAT + 4 * NBODY)
 #define O_CIN (O_SCOM + 3 * NBODY)
-#define O_CRB (O_CIN + 10 * NBODY)
-#define O_CDOF (O_CRB + 10 * NBODY)
-#define O_XANC (O_CDOF + 6 * NV)
-#define O_XAX (O_XANC + 3 * NJNT)
+#define O_CRB @O_CRB@
+#define O_CDOF @O_CDOF@
+#define O_XANC @O_XANC@
+#define O_XAX @O_XAX@
 #define O_F @O_F@
 #define O_FRC @O_FRC@
 #define KW2 @KW2@  // experiment (MJW_KIN_KW2): two warps per world (_kw2_src)
@@ -1175,6 +1175,20 @@ def kw2_on(d, frc: bool) -> bool:
   return d.nworld <= lim * dev.sm_count
 
 
+_COMPACT = os.environ.get("MJW_KIN_COMPACT", "1") == "1"  # experiment
+
+
+def _compact_src(src: str) -> str:
+  """One warp, compact shared layout: M right after crb (crb then dead before the velocity stage reuses its space)."""
+  i6, i7, i8, i9 = (src.index(k) for k in ("  KMARK(6);", "  KMARK(7);", "  KMARK(8);", "KMARK(9);"))
+  vel, frc, mm = src[i6:i7], src[i7:i8], src[i8:i9]
+  tail = "}\n#endif\n"
+  body = mm.rstrip()
+  assert body.endswith(tail.rstrip())
+  body = body[: -len(tail.rstrip())] + "\n"
+  return src[:i6] + body + vel + frc + tail + "\n" + src[i9:]
+
+
 def _kw2_src(src: str) -> str:
   """Two warps per world: warp 0 frames, crb, M, geoms; warp 1 forces, rows, then com_vel / rne."""
   cut = [
@@ -1254,6 +1268,14 @@ def _kinematics_native(
     nsh = max(nsh, o_vacc + 6 * nbody)
     assert 6 * nbody <= 3 * nbody + 4 * nbody + 3 * nbody  # cvel in the dead inertial frame / subtree com scratch
   o_frc = 3 * nbody + 4 * nbody + 3 * nbody  # (one warp: the body forces in place of cinert)
+  o_crb, o_cdof = o_frc + 10 * nbody, o_frc + 20 * nbody
+  compact = _COMPACT and with_com and vel and not kw2 and geom_mode != 1
+  if compact:  # (M before the velocity stage: crb over the dead frames, M's F and cacc over the dead joint scratch)
+    o_crb, o_cdof = 0, o_frc + 10 * nbody
+    o_xanc = o_cdof + 6 * nv1
+    o_xax = o_xanc + 3 * njnt1
+    o_f = o_vacc = o_xanc
+    nsh = max(o_xax + 3 * njnt1, o_xanc + 6 * nv1, o_xanc + 6 * nbody)
   if kw2:  # (concurrent stages: M's F, the body forces and cacc in their own space)
     o_f, o_frc, o_vacc = nsh, nsh + 6 * nv1, nsh + 6 * nv1 + 10 * nbody
     nsh = o_vacc + 6 * nbody
@@ -1298,6 +1320,10 @@ def _kinematics_native(
     "O_VACC": o_vacc,
     "NSH": nsh,
     "O_F": o_f,
+    "O_CRB": o_crb,
+    "O_CDOF": o_cdof,
+    "O_XANC": o_xanc,
+    "O_XAX": o_xax,
     "O_FRC": o_frc,
     "KW2": int(kw2),
     "J_FREE": int(types.JointType.FREE),
@@ -1308,7 +1334,7 @@ def _kinematics_native(
     "TRN_JOINTINPARENT": int(types.TrnType.JOINTINPARENT),
     "MINVAL": repr(float(types.MJ_MINVAL)),
   }
-  src = _kw2_src(_SRC) if kw2 else _SRC
+  src = _kw2_src(_SRC) if kw2 else (_compact_src(_SRC) if compact else _SRC)
   if layout:
     src = _bake(src, layout)
   src = src.replace("NJNT_REAL", str(njnt)).replace("NV_REAL", str(nv))
