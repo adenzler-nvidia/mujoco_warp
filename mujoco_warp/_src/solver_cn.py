@@ -1520,7 +1520,7 @@ def _solve_cn(
     FSHFL=int(_FSHFL),
     FSHRINK=int(_FSHRINK),
     FSEG=_FSEG,  # (slower: the solve is latency- and register-bound)
-    MV2=int(__import__("os").environ.get("MJW_CN_MV2", "1") == "1"),
+    MV2=int(__import__("os").environ.get("MJW_CN_MV2", "0") == "1"),  # (neutral)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
     SPARSEM=int(sparsem),
