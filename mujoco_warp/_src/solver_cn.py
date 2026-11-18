@@ -1998,7 +1998,7 @@ _BAKE_IMPL = os.environ.get("MJW_CN_BAKE_IMPL", "0") == "1"  # experiment: impli
 _BAKE_SOLVE = os.environ.get("MJW_CN_BAKE_SOLVE", "0") == "1"  # experiment: the solve with baked layouts
 _FSHFL = os.environ.get("MJW_CN_FSHFL", "0") == "1"  # experiment: factorization multiplier by shuffle (solve; slower)
 _FSHRINK = os.environ.get("MJW_CN_FSHRINK", "0") == "1"  # experiment: unrolled columns, shrinking window (solve; +16%)
-_FSEG = int(os.environ.get("MJW_CN_FSEG", "8"))  # experiment: the solve's columns in segments with a static window bound
+_FSEG = int(os.environ.get("MJW_CN_FSEG", "4"))  # experiment: the solve's columns in segments with a static window bound
 _FSHRINK_IMPL = os.environ.get("MJW_CN_FSHRINK_IMPL", "1") == "1"  # experiment: the same in implicitfast
 _FSHFL_IMPL = os.environ.get("MJW_CN_FSHFL_IMPL", "0") == "1"  # experiment: the same in implicitfast (slower)
 _SPARSEM = os.environ.get("MJW_CN_SPARSEM", "0") == "1"  # experiment: M in its sparse order (14 blocks per SM, but slower)
