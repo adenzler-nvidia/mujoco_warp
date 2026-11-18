@@ -1947,7 +1947,7 @@ def launch(
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
 # experiment (Warp's graph-specialize prototype): the solver and implicitfast kernels opt out
 _NOSPEC = {"specialize": False} if os.environ.get("MJW_CN_NOSPEC") == "1" else {}
-_BAKE_IMPL = os.environ.get("MJW_CN_BAKE_IMPL", "1") == "1"  # experiment: implicitfast with baked layouts
+_BAKE_IMPL = os.environ.get("MJW_CN_BAKE_IMPL", "0") == "1"  # experiment: implicitfast with baked layouts (+2%)
 _BAKE_SOLVE = os.environ.get("MJW_CN_BAKE_SOLVE", "0") == "1"  # experiment: the solve with baked layouts
 _SPARSEM = os.environ.get("MJW_CN_SPARSEM", "0") == "1"  # experiment: M in its sparse order (14 blocks per SM, but slower)
 _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared copies of the packed triangles
