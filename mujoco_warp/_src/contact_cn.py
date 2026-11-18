@@ -29,6 +29,7 @@ from mujoco_warp._src.warp_util import cache_kernel
 _NATIVE = os.environ.get("MJW_CF_NATIVE", "1") == "1"
 _LEANROWS = os.environ.get("MJW_CF_LEANROWS", "1") == "1"
 _NL = int(os.environ.get("MJW_CF_NL", "8"))
+_BAKE = os.environ.get("MJW_CF_BAKE", "1") == "1"  # experiment
 _LEANREC = os.environ.get("MJW_CF_LEANREC", "1") == "1"
 _NP_LEAN = os.environ.get("MJW_NP_LEAN", "1") == "1"
 
@@ -404,7 +405,9 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
 
 
 @cache_kernel
-def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec: bool = False, nplean: bool = False):
+def _contact_rows_native(
+  hk: int, lean_rows: bool = False, nl: int = 8, leanrec: bool = False, nplean: bool = False, layout: tuple = ()
+):
   src = _SRC.format(
     HK=hk,
     NL=nl,
@@ -422,6 +425,10 @@ def _contact_rows_native(hk: int, lean_rows: bool = False, nl: int = 8, leanrec:
     MAXIMP=repr(float(types.MJ_MAXIMP)),
     DSBL_REFSAFE=int(types.DisableBit.REFSAFE),
   )
+  if layout:
+    from mujoco_warp._src import kin_cn  # noqa: PLC0415
+
+    src = kin_cn._bake(src, layout)
 
   @wp.func_native(src)
   def rows(
@@ -630,67 +637,69 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
   d._leanrec = leanrec
   nplean = bool(getattr(d, "_np_lean", False))  # (this step's narrowphase left contact parameters / addresses to us)
   d._np_lean = False
-  wp.launch(
-    _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean),
-    dim=dim // 8 * _NL,
-    inputs=[
-      m.opt.timestep,
-      int(m.opt.disableflags),
-      m.opt.impratio_invsqrt,
-      m.body_rootid,
-      m.body_weldid,
-      m.body_dofnum,
-      m.body_dofadr,
-      m.body_invweight0,
-      m._body_dofmask,
-      m.geom_bodyid,
-      d.qvel,
-      d.subtree_com,
-      d.cdof,
-      d.njmax,
-      d.njmax_nnz,
-      d.naconmax,
-      d.nacon,
-      d.contact.dist,
-      d.contact.dim,
-      d.contact.includemargin,
-      d.contact.worldid,
-      d.contact.geom,
-      d.contact.type,
-      d.contact.pos,
-      frame2d,
-      friction2d,
-      d.contact.friction,
-      d.contact.solref,
-      d.contact.solimp,
-      per_pass,
-      d.nefc,
-      d.contact.efc_address,
-      d.efc.J_rownnz,
-      d.efc.J_rowadr,
-      d.efc.J_colind,
-      d.efc.J,
-      d.efc.Jqvel,
-      d.efc.type,
-      d.efc.id,
-      d.efc.pos,
-      d.efc.margin,
-      d.efc.D,
-      d.efc.vel,
-      d.efc.aref,
-      d.efc.frictionloss,
-      efc_nnz,
-      *hand,
-      hncs,
-      m.geom_priority,
-      m.geom_solmix,
-      m.geom_friction,
-      m.geom_solref,
-      m.geom_solimp,
-      getattr(m, "_geom_pair_table", None),
-      m.ngeom,
-      m.pair_friction,
-      m.pair_solref,
-      m.pair_solimp,
-    ],
-  )
+  kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean)
+  args = [
+    m.opt.timestep,
+    int(m.opt.disableflags),
+    m.opt.impratio_invsqrt,
+    m.body_rootid,
+    m.body_weldid,
+    m.body_dofnum,
+    m.body_dofadr,
+    m.body_invweight0,
+    m._body_dofmask,
+    m.geom_bodyid,
+    d.qvel,
+    d.subtree_com,
+    d.cdof,
+    d.njmax,
+    d.njmax_nnz,
+    d.naconmax,
+    d.nacon,
+    d.contact.dist,
+    d.contact.dim,
+    d.contact.includemargin,
+    d.contact.worldid,
+    d.contact.geom,
+    d.contact.type,
+    d.contact.pos,
+    frame2d,
+    friction2d,
+    d.contact.friction,
+    d.contact.solref,
+    d.contact.solimp,
+    per_pass,
+    d.nefc,
+    d.contact.efc_address,
+    d.efc.J_rownnz,
+    d.efc.J_rowadr,
+    d.efc.J_colind,
+    d.efc.J,
+    d.efc.Jqvel,
+    d.efc.type,
+    d.efc.id,
+    d.efc.pos,
+    d.efc.margin,
+    d.efc.D,
+    d.efc.vel,
+    d.efc.aref,
+    d.efc.frictionloss,
+    efc_nnz,
+    *hand,
+    hncs,
+    m.geom_priority,
+    m.geom_solmix,
+    m.geom_friction,
+    m.geom_solref,
+    m.geom_solimp,
+    getattr(m, "_geom_pair_table", None),
+    m.ngeom,
+    m.pair_friction,
+    m.pair_solref,
+    m.pair_solimp,
+  ]
+  if _BAKE:  # (array layouts as compile-time constants, kin_cn._bake)
+    from mujoco_warp._src import kin_cn  # noqa: PLC0415
+
+    kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean, kin_cn.layout_of(kernel, args))
+  wp.launch(kernel, dim=dim // 8 * _NL, inputs=args)

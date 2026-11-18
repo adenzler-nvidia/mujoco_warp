@@ -1392,6 +1392,7 @@ def _solve_cn(
   sparsem: bool = False,
   nm: int = 0,
   leanout: bool = False,
+  layout: tuple = (),
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
   npair = hk * (hk + 1) // 2
@@ -1480,6 +1481,11 @@ def _solve_cn(
     S_LNEG=int(types.ConstraintState.LINEARNEG.value),
     S_LPOS=int(types.ConstraintState.LINEARPOS.value),
   )
+
+  if layout:
+    from mujoco_warp._src import kin_cn  # noqa: PLC0415
+
+    src = kin_cn._bake(src, layout)
 
   @wp.func_native(src)
   def solve_world(
@@ -1844,103 +1850,105 @@ def launch(
   warmout = warm_out_ok(m, d) and not tail
   d._warm_done = warmout
   sparsem = _SPARSEM and getattr(m, "_msp", None) is not None and not _MGLOBAL
-  wp.launch_tiled(
-    _solve_cn(
-      m.nv,
-      d.njmax,
-      nr,
-      hk,
-      ncs,
-      warmstart,
-      run_qacc_smooth,
-      prof is not None,
-      crows,
-      tail,
-      warmout,
-      sparsem,
-      m.nM,
-      lean_out(m, d),
-    ),
-    dim=d.nworld,
-    inputs=[
-      m.opt.tolerance,
-      m.opt.iterations,
-      m._tri_madr,
-      _mg(m, d),
-      d.M,
-      d.ne,
-      d.nf,
-      d.nefc,
-      d.efc.J_rownnz,
-      d.efc.J_rowadr,
-      d.efc.J_colind,
-      d.efc.J,
-      d.efc.D,
-      d.efc.aref,
-      d.efc.frictionloss,
-      *hand,
-      slots,
-      d.qfrc_smooth,
-      d.qacc_warmstart,
-      d.qacc_smooth,
-    ],
-    outputs=[
-      d.qacc,
-      d.efc.Ma,
-      d.efc.force,
-      d.efc.state,
-      d.qfrc_constraint,
-      d.solver_niter,
-      fallback,
-      any_fallback,
-      order,
-      prof,
-      hconid,
-      hab,
-      d.contact.dist,
-      d.contact.dim,
-      d.contact.includemargin,
-      d.contact.geom,
-      d.contact.pos,
-      d.contact.frame,
-      d.contact.friction,
-      d.contact.solref,
-      d.contact.solimp,
-      m.geom_bodyid,
-      m.body_weldid,
-      m.body_dofadr,
-      m.body_dofnum,
-      m.body_rootid,
-      m.dof_parentid,
-      m.body_isdofancestor,
-      m._body_dofmask,
-      m.body_invweight0,
-      m.opt.timestep,
-      m.opt.impratio_invsqrt,
-      int(m.opt.disableflags),
-      d.qvel,
-      d.subtree_com,
-      d.cdof,
-      d.efc.type,
-      d.efc.id,
-      d.efc.pos,
-      d.efc.margin,
-      d.efc.vel,
-      d.efc.Jqvel,
-      d.efc.D,
-      d.efc.aref,
-      d.efc.frictionloss,
-      *tail_in,
-      m._madr_tri_d,
-      m._msp if sparsem else None,
-    ],
-    block_dim=32,
+  cn_fac = (
+    m.nv,
+    d.njmax,
+    nr,
+    hk,
+    ncs,
+    warmstart,
+    run_qacc_smooth,
+    prof is not None,
+    crows,
+    tail,
+    warmout,
+    sparsem,
+    m.nM,
+    lean_out(m, d),
   )
+  kernel = _solve_cn(*cn_fac)
+  cn_args = [
+    m.opt.tolerance,
+    m.opt.iterations,
+    m._tri_madr,
+    _mg(m, d),
+    d.M,
+    d.ne,
+    d.nf,
+    d.nefc,
+    d.efc.J_rownnz,
+    d.efc.J_rowadr,
+    d.efc.J_colind,
+    d.efc.J,
+    d.efc.D,
+    d.efc.aref,
+    d.efc.frictionloss,
+    *hand,
+    slots,
+    d.qfrc_smooth,
+    d.qacc_warmstart,
+    d.qacc_smooth,
+    d.qacc,
+    d.efc.Ma,
+    d.efc.force,
+    d.efc.state,
+    d.qfrc_constraint,
+    d.solver_niter,
+    fallback,
+    any_fallback,
+    order,
+    prof,
+    hconid,
+    hab,
+    d.contact.dist,
+    d.contact.dim,
+    d.contact.includemargin,
+    d.contact.geom,
+    d.contact.pos,
+    d.contact.frame,
+    d.contact.friction,
+    d.contact.solref,
+    d.contact.solimp,
+    m.geom_bodyid,
+    m.body_weldid,
+    m.body_dofadr,
+    m.body_dofnum,
+    m.body_rootid,
+    m.dof_parentid,
+    m.body_isdofancestor,
+    m._body_dofmask,
+    m.body_invweight0,
+    m.opt.timestep,
+    m.opt.impratio_invsqrt,
+    int(m.opt.disableflags),
+    d.qvel,
+    d.subtree_com,
+    d.cdof,
+    d.efc.type,
+    d.efc.id,
+    d.efc.pos,
+    d.efc.margin,
+    d.efc.vel,
+    d.efc.Jqvel,
+    d.efc.D,
+    d.efc.aref,
+    d.efc.frictionloss,
+    *tail_in,
+    m._madr_tri_d,
+    m._msp if sparsem else None,
+  ]
+  if _BAKE_SOLVE:  # (array layouts as compile-time constants)
+    from mujoco_warp._src import kin_cn  # noqa: PLC0415
+
+    kernel = _solve_cn(*cn_fac, kin_cn.layout_of(kernel, cn_args))
+  wp.launch_tiled(kernel, dim=d.nworld, inputs=cn_args, block_dim=32)
 
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
 # experiment (Warp's graph-specialize prototype): the solver and implicitfast kernels opt out
 _NOSPEC = {"specialize": False} if os.environ.get("MJW_CN_NOSPEC") == "1" else {}
+_BAKE_IMPL = os.environ.get("MJW_CN_BAKE_IMPL", "1") == "1"  # experiment: implicitfast with baked layouts
+_BAKE_SOLVE = os.environ.get("MJW_CN_BAKE_SOLVE", "0") == "1"  # experiment: the solve with baked layouts
 _SPARSEM = os.environ.get("MJW_CN_SPARSEM", "0") == "1"  # experiment: M in its sparse order (14 blocks per SM, but slower)
 _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared copies of the packed triangles
 # experiment: -1 off, 0 refactor only when rows enter / leave the quadratic zone, k > 0 also rank-1 updates of the
@@ -2160,7 +2168,7 @@ for (int jn = lane; jn < jnt_type.shape[0]; jn += 32) {{
 
 
 @cache_kernel
-def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = False, idiag: bool = False):
+def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = False, idiag: bool = False, layout: tuple = ()):
   nh = min(nv, 32)
   nt = nv - nh
   hv = (nt + 1 + 3) // 4
@@ -2185,6 +2193,10 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     IDIAG=int(idiag),
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
   )
+  if layout:
+    from mujoco_warp._src import kin_cn  # noqa: PLC0415
+
+    src = kin_cn._bake(src, layout)
 
   @wp.func_native(src)
   def implicit_world(

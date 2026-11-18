@@ -1134,16 +1134,8 @@ def _bake(src: str, layout) -> str:
     for k in range(4):
       defs.append(f"#define SH{k}_{name} {sh[k]}")
       defs.append(f"#define ST{k}_{name} {st[k]}ll")
-  src = src.replace(
-    "#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))",
-    "#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * ST0_##a + (size_t)(j) * ST1_##a))",
-  )
-  src = src.replace(
-    "#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))",
-    "#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * ST0_##a))",
-  )
-  src = src.replace("#define BAT(T, a, i) AT(T, a, w % (a).shape[0], i)", "#define BAT(T, a, i) AT(T, a, w % SH0_##a, i)")
-  assert "(a).strides" not in src and "(a).shape" not in src
+  src = re.sub(r"\(a\)\.strides\[(\d)\]", r"ST\1_##a", src)  # (in the access macros)
+  src = re.sub(r"\(a\)\.shape\[(\d)\]", r"SH\1_##a", src)
   src = re.sub(r"\b([A-Za-z_]\w*)\.shape\[(\d)\]", r"SH\2_\1", src)
   src = re.sub(r"\b([A-Za-z_]\w*)\.strides\[(\d)\]", r"ST\2_\1", src)
   return "\n".join(defs) + "\n" + src

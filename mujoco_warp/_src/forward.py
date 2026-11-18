@@ -2824,38 +2824,39 @@ def _implicitfast_fused_launch(m: Model, d: Data):
     warm = _WARM_IMPL and tail is None  # (the warmstart copy here instead of _advance's memcpy)
     extra += [d.qacc, d.qacc_warmstart if warm else None]
     d._warm_done = warm or getattr(d, "_warm_done", False)
-  wp.launch_tiled(
-    kernel,
-    dim=d.nworld,
-    inputs=[
-      m.opt.timestep,
-      m.jnt_type,
-      m.jnt_qposadr,
-      m.jnt_dofadr,
-      m.jnt_actuatorid,
-      m.dof_jntid,
-      m.dof_damping,
-      m.dof_dampingpoly,
-      m.actuator_trntype,
-      m.actuator_trnid,
-      m.actuator_damping,
-      m.actuator_dampingpoly,
-      m.actuator_gear,
-      m.M_elemid,
-      _tri_madr(m),
-      d.M,
-      d.efc.Ma,
-      d.moment_rownnz,
-      d.moment_rowadr,
-      d.moment_colind,
-      d.actuator_moment,
-      vel,
-      d.qvel,
-      d.qpos,
-    ]
-    + extra,
-    block_dim=32,
-  )
+  impl_args = [
+    m.opt.timestep,
+    m.jnt_type,
+    m.jnt_qposadr,
+    m.jnt_dofadr,
+    m.jnt_actuatorid,
+    m.dof_jntid,
+    m.dof_damping,
+    m.dof_dampingpoly,
+    m.actuator_trntype,
+    m.actuator_trnid,
+    m.actuator_damping,
+    m.actuator_dampingpoly,
+    m.actuator_gear,
+    m.M_elemid,
+    _tri_madr(m),
+    d.M,
+    d.efc.Ma,
+    d.moment_rownnz,
+    d.moment_rowadr,
+    d.moment_colind,
+    d.actuator_moment,
+    vel,
+    d.qvel,
+    d.qpos,
+  ] + extra
+  if _IMPL_NATIVE and m.nv <= 40 and solver_cn._BAKE_IMPL:  # (array layouts as compile-time constants)
+    from mujoco_warp._src import kin_cn  # noqa: PLC0415
+
+    kernel = solver_cn._implicitfast_native(
+      m.nv, actuation, damper, tail is not None, idiag is not None, kin_cn.layout_of(kernel, impl_args)
+    )
+  wp.launch_tiled(kernel, dim=d.nworld, inputs=impl_args, block_dim=32)
   _advance(m, d, None, state_done=True)
 
 
