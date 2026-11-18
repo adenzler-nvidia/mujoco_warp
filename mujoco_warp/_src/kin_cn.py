@@ -19,6 +19,7 @@ inertial frames, subtree com, cinert, cdof, crb, M (one entry per lane), geom an
 """
 
 import os
+import re
 
 import warp as wp
 
@@ -1111,6 +1112,43 @@ def l2hint(m, d) -> int:
   return bits
 
 
+_BAKE = os.environ.get("MJW_KIN_BAKE", "1") == "1"  # experiment
+
+
+def layout_of(kernel, args) -> tuple:
+  """(name, shape, strides) of every array argument, for _bake (None arrays: zeros)."""
+  out = []
+  for a, v in zip(kernel.adj.args, args):
+    if isinstance(v, wp.array):
+      sh, st = tuple(v.shape) + (0,) * (4 - v.ndim), tuple(v.strides) + (0,) * (4 - v.ndim)
+      out.append((a.label, sh, st))
+    elif v is None and hasattr(a.type, "ndim"):
+      out.append((a.label, (0, 0, 0, 0), (0, 0, 0, 0)))
+  return tuple(out)
+
+
+def _bake(src: str, layout) -> str:
+  """Array shapes and strides as compile-time constants: only the data pointers are read from the parameters."""
+  defs = []
+  for name, sh, st in layout:
+    for k in range(4):
+      defs.append(f"#define SH{k}_{name} {sh[k]}")
+      defs.append(f"#define ST{k}_{name} {st[k]}ll")
+  src = src.replace(
+    "#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))",
+    "#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * ST0_##a + (size_t)(j) * ST1_##a))",
+  )
+  src = src.replace(
+    "#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))",
+    "#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * ST0_##a))",
+  )
+  src = src.replace("#define BAT(T, a, i) AT(T, a, w % (a).shape[0], i)", "#define BAT(T, a, i) AT(T, a, w % SH0_##a, i)")
+  assert "(a).strides" not in src and "(a).shape" not in src
+  src = re.sub(r"\b([A-Za-z_]\w*)\.shape\[(\d)\]", r"SH\2_\1", src)
+  src = re.sub(r"\b([A-Za-z_]\w*)\.strides\[(\d)\]", r"ST\2_\1", src)
+  return "\n".join(defs) + "\n" + src
+
+
 def persist_grid(d) -> int:
   """Blocks of the persistent kinematics kernel (0: one per world)."""
   if not _PERSIST or not d.qpos.device.is_cuda:
@@ -1195,6 +1233,7 @@ def _kinematics_native(
   persist: bool = False,
   pack: int = 0,
   l2hint: int = 0,
+  layout: tuple = (),
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
   njnt1 = max(njnt, 1)
@@ -1262,6 +1301,8 @@ def _kinematics_native(
     "MINVAL": repr(float(types.MJ_MINVAL)),
   }
   src = _kw2_src(_SRC) if kw2 else _SRC
+  if layout:
+    src = _bake(src, layout)
   src = src.replace("NJNT_REAL", str(njnt)).replace("NV_REAL", str(nv))
   for k, v in subs.items():
     src = src.replace(f"@{k}@", str(v))
