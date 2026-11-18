@@ -1068,7 +1068,7 @@ def _bp_syncthreads(): ...
 def _bp_count(op: int, v: int) -> int: ...
 
 
-_BP_FUSED = __import__("os").environ.get("MJW_BP_FUSED", "1") == "1"  # experiment
+_BP_FUSED = __import__("os").environ.get("MJW_BP_FUSED", "0") == "1"  # experiment (neutral: 1 warp of 4 per world collides)
 
 
 def fused_narrowphase(m: Model, d: Data):
