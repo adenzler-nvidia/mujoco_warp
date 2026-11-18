@@ -98,6 +98,12 @@ _SRC = r"""
 #define SPARSEM {SPARSEM}
 #define LEANOUT {LEANOUT}
 #define NMS {NMS}
+#define CAP {CAP}  // experiment (MJW_CN_CAP): directions for up to KCAP rows changed since the factorization
+#define KCAP {KCAP}
+#define CAPMIN 1.0e-7f
+#if CAP
+static_assert(KCAP * KCAP + KCAP <= 72, "capacitance scratch");
+#endif
 #define UPD {UPD}  // experiment (MJW_CN_UPD): rank-1 factor updates for up to KUPD changed quadratic rows
 #define KUPD {KUPD}
 #define UPD_EPS {UPD_EPS}f
@@ -621,6 +627,7 @@ for (int jj = 0; jj < HPAIRS; jj++) {{
 #endif
 const int i0 = lane, i1 = lane + 32;
 int niter = 0, first = 1;
+unsigned h0q = 0u;  // (CAP: bit t, row lane + 32 t quadratic in the factored H)
 float id0 = 1.f, id1 = 1.f;
 float improvement = 0.f, alpha = 1.f;
 #pragma unroll 1  // (a compile-time iteration count, e.g. Warp's graph specialization, must not unroll the solve)
@@ -719,7 +726,156 @@ for (int it = 0; it <= opt_iterations; it++) {{
   }}
 
   float x0, x1;
-#if UPD
+#if CAP
+  // H differs from the factored H0 by the rows whose quadratic membership changed since: up to KCAP of them, the
+  // direction from H0's factor by the capacitance (Woodbury) form, k + 1 right-hand sides per triangular solve
+  int refactor = first, capdone = 0;
+  {{
+    unsigned cq = 0u;
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      const int r = lane + 32 * t;
+      if (r < nefc && ZGET(r) == S_QUAD) cq |= 1u << t;
+    }}
+    const unsigned df = cq ^ h0q;
+    unsigned qb[RT];
+    int nq = 0;
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      qb[t] = __ballot_sync(FULL, (df >> t) & 1u);
+      nq += __popc(qb[t]);
+    }}
+    if (nq > KCAP) refactor = 1;
+    if (!refactor && nq > 0) {{
+      float cx0[KCAP + 1], cx1[KCAP + 1], sg[KCAP + 1];
+      cx0[0] = i0 < NV ? sV[V_GRAD + i0] : 0.f;
+      cx1[0] = i1 < NV ? sV[V_GRAD + i1] : 0.f;
+      sg[0] = 0.f;
+#pragma unroll
+      for (int j = 1; j <= KCAP; j++) {{
+        cx0[j] = 0.f;
+        cx1[j] = 0.f;
+        sg[j] = 0.f;
+        if (j <= nq) {{
+          int r = -1;
+#pragma unroll
+          for (int t = 0; t < RT; t++)
+            if (r < 0 && qb[t]) {{ r = __ffs(qb[t]) - 1 + 32 * t; qb[t] &= qb[t] - 1; }}
+          sg[j] = ZGET(r) == S_QUAD ? 1.f : -1.f;
+          const float sd = sqrtf(D[r]);
+          const int mp = sMap[r];
+          if (mp < 0) {{
+            const int dof = sDof(r);
+            const float v = sd * sCoef(r);
+            if (lane == (dof & 31)) {{
+              if (dof < 32) cx0[j] = v;
+              else cx1[j] = v;
+            }}
+          }} else {{
+            const float4 m = META(mp);
+            const unsigned long long mk = MASK(mp);
+            const int q = r - (int)m.x;
+            float a1 = 0.f, a2 = 0.f;
+            if ((int)m.y > 1) {{
+              if (q < 2) a1 = (q & 1) ? -m.z : m.z;
+              else a2 = (q & 1) ? -m.w : m.w;
+            }}
+            const float* J = HJ + 3 * mp * HK;
+            if (i0 < NV && ((mk >> i0) & 1ull)) {{
+              const int pp = __popcll(mk & ((1ull << i0) - 1ull));
+              cx0[j] = sd * (J[pp] + a1 * J[HK + pp] + a2 * J[2 * HK + pp]);
+            }}
+            if (i1 < NV && ((mk >> i1) & 1ull)) {{
+              const int pp = __popcll(mk & ((1ull << i1) - 1ull));
+              cx1[j] = sd * (J[pp] + a1 * J[HK + pp] + a2 * J[2 * HK + pp]);
+            }}
+          }}
+        }}
+      }}
+      // L0^-1 [g u_1 .. u_nq]: independent chains per column step
+#pragma unroll 1
+      for (int k = 0; k < NV; k++) {{
+        const float l0 = (i0 > k && i0 < NV) ? sL[TRI(i0, k)] : 0.f;
+        const float l1 = (i1 > k && i1 < NV) ? sL[TRI(i1, k)] : 0.f;
+#pragma unroll
+        for (int j = 0; j <= KCAP; j++)
+          if (j <= nq) {{
+            const float xk = k < 32 ? __shfl_sync(FULL, cx0[j] * id0, k) : __shfl_sync(FULL, cx1[j] * id1, k - 32);
+            cx0[j] = i0 == k ? xk : cx0[j] - l0 * xk;
+            cx1[j] = i1 == k ? xk : cx1[j] - l1 * xk;
+          }}
+      }}
+      // capacitance S = diag(s) + V'V and V'y (lane 0, scratch sbx), solved on lane 0
+#pragma unroll
+      for (int a = 1; a <= KCAP; a++)
+        if (a <= nq) {{
+          const float pc = wsum(cx0[a] * cx0[0] + cx1[a] * cx1[0]);
+          if (lane == 0) sbx[KCAP * KCAP + a - 1] = pc;
+#pragma unroll
+          for (int b = 1; b <= a; b++) {{
+            const float pv = wsum(cx0[a] * cx0[b] + cx1[a] * cx1[b]) + (a == b ? sg[a] : 0.f);
+            if (lane == 0) {{
+              sbx[(a - 1) * KCAP + b - 1] = pv;
+              sbx[(b - 1) * KCAP + a - 1] = pv;
+            }}
+          }}
+        }}
+      __syncwarp();
+      int bad = 0;
+      if (lane == 0) {{
+        float* S = sbx;
+        float* c = sbx + KCAP * KCAP;
+        for (int p = 0; p < nq && !bad; p++) {{
+          const float piv = S[p * KCAP + p];
+          if (!(fabsf(piv) > CAPMIN)) {{ bad = 1; break; }}
+          const float ip = 1.f / piv;
+          for (int a = p + 1; a < nq; a++) {{
+            const float f = S[a * KCAP + p] * ip;
+            for (int b = p + 1; b < nq; b++) S[a * KCAP + b] -= f * S[p * KCAP + b];
+            c[a] -= f * c[p];
+          }}
+        }}
+        if (!bad)
+          for (int p = nq - 1; p >= 0; p--) {{
+            float v = c[p];
+            for (int b = p + 1; b < nq; b++) v -= S[p * KCAP + b] * c[b];
+            c[p] = v / S[p * KCAP + p];
+          }}
+      }}
+      bad = __shfl_sync(FULL, bad, 0);
+      __syncwarp();
+      if (!bad) {{
+        float y0 = cx0[0], y1 = cx1[0];
+#pragma unroll
+        for (int j = 1; j <= KCAP; j++)
+          if (j <= nq) {{
+            const float tj = sbx[KCAP * KCAP + j - 1];
+            y0 -= cx0[j] * tj;
+            y1 -= cx1[j] * tj;
+          }}
+        MARK(2);
+        for (int kb = NV - 1; kb >= 0; kb--) {{
+          float xk = kb < 32 ? __shfl_sync(FULL, y0 * id0, kb) : __shfl_sync(FULL, y1 * id1, kb - 32);
+          if (i0 < kb) y0 -= sL[TRI(kb, i0)] * xk;
+          if (i1 < kb) y1 -= sL[TRI(kb, i1)] * xk;
+          if (i0 == kb) y0 = xk;
+          if (i1 == kb) y1 = xk;
+        }}
+        x0 = y0;
+        x1 = y1;
+        capdone = 1;
+#if PROF
+        if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + 18] += 1;
+#endif
+        MARK(3);
+      }} else
+        refactor = 1;
+      __syncwarp();
+    }}
+    if (refactor) h0q = cq;  // (the refactorization below factors the current zones' H)
+  }}
+  if (UNI(refactor)) {{
+#elif UPD
   // H changes only with the rows entering / leaving the quadratic zone: few of them, rank-1 updates of the factor
   // (additions first), else (or when a downdate loses too much: r^2 <= UPD_EPS L_kk^2) assembly and factorization
   int refactor = first;
@@ -1160,7 +1316,11 @@ for (int it = 0; it <= opt_iterations; it++) {{
       if (lane == tt) x1 = xt[tt];
     __syncwarp();
     MARK(3);
-  }} else {{
+  }} else
+#if CAP
+  if (!capdone)
+#endif
+  {{
     // unchanged zones: the same H, reuse its factor
     x0 = i0 < NV ? sV[V_GRAD + i0] : 0.f;
     x1 = i1 < NV ? sV[V_GRAD + i1] : 0.f;
@@ -1510,7 +1670,9 @@ def _solve_cn(
     NTRI=nv * (nv + 1) // 2,
     NR=nr,
     RT=nr // 32,
-    UPD=int(_UPD >= 0 or _STALE > 0),
+    UPD=int((_UPD >= 0 or _STALE > 0) and _CAP <= 0),
+    CAP=int(_CAP > 0),
+    KCAP=max(_CAP, 1),
     STALE=_STALE,
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
     GJALIAS=int(
@@ -2022,6 +2184,7 @@ _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared 
 # experiment: -1 off, 0 refactor only when rows enter / leave the quadratic zone, k > 0 also rank-1 updates of the
 # factor for up to k such rows (slower: a rank-2 update costs about a refactorization)
 _UPD = int(os.environ.get("MJW_CN_UPD", "-1"))
+_CAP = int(os.environ.get("MJW_CN_CAP", "0"))  # experiment: capacitance directions for up to this many changed rows
 _STALE = int(os.environ.get("MJW_CN_STALE", "0"))  # experiment: keep the factor for up to this many changed rows
 _UPD_EPS = repr(float(os.environ.get("MJW_CN_UPD_EPS", "1e-2")))  # experiment: downdate precision floor
 _MSCAT = (
