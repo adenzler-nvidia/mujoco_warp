@@ -112,6 +112,13 @@ _SRC = r"""
 #define LOCALT @LOCALT@  // experiment (MJW_KIN_LOCALT): single hinge / slide bodies' local transforms up front
 #define PERSIST @PERSIST@
 #define PACK @PACK@
+#define SUM2 @SUM2@  // experiment (MJW_KIN_SUM2): subtree sums with 8-byte shared loads
+#if SUM2
+#define T6ADD(t, j) do { for (int k = 0; k < 6; k += 2) { \
+  const float2 x = *reinterpret_cast<const float2*>(&sh[O_FRC + 10 * (j) + k]); t[k] += x.x; t[k + 1] += x.y; } } while (0)
+#else
+#define T6ADD(t, j) do { for (int k = 0; k < 6; k++) t[k] += sh[O_FRC + 10 * (j) + k]; } while (0)
+#endif
 #define MONE @MONE@
 // L2HINT (bits: 1 cdof and subtree com for contact rows, 2 M, 4 geom positions): hand-offs read later this substep
 // stored with an L2 evict-last policy (kin_cn.l2hint: only while they fit the L2)
@@ -166,7 +173,7 @@ const int warp = threadIdx.x >> 5;
 __shared__ float qv[NV];  // (the velocity and force stages)
 #endif
 #if WITH_COM
-__shared__ float sh[NSH];
+__shared__ __align__(16) float sh[NSH];
 #if KPAD
 volatile __shared__ float kpad[KPAD];  // experiment (MJW_KIN_PAD): occupancy sensitivity
 #endif
@@ -529,7 +536,15 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     if (b != 0) {
       const int n = AT1(int, body_subtreenum, b);
       for (int j = b + 1; j < b + n; j++)
+#if SUM2  // (even offsets: 8-byte shared loads, the same sums in the same order)
+        for (int k = 0; k < 10; k += 2) {
+          const float2 x = *reinterpret_cast<const float2*>(&sh[O_CIN + 10 * j + k]);
+          crb[k] += x.x;
+          crb[k + 1] += x.y;
+        }
+#else
         for (int k = 0; k < 10; k++) crb[k] += sh[O_CIN + 10 * j + k];
+#endif
     }
     float* co = &AT(float, crb_out, w, b);
     for (int k = 0; k < 10; k++) {
@@ -636,14 +651,14 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     for (int b = lane + 1; b < NBODY; b += 32) {  // cfrc_int: subtree sums
       float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
-        for (int k = 0; k < 6; k++) t6[k] += sh[O_FRC + 10 * j + k];
+        T6ADD(t6, j);
       for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, b))[k] = t6[k];
     }
     if (lane == 0) {
       float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       for (int r = 1; r < NBODY; r += AT1(int, body_subtreenum, r))
         for (int j = r; j < r + AT1(int, body_subtreenum, r); j++)
-          for (int k = 0; k < 6; k++) t6[k] += sh[O_FRC + 10 * j + k];
+          T6ADD(t6, j);
       for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, 0))[k] = t6[k];
     }
 #endif
@@ -651,7 +666,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       const int b = AT1(int, dof_bodyid, d);
       float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
-        for (int k = 0; k < 6; k++) t6[k] += sh[O_FRC + 10 * j + k];
+        T6ADD(t6, j);
       const float* c = sh + O_CDOF + 6 * d;
       const float bias = c[0] * t6[0] + c[1] * t6[1] + c[2] * t6[2] + c[3] * t6[3] + c[4] * t6[4] + c[5] * t6[5];
       rbias[d >> 5] = bias;  // (the force stage's lane for dof d is this one)
@@ -1259,6 +1274,7 @@ def _kinematics_native(
     "LOCALT": int(os.environ.get("MJW_KIN_LOCALT", "1") == "1"),
     "PERSIST": int(persist),
     "PACK": pack,
+    "SUM2": int(os.environ.get("MJW_KIN_SUM2", "1") == "1" and o_frc % 2 == 0 and (3 + 4 + 3) * nbody % 2 == 0),
     "L2HINT": l2hint,
     "MONE": int(os.environ.get("MJW_KIN_MONE", "1") == "1"),
     "KPROF": int(os.environ.get("MJW_KIN_PROF", "0") == "1"),
