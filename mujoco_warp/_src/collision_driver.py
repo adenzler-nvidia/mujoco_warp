@@ -20,7 +20,10 @@ import warp as wp
 
 from mujoco_warp._src.collision_convex import convex_narrowphase
 from mujoco_warp._src.collision_core import CollisionContext
+from mujoco_warp._src.collision_core import contact_margin_gap
+from mujoco_warp._src.collision_core import contact_material_params
 from mujoco_warp._src.collision_core import create_collision_context
+from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import sap_binary_search
 from mujoco_warp._src.collision_core import sap_range
 from mujoco_warp._src.collision_flex import flex_collision
@@ -28,6 +31,7 @@ from mujoco_warp._src.collision_primitive import primitive_narrowphase
 from mujoco_warp._src.collision_sdf import sdf_narrowphase
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_tri_index
+from mujoco_warp._src.math import upper_trid_index
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import BroadphaseFilter
 from mujoco_warp._src.types import BroadphaseType
@@ -41,6 +45,7 @@ from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import mat23
 from mujoco_warp._src.types import mat63
+from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec6
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
@@ -1063,6 +1068,38 @@ def _bp_syncthreads(): ...
 def _bp_count(op: int, v: int) -> int: ...
 
 
+_BP_FUSED = __import__("os").environ.get("MJW_BP_FUSED", "1") == "1"  # experiment
+
+
+def fused_narrowphase(m: Model, d: Data):
+  """((types, funcs), lean) of the primitive collisions for the per-world broadphase to run, or None.
+
+  Only when every geom pair type the model can produce is a primitive collision (no convex / sdf narrowphase).
+  """
+  from mujoco_warp._src import collision_primitive  # noqa: PLC0415
+  from mujoco_warp._src import contact_cn  # noqa: PLC0415
+
+  if not _BP_FUSED or m.has_sdf_geom or m.callback.contactfilter or (m.opt.deterministic & DeterminismType.CONTACTS):
+    return None
+  table = MJ_COLLISION_TABLE
+  if m.opt.disableflags & DisableBit.NATIVECCD:
+    return None
+  counts = m.geom_pair_type_count
+  types, funcs = [], []
+  for t1 in GeomType:
+    for t2 in GeomType:
+      if t2.value < t1.value:
+        continue
+      idx = upper_trid_index(len(GeomType), t1.value, t2.value)
+      if max(t1.value, t2.value) >= len(GeomType) or idx >= len(counts) or not counts[idx]:
+        continue
+      if table.get((t1, t2)) != CollisionType.PRIMITIVE or (t1, t2) not in collision_primitive._PRIMITIVE_COLLISIONS:
+        return None
+      types.append((t1, t2))
+      funcs.append(collision_primitive._PRIMITIVE_COLLISIONS[(t1, t2)])
+  return (types, funcs), contact_cn.np_lean(m, d)
+
+
 def nxn_broadphase_world_supported(m: Model, d: Data, enable_sleep: bool) -> bool:
   return (
     _BP_WORLD
@@ -1085,8 +1122,14 @@ def _nxn_broadphase_world(
   ngeom_dataid: int,
   ngeom: int,
   npair: int,
+  fused_types: tuple = (),
+  fused_funcs: tuple = (),
+  lean: bool = False,
 ):
   """One warp per world: the sphere test (as _broadphase_filter's) from shared memory, then the full filter.
+
+  fused_types / fused_funcs (MJW_BP_FUSED): the kept pairs go straight to these primitive collisions (every pair type of
+  the model is one of them), no collision pair list and no narrowphase launch.
 
   Every pair gets the sphere test with the geom positions in shared memory; the survivors are compacted and
   get the full filter one per lane.
@@ -1206,6 +1249,158 @@ def _nxn_broadphase_world(
       return 1
     return 0
 
+  FUSED = len(fused_funcs) > 0
+  # (static values inside a wp.func do not reach the module hash: the fused collisions as one kernel-level static,
+  # else a cached module of other pair types would be loaded)
+  import zlib  # noqa: PLC0415
+
+  FUSED_SIG = zlib.crc32(repr(([(int(a), int(b)) for a, b in fused_types], [f.key for f in fused_funcs], lean)).encode())
+
+  @wp.func
+  def narrow(
+    geom_type: wp.array[int],
+    geom_condim: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_priority: wp.array[int],
+    geom_solmix: wp.array2d[float],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    geom_adhesion: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_polynum: wp.array[int],
+    mesh_polyadr: wp.array[int],
+    mesh_polynormal: wp.array[wp.vec3],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    pair_adhesion: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    naconmax_in: int,
+    geoms: wp.vec2i,
+    pairid: wp.vec2i,
+    worldid: int,
+    contact_dist_out: wp.array[float],
+    contact_pos_out: wp.array[wp.vec3],
+    contact_frame_out: wp.array[wp.mat33],
+    contact_includemargin_out: wp.array[float],
+    contact_friction_out: wp.array[vec5],
+    contact_solref_out: wp.array[wp.vec2],
+    contact_solreffriction_out: wp.array[wp.vec2],
+    contact_solimp_out: wp.array[vec5],
+    contact_dim_out: wp.array[int],
+    contact_geom_out: wp.array[wp.vec2i],
+    contact_efc_address_out: wp.array2d[int],
+    contact_worldid_out: wp.array[int],
+    contact_type_out: wp.array[int],
+    contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
+    nacon_out: wp.array[int],
+  ):
+    # (collision_primitive._primitive_narrowphase for one pair)
+    margin, gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, pairid[0], worldid)
+    condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+      geom_condim,
+      geom_priority,
+      geom_solmix,
+      geom_solref,
+      geom_solimp,
+      geom_friction,
+      geom_adhesion,
+      pair_dim,
+      pair_solref,
+      pair_solreffriction,
+      pair_solimp,
+      pair_adhesion,
+      pair_friction,
+      geoms,
+      pairid[0],
+      worldid,
+    )
+    geom1, geom2 = geom_collision_pair(
+      geom_type,
+      geom_dataid,
+      geom_size,
+      mesh_vertadr,
+      mesh_vertnum,
+      mesh_graphadr,
+      mesh_vert,
+      mesh_graph,
+      mesh_polynum,
+      mesh_polyadr,
+      mesh_polynormal,
+      mesh_polyvertadr,
+      mesh_polyvertnum,
+      mesh_polyvert,
+      mesh_polymapadr,
+      mesh_polymapnum,
+      mesh_polymap,
+      geom_xpos_in,
+      geom_xquat_in,
+      geoms,
+      worldid,
+    )
+    if wp.static(lean):  # (contact_cn.np_lean)
+      friction = vec5(0.0)
+      solref = wp.vec2(0.0)
+      solreffriction = wp.vec2(0.0)
+      solimp = vec5(0.0)
+      adhesion = float(0.0)
+    type1 = geom_type[geoms[0]]
+    type2 = geom_type[geoms[1]]
+    for i in range(wp.static(len(fused_funcs))):
+      if wp.static(fused_types[i][0]) == type1 and wp.static(fused_types[i][1]) == type2:
+        wp.static(fused_funcs[i])(
+          naconmax_in,
+          geom1,
+          geom2,
+          worldid,
+          margin,
+          gap,
+          condim,
+          friction,
+          solref,
+          solreffriction,
+          solimp,
+          adhesion,
+          geoms,
+          pairid,
+          contact_dist_out,
+          contact_pos_out,
+          contact_frame_out,
+          contact_includemargin_out,
+          contact_friction_out,
+          contact_solref_out,
+          contact_solreffriction_out,
+          contact_solimp_out,
+          contact_dim_out,
+          contact_geom_out,
+          contact_efc_address_out,
+          contact_worldid_out,
+          contact_type_out,
+          contact_geomcollisionid_out,
+          contact_adhesion_out,
+          nacon_out,
+        )
+
   @wp.kernel(module="unique", enable_backward=False, grid_stride=_NOGS_COL)
   def kernel(
     # Model:
@@ -1236,8 +1431,55 @@ def _nxn_broadphase_world(
     efc_jtdaj_nblock_out: wp.array[int],
     efc_nnz_out: wp.array[int],
     hcount_out: wp.array[int],
+    # Fused narrowphase:
+    geom_condim: wp.array[int],
+    geom_priority: wp.array[int],
+    geom_solmix: wp.array2d[float],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_adhesion: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_polynum: wp.array[int],
+    mesh_polyadr: wp.array[int],
+    mesh_polynormal: wp.array[wp.vec3],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_adhesion: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+    contact_dist_out: wp.array[float],
+    contact_pos_out: wp.array[wp.vec3],
+    contact_frame_out: wp.array[wp.mat33],
+    contact_includemargin_out: wp.array[float],
+    contact_friction_out: wp.array[vec5],
+    contact_solref_out: wp.array[wp.vec2],
+    contact_solreffriction_out: wp.array[wp.vec2],
+    contact_solimp_out: wp.array[vec5],
+    contact_dim_out: wp.array[int],
+    contact_geom_out: wp.array[wp.vec2i],
+    contact_efc_address_out: wp.array2d[int],
+    contact_worldid_out: wp.array[int],
+    contact_type_out: wp.array[int],
+    contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
+    nacon_out: wp.array[int],
   ):
     t = wp.tid()
+    if wp.static(FUSED_SIG) == -1:  # (never: the fused collisions in the module hash)
+      return
     worldid = t // wp.static(TPB)
     tl = t - wp.static(TPB) * worldid
     if tl == 0 and ne_out:  # (constraint._zero_constraint_counts of this step's make_constraint)
@@ -1325,19 +1567,83 @@ def _nxn_broadphase_world(
           worldid,
         )
       if keep or pairid[1] >= 0:
-        _add_geom_pair(
-          naconmax_in,
-          geom1,
-          geom2,
-          type1,
-          type2,
-          worldid,
-          pairid,
-          ncollision_out,
-          collision_pair_out,
-          collision_pairid_out,
-          collision_worldid_out,
-        )
+        if wp.static(FUSED):
+          wp.atomic_add(ncollision_out, 0, 1)  # kernel_analyzer: ignore[atomic]  (the broadphase overflow test)
+          gp = wp.vec2i(geom1, geom2)
+          if type1 > type2:
+            gp = wp.vec2i(geom2, geom1)
+          narrow(
+            geom_type,
+            geom_condim,
+            geom_dataid,
+            geom_priority,
+            geom_solmix,
+            geom_solref,
+            geom_solimp,
+            geom_size,
+            geom_friction,
+            geom_margin,
+            geom_gap,
+            geom_adhesion,
+            mesh_vertadr,
+            mesh_vertnum,
+            mesh_graphadr,
+            mesh_vert,
+            mesh_graph,
+            mesh_polynum,
+            mesh_polyadr,
+            mesh_polynormal,
+            mesh_polyvertadr,
+            mesh_polyvertnum,
+            mesh_polyvert,
+            mesh_polymapadr,
+            mesh_polymapnum,
+            mesh_polymap,
+            pair_dim,
+            pair_solref,
+            pair_solreffriction,
+            pair_solimp,
+            pair_margin,
+            pair_gap,
+            pair_adhesion,
+            pair_friction,
+            geom_xpos_in,
+            geom_xquat_in,
+            naconmax_in,
+            gp,
+            pairid,
+            worldid,
+            contact_dist_out,
+            contact_pos_out,
+            contact_frame_out,
+            contact_includemargin_out,
+            contact_friction_out,
+            contact_solref_out,
+            contact_solreffriction_out,
+            contact_solimp_out,
+            contact_dim_out,
+            contact_geom_out,
+            contact_efc_address_out,
+            contact_worldid_out,
+            contact_type_out,
+            contact_geomcollisionid_out,
+            contact_adhesion_out,
+            nacon_out,
+          )
+        else:
+          _add_geom_pair(
+            naconmax_in,
+            geom1,
+            geom2,
+            type1,
+            type2,
+            worldid,
+            pairid,
+            ncollision_out,
+            collision_pair_out,
+            collision_pairid_out,
+            collision_worldid_out,
+          )
 
   return kernel
 
@@ -1468,6 +1774,11 @@ def nxn_broadphase(
   zero = getattr(d, "_bp_zero", None)
 
   def _launch_world():
+    fused = fused_narrowphase(m, d) if not incremental else None  # ((types, funcs), lean) or None
+    d._bp_fused = fused is not None
+    ft, ff, lean = ((), (), False) if fused is None else (tuple(fused[0][0]), tuple(fused[0][1]), fused[1])
+    if fused is not None:
+      d._np_lean = lean
     wp.launch(
       _nxn_broadphase_world(
         m.opt.broadphase_filter,
@@ -1480,6 +1791,9 @@ def nxn_broadphase(
         m.geom_dataid.shape[0],
         m.ngeom,
         m.nxn_geom_pair_filtered.shape[0],
+        ft,
+        ff,
+        lean,
       ),
       dim=_BP_WORLD_TPB * d.nworld,
       block_dim=_BP_WORLD_TPB,
@@ -1504,7 +1818,57 @@ def nxn_broadphase(
         ctx.collision_pairid,
         ctx.collision_worldid,
       ]
-      + list(zero or (None,) * 7),
+      + list(zero or (None,) * 7)
+      + (
+        [
+          m.geom_condim,
+          m.geom_priority,
+          m.geom_solmix,
+          m.geom_solref,
+          m.geom_solimp,
+          m.geom_size,
+          m.geom_friction,
+          m.geom_adhesion,
+          m.mesh_vertadr,
+          m.mesh_vertnum,
+          m.mesh_graphadr,
+          m.mesh_vert,
+          m.mesh_graph,
+          m.mesh_polynum,
+          m.mesh_polyadr,
+          m.mesh_polynormal,
+          m.mesh_polyvertadr,
+          m.mesh_polyvertnum,
+          m.mesh_polyvert,
+          m.mesh_polymapadr,
+          m.mesh_polymapnum,
+          m.mesh_polymap,
+          m.pair_dim,
+          m.pair_solref,
+          m.pair_solreffriction,
+          m.pair_solimp,
+          m.pair_adhesion,
+          m.pair_friction,
+          d.contact.dist,
+          d.contact.pos,
+          d.contact.frame,
+          d.contact.includemargin,
+          None if lean else d.contact.friction,
+          None if lean else d.contact.solref,
+          None if lean else d.contact.solreffriction,
+          None if lean else d.contact.solimp,
+          d.contact.dim,
+          d.contact.geom,
+          None if lean else d.contact.efc_address,
+          d.contact.worldid,
+          d.contact.type,
+          None if lean else d.contact.geomcollisionid,
+          None if lean else d.contact.adhesion,
+          d.nacon,
+        ]
+        if fused is not None
+        else [None] * 44
+      ),
     )
     d._counts_zeroed = zero is not None
 
@@ -1573,8 +1937,11 @@ def _narrowphase(m: Model, d: Data, ctx: CollisionContext):
 
   # TODO(team): we should reject far-away contacts in the narrowphase instead of constraint
   #             partitioning because we can move some pressure of the atomics
-  convex_narrowphase(m, d, ctx, convex_pairs)
-  primitive_narrowphase(m, d, ctx, primitive_pairs)
+  if getattr(d, "_bp_fused", False):  # (the per-world broadphase ran the primitive collisions: fused_narrowphase)
+    d._bp_fused = False
+  else:
+    convex_narrowphase(m, d, ctx, convex_pairs)
+    primitive_narrowphase(m, d, ctx, primitive_pairs)
 
   if m.has_sdf_geom:
     sdf_narrowphase(m, d, ctx)
