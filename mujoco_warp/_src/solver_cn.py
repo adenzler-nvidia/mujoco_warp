@@ -87,6 +87,7 @@ _SRC = r"""
 #define RT {RT}
 #define SPAD {SPAD}
 #define JVG {JVG}
+#define JV4 {JV4}
 #define JVL {JVL}
 #define STALE {STALE}
 #define SPARSEM {SPARSEM}
@@ -491,6 +492,38 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
       if (nr > 2) sJv[r0 + 2] = un + u2;
       if (nr > 3) sJv[r0 + 3] = un - u2;
     }}
+  }}
+#elif JV4 && HK % 4 == 0
+  // lane per contact (one pass, every load in flight), the record's frame rows as float4 (records: 16-byte aligned,
+  // zeros past the support up to the sector, contact_cn PADJ)
+  for (int c = lane; c < ncw; c += 32) {{
+    const float4 m = META(c);
+    unsigned long long mk = MASK(c);
+    const float4* J4 = reinterpret_cast<const float4*>(HJ + 3 * c * HK);
+    const int nq = (__popcll(mk) + 3) >> 2;
+    float un = 0.f, u1 = 0.f, u2 = 0.f;
+#pragma unroll
+    for (int q = 0; q < HK / 4; q++) {{
+      if (q < nq) {{
+        const float4 a = J4[q], b = J4[HK / 4 + q], e = J4[HK / 2 + q];
+        float v[4];
+#pragma unroll
+        for (int t = 0; t < 4; t++) {{
+          v[t] = mk ? sV[off + __ffsll(mk) - 1] : 0.f;
+          mk &= mk - 1;
+        }}
+        un += a.x * v[0] + a.y * v[1] + a.z * v[2] + a.w * v[3];
+        u1 += b.x * v[0] + b.y * v[1] + b.z * v[2] + b.w * v[3];
+        u2 += e.x * v[0] + e.y * v[1] + e.z * v[2] + e.w * v[3];
+      }}
+    }}
+    int r0 = (int)m.x, nr = (int)m.y;
+    u1 *= m.z;
+    u2 *= m.w;
+    sJv[r0] = un + u1;
+    if (nr > 1) sJv[r0 + 1] = un - u1;
+    if (nr > 2) sJv[r0 + 2] = un + u2;
+    if (nr > 3) sJv[r0 + 3] = un - u2;
   }}
 #else
   for (int c = lane; c < ncw; c += 32) {{
@@ -1425,6 +1458,7 @@ def _solve_cn(
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
     JVG=int(__import__("os").environ.get("MJW_CN_JVG", "0") == "1"),  # (slower: the solve is latency- and register-bound)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
+    JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
     SPARSEM=int(sparsem),
     LEANOUT=int(leanout),
     NMS=max(4, (nm + 3) // 4 * 4),
