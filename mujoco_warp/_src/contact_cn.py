@@ -138,6 +138,8 @@ def _native_solve_follows(m: types.Model, d: types.Data) -> bool:
 _SRC = r"""
 #define NL {NL}
 #define PADJ {PADJ}
+#define NTHBIT {NTHBIT}
+#define CDOF2 {CDOF2}
 #define NPLEAN {NPLEAN}
 #define MINMU {MINMU}f
 #define LEANREC {LEANREC}
@@ -274,17 +276,35 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   const float* c1 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body1));
   const float* c2 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body2));
   float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+#if NTHBIT  // (the kc-th dof of the chain mask directly, no bit walks)
+  auto nth = [](unsigned long long mk, int n) {{
+    const unsigned lo = (unsigned)mk;
+    const int pl = __popc(lo);
+    return n < pl ? (int)__fns(lo, 0, n + 1) : 32 + (int)__fns((unsigned)(mk >> 32), 0, n - pl + 1);
+  }};
+#else
   unsigned long long rest = smask;
   for (int q = 0; q < lane && rest; q++) rest &= rest - 1;  // this lane's first entry
+#endif
   // (PADJ: a record's frame rows in full, zeros past the support, each sector by one store: no partial sectors)
   const int kmax = (PADJ && hs >= 0) ? HK : rownnz;
   for (int kc = lane; kc < kmax; kc += NL) {{  // kc: ascending index, nnz: the (descending) sparse order
     float j0 = 0.f, j1 = 0.f, j2 = 0.f;
     if (kc < rownnz) {{
       const int nnz = rownnz - 1 - kc;
+#if NTHBIT
+      const int dof = nth(smask, kc);
+#else
       const int dof = __ffsll((long long)rest) - 1;
       for (int q = 0; q < NL && rest; q++) rest &= rest - 1;
+#endif
+#if CDOF2  // (a cdof row: 24 bytes, 8-byte aligned)
+      const float2* cd2 = reinterpret_cast<const float2*>(&A2(float, cdof_in, w, dof));
+      const float2 ca = cd2[0], cb = cd2[1], cc = cd2[2];
+      const float cd[6] = {{ca.x, ca.y, cb.x, cb.y, cc.x, cc.y}};
+#else
       const float* cd = &A2(float, cdof_in, w, dof);  // (angular, linear)
+#endif
       const bool on2 = (bm2 >> dof) & 1ull;
       const float* c = on2 ? c2 : c1;
       const float o0 = P[0] - c[0], o1 = P[1] - c[1], o2 = P[2] - c[2];
@@ -412,6 +432,8 @@ def _contact_rows_native(
     HK=hk,
     NL=nl,
     PADJ=int(os.environ.get("MJW_CF_PADJ", "1") == "1"),
+    NTHBIT=int(os.environ.get("MJW_CF_NTHBIT", "1") == "1"),
+    CDOF2=int(os.environ.get("MJW_CF_CDOF2", "1") == "1"),
     NPLEAN=int(nplean),
     MINMU=repr(float(types.MJ_MINMU)),
     LEANREC=int(leanrec),
