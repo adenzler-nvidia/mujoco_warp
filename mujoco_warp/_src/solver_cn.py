@@ -799,77 +799,88 @@ for (int it = 0; it <= opt_iterations; it++) {{
         }}
       }}
       CSUB(20);
-      // L0^-1 [g u_1 .. u_nq]: independent chains per column step
-#pragma unroll 1
-      for (int k = 0; k < NV; k++) {{
-        const float l0 = (i0 > k && i0 < NV) ? sL[TRI(i0, k)] : 0.f;
-        const float l1 = (i1 > k && i1 < NV) ? sL[TRI(i1, k)] : 0.f;
-#pragma unroll
-        for (int j = 0; j <= KCAP; j++)
-          if (j <= nq) {{
-            const float xk = k < 32 ? __shfl_sync(FULL, cx0[j] * id0, k) : __shfl_sync(FULL, cx1[j] * id1, k - 32);
-            cx0[j] = i0 == k ? xk : cx0[j] - l0 * xk;
-            cx1[j] = i1 == k ? xk : cx1[j] - l1 * xk;
-          }}
-      }}
-      CSUB(21);
-      // capacitance S = diag(s) + V'V and V'y (lane 0, scratch sbx), solved on lane 0
-#pragma unroll
-      for (int a = 1; a <= KCAP; a++)
-        if (a <= nq) {{
-          const float pc = wsum(cx0[a] * cx0[0] + cx1[a] * cx1[0]);
-          if (lane == 0) sbx[KCAP * KCAP + a - 1] = pc;
-#pragma unroll
-          for (int b = 1; b <= a; b++) {{
-            const float pv = wsum(cx0[a] * cx0[b] + cx1[a] * cx1[b]) + (a == b ? sg[a] : 0.f);
-            if (lane == 0) {{
-              sbx[(a - 1) * KCAP + b - 1] = pv;
-              sbx[(b - 1) * KCAP + a - 1] = pv;
-            }}
-          }}
-        }}
-      __syncwarp();
+      // per count NQ (compile time: no branches between the right-hand sides, their chains interleave):
+      // L0^-1 [g u_1 .. u_NQ] (unused columns zero), the capacitance S = diag(s) + V'V (unused: identity) and
+      // V'y on every lane, S t = V'y by LDL' in registers, y - V t
+#define CAPSOLVE(NQ) do {{ \
+  _Pragma("unroll 1") for (int k = 0; k < (NV < 32 ? NV : 32); k++) {{ \
+    const float l0 = (i0 > k && i0 < NV) ? sL[TRI(i0, k)] : 0.f; \
+    const float l1 = i1 < NV ? sL[TRI(i1, k)] : 0.f; \
+    _Pragma("unroll") for (int j = 0; j <= (NQ); j++) {{ \
+      const float xk = __shfl_sync(FULL, cx0[j] * id0, k); \
+      cx0[j] = i0 == k ? xk : cx0[j] - l0 * xk; \
+      cx1[j] -= l1 * xk; \
+    }} \
+  }} \
+  _Pragma("unroll 1") for (int k = 32; k < NV; k++) {{ \
+    const float l1 = (i1 > k && i1 < NV) ? sL[TRI(i1, k)] : 0.f; \
+    _Pragma("unroll") for (int j = 0; j <= (NQ); j++) {{ \
+      const float xk = __shfl_sync(FULL, cx1[j] * id1, k - 32); \
+      cx1[j] = i1 == k ? xk : cx1[j] - l1 * xk; \
+    }} \
+  }} \
+  CSUB(21); \
+  y0 = cx0[0]; \
+  y1 = cx1[0]; \
+  float Sm[(NQ) * ((NQ) + 1) / 2], cv[NQ]; \
+  _Pragma("unroll") for (int a = 0; a < (NQ); a++) {{ \
+    cv[a] = wsum(cx0[a + 1] * cx0[0] + cx1[a + 1] * cx1[0]); \
+    _Pragma("unroll") for (int b = 0; b <= a; b++) \
+      Sm[TRI(a, b)] = wsum(cx0[a + 1] * cx0[b + 1] + cx1[a + 1] * cx1[b + 1]) + (a == b ? sg[a + 1] : 0.f); \
+  }} \
+  _Pragma("unroll") for (int q = 0; q < (NQ); q++) {{ \
+    const float piv = Sm[TRI(q, q)]; \
+    bad |= !(fabsf(piv) > CAPMIN); \
+    const float ip = 1.f / piv; \
+    _Pragma("unroll") for (int a = q + 1; a < (NQ); a++) {{ \
+      const float f = Sm[TRI(a, q)] * ip; \
+      _Pragma("unroll") for (int b = q + 1; b <= a; b++) Sm[TRI(a, b)] -= f * Sm[TRI(b, q)]; \
+      cv[a] -= f * cv[q]; \
+    }} \
+    _Pragma("unroll") for (int a = q + 1; a < (NQ); a++) Sm[TRI(a, q)] *= ip; \
+    cv[q] *= ip; \
+  }} \
+  _Pragma("unroll") for (int qb2 = 0; qb2 < (NQ); qb2++) {{ \
+    const int q = (NQ) - 1 - qb2; \
+    _Pragma("unroll") for (int a = q + 1; a < (NQ); a++) cv[q] -= Sm[TRI(a, q)] * cv[a]; \
+  }} \
+  _Pragma("unroll") for (int j = 0; j < (NQ); j++) {{ \
+    y0 -= cx0[j + 1] * cv[j]; \
+    y1 -= cx1[j + 1] * cv[j]; \
+  }} \
+}} while (0)
       int bad = 0;
-      if (lane == 0) {{
-        float* S = sbx;
-        float* c = sbx + KCAP * KCAP;
-        for (int p = 0; p < nq && !bad; p++) {{
-          const float piv = S[p * KCAP + p];
-          if (!(fabsf(piv) > CAPMIN)) {{ bad = 1; break; }}
-          const float ip = 1.f / piv;
-          for (int a = p + 1; a < nq; a++) {{
-            const float f = S[a * KCAP + p] * ip;
-            for (int b = p + 1; b < nq; b++) S[a * KCAP + b] -= f * S[p * KCAP + b];
-            c[a] -= f * c[p];
-          }}
-        }}
-        if (!bad)
-          for (int p = nq - 1; p >= 0; p--) {{
-            float v = c[p];
-            for (int b = p + 1; b < nq; b++) v -= S[p * KCAP + b] * c[b];
-            c[p] = v / S[p * KCAP + p];
-          }}
-      }}
-      bad = __shfl_sync(FULL, bad, 0);
-      __syncwarp();
+      float y0, y1;
+#pragma unroll
+      for (int j = 1; j <= KCAP; j++)
+        if (j > nq) sg[j] = 1.f;
+      if (nq <= 1) CAPSOLVE(1);
+#if KCAP >= 2
+      else if (nq <= 2) CAPSOLVE(2);
+#endif
+#if KCAP > 4
+      else if (nq <= 4) CAPSOLVE(4);
+#endif
+#if KCAP > 2
+      else CAPSOLVE(KCAP);
+#endif
+#undef CAPSOLVE
+      bad = __any_sync(FULL, bad);
       CSUB(22);
 #undef CSUB
       if (!bad) {{
-        float y0 = cx0[0], y1 = cx1[0];
-#pragma unroll
-        for (int j = 1; j <= KCAP; j++)
-          if (j <= nq) {{
-            const float tj = sbx[KCAP * KCAP + j - 1];
-            y0 -= cx0[j] * tj;
-            y1 -= cx1[j] * tj;
-          }}
         MARK(2);
-        for (int kb = NV - 1; kb >= 0; kb--) {{
-          float xk = kb < 32 ? __shfl_sync(FULL, y0 * id0, kb) : __shfl_sync(FULL, y1 * id1, kb - 32);
-          if (i0 < kb) y0 -= sL[TRI(kb, i0)] * xk;
-          if (i1 < kb) y1 -= sL[TRI(kb, i1)] * xk;
-          if (i0 == kb) y0 = xk;
+        // L0^-T: the tail rows' columns, then the head's
+        for (int kb = NV - 1; kb >= 32; kb--) {{
+          const float xk = __shfl_sync(FULL, y1 * id1, kb - 32);
           if (i1 == kb) y1 = xk;
+          else if (i1 < kb) y1 -= sL[TRI(kb, i1)] * xk;
+          y0 -= sL[TRI(kb, i0)] * xk;
+        }}
+        for (int kb = (NV < 32 ? NV : 32) - 1; kb >= 0; kb--) {{
+          const float xk = __shfl_sync(FULL, y0 * id0, kb);
+          if (lane == kb) y0 = xk;
+          else if (lane < kb) y0 -= sL[TRI(kb, lane)] * xk;
         }}
         x0 = y0;
         x1 = y1;
