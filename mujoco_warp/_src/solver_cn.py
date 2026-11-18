@@ -88,6 +88,7 @@ _SRC = r"""
 #define SPAD {SPAD}
 #define GJALIAS {GJALIAS}
 #define JVG {JVG}
+#define MV2 {MV2}
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
 #define FSEG {FSEG}
@@ -437,6 +438,20 @@ auto matvec = [&](int off, int out) {{  // row i: its ancestor chain, then colum
     for (int t = 0; t < nz; t++) s0 += sM[ra + t] * v[msp_in.data[NV + ra + t]];
     for (int k = i + 1; k < i + sb; k++) s1 += sM[(msp_in.data[k] & 4095) + nz - 1] * v[k];
     sV[out + i] = s0 + s1;
+  }}
+}};
+#elif MV2 && NV > 32 && NV <= 64  // rows < 32 one per lane; the NT tail rows split over the lanes by column, warp sums
+auto matvec = [&](int off, int out) {{
+  float s = 0.f;
+  for (int j = 0; j < NV; j++) s += sM[j <= lane ? TRI(lane, j) : TRI(j, lane)] * sV[off + j];
+  sV[out + lane] = s;
+#pragma unroll
+  for (int t = 0; t < NT; t++) {{
+    const int r = 32 + t;
+    float p = sM[TRI(r, lane)] * sV[off + lane];
+    if (lane + 32 < NV) p += sM[lane + 32 <= r ? TRI(r, lane + 32) : TRI(lane + 32, r)] * sV[off + lane + 32];
+    p = wsum(p);
+    if (lane == 0) sV[out + r] = p;
   }}
 }};
 #elif !(INITOPT & 1)
@@ -1505,6 +1520,7 @@ def _solve_cn(
     FSHFL=int(_FSHFL),
     FSHRINK=int(_FSHRINK),
     FSEG=_FSEG,  # (slower: the solve is latency- and register-bound)
+    MV2=int(__import__("os").environ.get("MJW_CN_MV2", "1") == "1"),
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
     SPARSEM=int(sparsem),
