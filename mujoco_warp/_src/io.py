@@ -1833,6 +1833,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
               break
           word |= (x if x > 0 else 255) << (8 * s_)
         anc[b_] = word
+  # (kin_cn PPJ: every body's pose a single local transform: no joint, one free joint, or one hinge / slide)
+  m._kin_ppj_ok = bool(
+    m._kin_vpj
+    and all(
+      mjm.body_jntnum[b_] == 0 or (mjm.body_jntnum[b_] == 1 and mjm.jnt_type[mjm.body_jntadr[b_]] in (0, 2, 3))
+      for b_ in range(1, mjm.nbody)
+    )
+  )
   aux = [anc.astype(np.uint32).view(np.int32)]
   if m._kin_ssched is not None:
     aux.append(m._kin_ssched)

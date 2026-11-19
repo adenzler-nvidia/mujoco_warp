@@ -141,6 +141,7 @@ _SRC = r"""
 // stored with an L2 evict-last policy (kin_cn.l2hint: only while they fit the L2)
 #define L2HINT @L2HINT@
 #define RS @RS@  // experiment (MJW_KIN_RS): subtree sums by doubling in RS levels (lane = body), 0: loops
+#define PPJ @PPJ@  // experiment (MJW_KIN_PPJ): poses by pointer jumping in PPJ steps (lane = body)
 #define VPJ @VPJ@  // experiment (MJW_KIN_VPJ): cvel / cacc by pointer jumping in VPJ steps (lane = body)
 #define SSK @SSK@  // experiment (MJW_KIN_SSK): crb by a static schedule of SSK ops per lane
 #define STK(bit, p, v) do { if (L2HINT & (bit)) { unsigned long long _pol; \
@@ -330,6 +331,60 @@ for (int kk = 0; kk < NBK; kk++) {
 }
 
 KMARK(1);
+#if PPJ
+{  // poses by pointer jumping: lane b composes its local transform with the windows above it (io m._kin_aux)
+  const int b = lane;
+  const bool live = o_lev[0] > 0;
+  float q[4] = {1.f, 0.f, 0.f, 0.f}, p[3] = {0.f, 0.f, 0.f};
+  if (live) {
+    if (o_kind[0] == 1) {
+      st3(p, o_qp[0]);
+      st4(q, o_q[0]);
+      qnorm(q);
+    } else {
+      st3(p, o_pos[0]);
+      st4(q, o_quat[0]);
+    }
+  }
+  const unsigned anc = live ? (unsigned)ssched.data[b] : 0xffffffffu;
+#pragma unroll
+  for (int st = 0; st < PPJ; st++) {
+    const int src = (anc >> (8 * st)) & 255;
+    float qs[4], ps[3];
+    for (int t = 0; t < 4; t++) qs[t] = __shfl_sync(FULL, q[t], src & 31);
+    for (int t = 0; t < 3; t++) ps[t] = __shfl_sync(FULL, p[t], src & 31);
+    if (src != 255) {
+      float r[3], qn[4];
+      rot(qs, p, r);
+      p[0] = ps[0] + r[0]; p[1] = ps[1] + r[1]; p[2] = ps[2] + r[2];
+      qmul(qs, q, qn);
+      st4(q, qn);
+    }
+  }
+  qnorm(q);
+  if (live) {
+    st3(sP + 3 * b, p);
+    st4(sQ + 4 * b, q);
+    if (!(SKIP & 32)) {
+      st3(&AT(float, xpos_out, w, b), p);
+      st4(&AT(float, xquat_out, w, b), q);
+    }
+    if (o_kind[0] == 1) {
+      const int ja = o_jntadr[0];
+#if !LEAN
+      st3(&AT(float, xanchor_out, w, ja), p);
+      st3(&AT(float, xaxis_out, w, ja), o_jaxis[0]);
+#endif
+#if WITH_COM
+      st3(sh + O_XANC + 3 * ja, p);
+      st3(sh + O_XAX + 3 * ja, o_jaxis[0]);
+#endif
+    }
+  }
+  __syncwarp();
+}
+if (0)
+#endif
 for (int lev = 1; lev < nlevel; lev++) {
 #pragma unroll
   for (int kk = 0; kk < NBK; kk++) {
@@ -1458,6 +1513,7 @@ def _kinematics_native(
   l2hint: int = 0,
   ssk: int = 0,
   vpj: int = 0,
+  ppj: int = 0,
   layout: tuple = (),
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
@@ -1507,6 +1563,7 @@ def _kinematics_native(
     "L2HINT": l2hint,
     "SSK": ssk if (3 + 4 + 3) * nbody % 2 == 0 else 0,
     "VPJ": vpj if (nbody <= 32 and vel and not vwrite) else 0,
+    "PPJ": ppj if (nbody <= 32 and os.environ.get("MJW_KIN_LOCALT", "1") == "1") else 0,
     "RS": max(1, (nbody - 1).bit_length()) if (_RS and 1 < nbody <= 32 and with_com and geom_mode != 1) else 0,
     "COMPACT2": int(compact2),
     "O_QV": o_qv,
@@ -2014,6 +2071,14 @@ def ssk_of(m) -> int:
 
 
 _VPJ = os.environ.get("MJW_KIN_VPJ", "1") == "1"  # experiment
+
+
+def ppj_of(m) -> int:
+  """kin_cn PPJ: pointer-jumping steps of the pose stage (io m._kin_vpj, m._kin_ppj_ok), 0: the level loop."""
+  return getattr(m, "_kin_vpj", 0) if (_PPJ and getattr(m, "_kin_ppj_ok", False)) else 0
+
+
+_PPJ = os.environ.get("MJW_KIN_PPJ", "1") == "1"  # experiment
 
 
 def vpj_of(m) -> int:
