@@ -32,7 +32,8 @@ _NL = int(os.environ.get("MJW_CF_NL", "8"))
 _BAKE = os.environ.get("MJW_CF_BAKE", "1") == "1"  # experiment
 _LEANREC = os.environ.get("MJW_CF_LEANREC", "1") == "1"
 _NP_LEAN = os.environ.get("MJW_NP_LEAN", "1") == "1"
-_PREC = os.environ.get("MJW_CF_PREC", "1") == "1"  # experiment: static pair records (io m._contact_prec)
+_PREC = os.environ.get("MJW_CF_PREC", "1") == "1"
+_HOIST = os.environ.get("MJW_CF_HOIST", "1") == "1"  # experiment  # experiment: static pair records (io m._contact_prec)
 
 
 def np_lean(m: types.Model, d: types.Data) -> bool:
@@ -143,7 +144,7 @@ _SRC = r"""
 #define CDOF2 {CDOF2}
 #define NPLEAN {NPLEAN}
 #define PREC {PREC}
-#define FAKEATOM {FAKEATOM}
+#define ATOM2 {ATOM2}
 #define MINMU {MINMU}f
 #define LEANREC {LEANREC}
 #define NLB {NLB}
@@ -244,8 +245,21 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
 
   // storage, rows, record slot (constraint._reserve_efc_nnz; no jtdaj: the fused solvers do not read it)
   int rowadr = 0, base = 0, hs = -1;
-#if FAKEATOM  // (timing experiment only: no reservations, wrong results)
-  if (lane == 0) {{ rowadr = 0; base = (conid * 4) % max(njmax - 8, 1); hs = conid % hncs; }}
+  bool nnz_bad = false;
+#if ATOM2  // (storage and rows reserved at once, lanes 0 and 1; storage overflow leaves the rows inert)
+  {{
+    const int nr0 = min(ndim, njmax - nefc_out.data[w]);
+    int v = 0;
+    if (lane == 0 && nr0 > 0) v = atomicAdd(&efc_nnz_out.data[w], nr0 * rownnz);
+    if (lane == 1) v = atomicAdd(&nefc_out.data[w], ndim);
+    rowadr = __shfl_sync(gm, v, 0, NL);
+    base = __shfl_sync(gm, v, 1, NL);
+    nnz_bad = nr0 > 0 && rowadr + nr0 * rownnz > njmax_nnz;
+    if (lane == 0 && !nnz_bad && base < njmax) {{
+      hs = atomicAdd(&hcount_out.data[w], 1);
+      if (hs >= hncs || rownnz > HK) hs = -1;
+    }}
+  }}
   if (0) {{
 #else
   if (lane == 0) {{
@@ -266,6 +280,20 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   rowadr = __shfl_sync(gm, rowadr, 0, NL);
   base = __shfl_sync(gm, base, 0, NL);
   hs = __shfl_sync(gm, hs, 0, NL);
+  if (nnz_bad) {{  // (ATOM2: rows taken without J storage: inert, no contact address)
+    const int nb_ = min(ndim, njmax - base);
+    for (int dim = lane; dim < efc_address_out.shape[1]; dim += NL) A2(int, efc_address_out, conid, dim) = -1;
+    for (int dim = lane; dim < nb_; dim += NL) {{
+      A2(int, J_rowadr_out, w, base + dim) = 0;
+      A2(int, J_rownnz_out, w, base + dim) = 0;
+      A2(float, D_out, w, base + dim) = 0.f;
+      A2(float, aref_out, w, base + dim) = 0.f;
+      A2(int, type_out, w, base + dim) = T_PYR;
+      A2(int, id_out, w, base + dim) = conid;
+      A2(float, frictionloss_out, w, base + dim) = 0.f;
+    }}
+    continue;
+  }}
   if (rowadr < 0) {{
     for (int dim = lane; dim < ndim; dim += NL) A2(int, efc_address_out, conid, dim) = -1;
     continue;
@@ -452,6 +480,43 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
 """
 
 
+def _hoist(src: str) -> str:
+  """The rows' parameters and the contact's geometry loads ahead of the reservations (in flight during the atomics)."""
+  a = src.index("  // rows (constraint._efc_row")
+  b = src.index("  for (int dimid = lane; dimid < nrow; dimid += NL) {{", a)
+  rows = src[a:b]
+  src = src[:a] + src[b:]
+  pre = (
+    rows
+    + """  float P[3], F[9], c1[3], c2[3];
+  {{
+    const float* P_ = &A1(float, pos_in, conid);
+    const float* F_ = &A2(float, frame_in, conid, 0);
+#if PREC
+    const float* c1_ = &A2(float, subtree_com_in, w, rb_.x);
+    const float* c2_ = &A2(float, subtree_com_in, w, rb_.y);
+#else
+    const float* c1_ = &A2(float, subtree_com_in, w, A1(int, body_rootid, body1));
+    const float* c2_ = &A2(float, subtree_com_in, w, A1(int, body_rootid, body2));
+#endif
+    for (int q = 0; q < 3; q++) {{ P[q] = P_[q]; c1[q] = c1_[q]; c2[q] = c2_[q]; }}
+    for (int q = 0; q < 9; q++) F[q] = F_[q];
+  }}
+"""
+  )
+  k = src.index("  // storage, rows, record slot")
+  src = src[:k] + pre + src[k:]
+  for old in (
+    "  const float* P = &A1(float, pos_in, conid);\n",
+    "  const float* F = &A2(float, frame_in, conid, 0);\n",
+  ):
+    assert src.count(old) == 1, old
+    src = src.replace(old, "")
+  i = src.index("#if PREC\n  const float* c1 = &A2(float, subtree_com_in, w, rb_.x);")
+  j = src.index("#endif\n", i) + len("#endif\n")
+  return src[:i] + src[j:]
+
+
 @cache_kernel
 def _contact_rows_native(
   hk: int,
@@ -462,7 +527,8 @@ def _contact_rows_native(
   layout: tuple = (),
   prec_on: bool = False,
 ):
-  src = _SRC.format(
+  src = _hoist(_SRC) if _HOIST else _SRC
+  src = src.format(
     HK=hk,
     NL=nl,
     PADJ=int(os.environ.get("MJW_CF_PADJ", "1") == "1"),
@@ -470,7 +536,7 @@ def _contact_rows_native(
     CDOF2=int(os.environ.get("MJW_CF_CDOF2", "1") == "1"),
     NPLEAN=int(nplean),
     PREC=int(prec_on),
-    FAKEATOM=int(os.environ.get("MJW_CF_FAKEATOM", "0") == "1"),
+    ATOM2=int(os.environ.get("MJW_CF_ATOM2", "1") == "1"),
     MINMU=repr(float(types.MJ_MINMU)),
     LEANREC=int(leanrec),
     NLB=nl.bit_length() - 1,
