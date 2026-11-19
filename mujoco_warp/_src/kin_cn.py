@@ -1857,7 +1857,7 @@ def _kinematics_native(
   return kernel
 
 
-_SSK = os.environ.get("MJW_KIN_SSK", "1") == "1"  # experiment
+_SSK = os.environ.get("MJW_KIN_SSK", "0") == "1"  # experiment (slower: per-op table loads and shared stores)
 
 
 def ssk_of(m) -> int:
