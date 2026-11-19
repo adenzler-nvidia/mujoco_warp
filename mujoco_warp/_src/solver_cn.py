@@ -94,6 +94,11 @@ _SRC = r"""
 #define FSEG {FSEG}
 #define FPAIR {FPAIR}
 #define HSETG {HSETG}
+#define XINV {XINV}  // experiment (MJW_CN_XINV): an explicit inverse instead of the Cholesky factor
+#define XCW 36
+#if XINV
+static_assert(NV > 32 && NV <= XCW, "XINV: 32 < nv <= 36");
+#endif
 #define JV4 {JV4}
 #define JVL {JVL}
 #define STALE {STALE}
@@ -103,6 +108,9 @@ _SRC = r"""
 #define CAP {CAP}  // experiment (MJW_CN_CAP): directions for up to KCAP rows changed since the factorization
 #define KCAP {KCAP}
 #define CAPMIN 1.0e-7f
+#if XINV
+static_assert(!CAP || KCAP * XCW <= 128, "XINV: the capacitance vectors in sbx");
+#endif
 #if CAP
 static_assert(KCAP * KCAP + KCAP <= 72, "capacitance scratch");
 #endif
@@ -735,6 +743,20 @@ for (int it = 0; it <= opt_iterations; it++) {{
   }}
 
   float x0, x1;
+#if XINV  // X = H^-1 in sL (symmetric, lower triangle): o[j] = X v_j, v_0 the gradient, v_j > 0 in sbx (stride XCW)
+#define XMV(NQ) do {{ \
+  _Pragma("unroll") for (int j = 0; j <= (NQ); j++) {{ o0[j] = 0.f; o1[j] = 0.f; }} \
+  _Pragma("unroll 5") for (int m = 0; m < NV; m++) {{ \
+    const float xa = sL[m <= i0 ? TRI(i0, m) : TRI(m, i0)]; \
+    const float xb = i1 < NV ? sL[m <= i1 ? TRI(i1, m) : TRI(m, i1)] : 0.f; \
+    _Pragma("unroll") for (int j = 0; j <= (NQ); j++) {{ \
+      const float vm = j == 0 ? sV[V_GRAD + m] : sbx[XCW * (j - 1) + m]; \
+      o0[j] += xa * vm; \
+      o1[j] += xb * vm; \
+    }} \
+  }} \
+}} while (0)
+#endif
 #if CAP
   // H differs from the factored H0 by the rows whose quadratic membership changed since: up to KCAP of them, the
   // direction from H0's factor by the capacitance (Woodbury) form, k + 1 right-hand sides per triangular solve
@@ -858,6 +880,48 @@ for (int it = 0; it <= opt_iterations; it++) {{
     y1 -= cx1[j + 1] * cv[j]; \
   }} \
 }} while (0)
+#if XINV
+#undef CAPSOLVE
+#define CAPSOLVE(NQ) do {{ \
+  float o0[(NQ) + 1], o1[(NQ) + 1]; \
+  XMV(NQ); \
+  CSUB(21); \
+  y0 = o0[0]; \
+  y1 = o1[0]; \
+  float Sm[(NQ) * ((NQ) + 1) / 2], cv[NQ]; \
+  _Pragma("unroll") for (int a = 0; a < (NQ); a++) {{ \
+    cv[a] = wsum(cx0[a + 1] * o0[0] + cx1[a + 1] * o1[0]); \
+    _Pragma("unroll") for (int b = 0; b <= a; b++) \
+      Sm[TRI(a, b)] = wsum(cx0[a + 1] * o0[b + 1] + cx1[a + 1] * o1[b + 1]) + (a == b ? sg[a + 1] : 0.f); \
+  }} \
+  _Pragma("unroll") for (int q = 0; q < (NQ); q++) {{ \
+    const float piv = Sm[TRI(q, q)]; \
+    bad |= !(fabsf(piv) > CAPMIN); \
+    const float ip = 1.f / piv; \
+    _Pragma("unroll") for (int a = q + 1; a < (NQ); a++) {{ \
+      const float f = Sm[TRI(a, q)] * ip; \
+      _Pragma("unroll") for (int b = q + 1; b <= a; b++) Sm[TRI(a, b)] -= f * Sm[TRI(b, q)]; \
+      cv[a] -= f * cv[q]; \
+    }} \
+    _Pragma("unroll") for (int a = q + 1; a < (NQ); a++) Sm[TRI(a, q)] *= ip; \
+    cv[q] *= ip; \
+  }} \
+  _Pragma("unroll") for (int qb2 = 0; qb2 < (NQ); qb2++) {{ \
+    const int q = (NQ) - 1 - qb2; \
+    _Pragma("unroll") for (int a = q + 1; a < (NQ); a++) cv[q] -= Sm[TRI(a, q)] * cv[a]; \
+  }} \
+  _Pragma("unroll") for (int j = 0; j < (NQ); j++) {{ \
+    y0 -= o0[j + 1] * cv[j]; \
+    y1 -= o1[j + 1] * cv[j]; \
+  }} \
+}} while (0)
+#pragma unroll
+      for (int j = 1; j <= KCAP; j++) {{
+        sbx[XCW * (j - 1) + lane] = cx0[j];
+        if (lane < XCW - 32) sbx[XCW * (j - 1) + 32 + lane] = cx1[j];
+      }}
+      __syncwarp();
+#endif
       int bad = 0;
       float y0, y1;
 #pragma unroll
@@ -879,6 +943,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #undef CSUB
       if (!bad) {{
         MARK(2);
+#if !XINV
         // L0^-T: the tail rows' columns, then the head's
         for (int kb = NV - 1; kb >= 32; kb--) {{
           const float xk = __shfl_sync(FULL, y1 * id1, kb - 32);
@@ -891,6 +956,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
           if (lane == kb) y0 = xk;
           else if (lane < kb) y0 -= sL[TRI(kb, lane)] * xk;
         }}
+#endif
         x0 = y0;
         x1 = y1;
         capdone = 1;
@@ -1208,6 +1274,98 @@ for (int it = 0; it <= opt_iterations; it++) {{
     }}
     SUBMARK(15);
     MARK(2);
+#if XINV
+    {{
+      // P1: X = H^-1 into sL. Jacobi scaling (unit diagonal: every sweep pivot d <= 1, so the pivot row's
+      // a + c (1/d - 1) loses nothing), then the symmetric sweep over full rows in registers (lane r: row r < 32
+      // with its tail columns; the tail block on every lane); X = -S A S
+      float ar[NV], tb[NT][NT], st[NT];
+      const float s0 = rsqrtf(fmaxf(sL[TRI(lane, lane)], MINVAL));
+#pragma unroll
+      for (int t = 0; t < NT; t++) st[t] = rsqrtf(fmaxf(sL[TRI(32 + t, 32 + t)], MINVAL));
+#pragma unroll
+      for (int j = 0; j < 32; j++) {{
+        const float sj = __shfl_sync(FULL, s0, j);
+        ar[j] = sL[j <= lane ? TRI(lane, j) : TRI(j, lane)] * (s0 * sj);
+      }}
+#pragma unroll
+      for (int t = 0; t < NT; t++) {{
+        ar[32 + t] = sL[TRI(32 + t, lane)] * (s0 * st[t]);
+#pragma unroll
+        for (int u = 0; u <= t; u++) tb[t][u] = tb[u][t] = sL[TRI(32 + t, 32 + u)] * (st[t] * st[u]);
+      }}
+      __syncwarp();
+#pragma unroll
+      for (int k = 0; k < NV; k++) {{
+        float* c = sbx + (k & 1) * XCW;
+        c[lane] = ar[k];
+        if (k < 32 && lane == k) {{
+#pragma unroll
+          for (int t = 0; t < NT; t++) c[32 + t] = ar[32 + t];
+        }}
+        __syncwarp();
+        float cv[XCW];
+#pragma unroll
+        for (int q = 0; q < XCW / 4; q++) {{
+          const float4 v = *reinterpret_cast<const float4*>(&c[4 * q]);
+          cv[4 * q] = v.x; cv[4 * q + 1] = v.y; cv[4 * q + 2] = v.z; cv[4 * q + 3] = v.w;
+        }}
+        if (k >= 32) {{
+#pragma unroll
+          for (int u = 0; u < NT; u++) cv[32 + u] = tb[u][k - 32];
+        }}
+        const float id = 1.f / fmaxf(cv[k], MINVAL);
+        const float aik = ar[k];
+        const bool piv = k < 32 && lane == k;
+        const float f = piv ? id - 1.f : -aik * id;
+#pragma unroll
+        for (int j = 0; j < NV; j++)
+          if (j != k) ar[j] = fmaf(cv[j], f, ar[j]);
+        ar[k] = piv ? -id : aik * id;
+        if (k < 32) {{
+#pragma unroll
+          for (int t = 0; t < NT; t++) {{
+            const float ct = cv[32 + t] * id;
+#pragma unroll
+            for (int u = 0; u < NT; u++) tb[t][u] = fmaf(-ct, cv[32 + u], tb[t][u]);
+          }}
+        }} else {{
+          const int pp = k - 32;
+          float cp[NT];
+#pragma unroll
+          for (int u = 0; u < NT; u++) cp[u] = tb[u][pp];
+#pragma unroll
+          for (int t = 0; t < NT; t++)
+#pragma unroll
+            for (int u = 0; u < NT; u++)
+              if (t != pp && u != pp) tb[t][u] = fmaf(-cp[t] * id, cp[u], tb[t][u]);
+#pragma unroll
+          for (int u = 0; u < NT; u++)
+            if (u != pp) tb[pp][u] = tb[u][pp] = cp[u] * id;
+          tb[pp][pp] = -id;
+        }}
+      }}
+#pragma unroll
+      for (int j = 0; j < 32; j++) {{
+        const float sj = __shfl_sync(FULL, s0, j);
+        if (j <= lane) sL[TRI(lane, j)] = -ar[j] * (s0 * sj);
+      }}
+#pragma unroll
+      for (int t = 0; t < NT; t++) {{
+        sL[TRI(32 + t, lane)] = -ar[32 + t] * (s0 * st[t]);
+        if (lane == 0) {{
+#pragma unroll
+          for (int u = 0; u <= t; u++) sL[TRI(32 + t, 32 + u)] = -tb[t][u] * (st[t] * st[u]);
+        }}
+      }}
+      __syncwarp();
+      float o0[1], o1[1];
+      XMV(0);
+      x0 = o0[0];
+      x1 = i1 < NV ? o1[0] : 0.f;
+    }}
+    MARK(3);
+#else
     // factorization in registers (lane r: row r < NH, shifted left one entry per step; the NT tail rows
     // transposed, their own block on every lane; column k broadcast through sbx), with the forward solve
     float win[NH];
@@ -1417,12 +1575,19 @@ for (int it = 0; it <= opt_iterations; it++) {{
       if (lane == tt) x1 = xt[tt];
     __syncwarp();
     MARK(3);
+#endif
   }} else
 #if CAP
   if (!capdone)
 #endif
   {{
     // unchanged zones: the same H, reuse its factor
+#if XINV
+    float o0[1], o1[1];
+    XMV(0);
+    x0 = o0[0];
+    x1 = i1 < NV ? o1[0] : 0.f;
+#else
     x0 = i0 < NV ? sV[V_GRAD + i0] : 0.f;
     x1 = i1 < NV ? sV[V_GRAD + i1] : 0.f;
     for (int k = 0; k < NV; k++) {{
@@ -1439,6 +1604,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
       if (i0 == kb) x0 = xk;
       if (i1 == kb) x1 = xk;
     }}
+#endif
     MARK(3);
   }}
   float dec = 0.f;
@@ -1784,6 +1950,7 @@ def _solve_cn(
     FSHRINK=int(_FSHRINK),
     FSEG=_FSEG,
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
+    XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
     FPAIR=int(
       _FPAIR and nv > 32 and _FSEG > 0 and _FSEG % 2 == 0 and 32 % _FSEG == 0
     ),  # (slower: the solve is latency- and register-bound)
