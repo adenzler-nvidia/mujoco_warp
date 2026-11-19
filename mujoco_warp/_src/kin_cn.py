@@ -125,6 +125,7 @@ _SRC = r"""
 // L2HINT (bits: 1 cdof and subtree com for contact rows, 2 M, 4 geom positions): hand-offs read later this substep
 // stored with an L2 evict-last policy (kin_cn.l2hint: only while they fit the L2)
 #define L2HINT @L2HINT@
+#define VPJ @VPJ@  // experiment (MJW_KIN_VPJ): cvel / cacc by pointer jumping in VPJ steps (lane = body)
 #define SSK @SSK@  // experiment (MJW_KIN_SSK): crb by a static schedule of SSK ops per lane
 #define STK(bit, p, v) do { if (L2HINT & (bit)) { unsigned long long _pol; \
   asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(_pol)); \
@@ -543,7 +544,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     int dst = -1;
 #pragma unroll 5
     for (int k = 0; k < SSK; k++) {
-      const int e = __ldg(&ssched.data[k * 32 + lane]);
+      const int e = __ldg(&ssched.data[NBODY + k * 32 + lane]);
       const int src = e & 0xFFFF;
       if (src != 0xFFFF) {
         const float2 v = *reinterpret_cast<const float2*>(&sh[O_CIN + src]);
@@ -608,6 +609,73 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 #endif
     }
     __syncwarp();
+#if VPJ
+    {  // lane b: its joints' increment, then the chain's sum by doubling (ancestors 1, 2, 4, .. levels up: io m._kin_aux)
+      const int b = lane;
+      const bool live = b > 0 && b < NBODY && o_lev[0] > 0;
+      const unsigned anc = live ? (unsigned)ssched.data[b] : 0xffffffffu;
+      const int pid = live ? o_pid[0] : 0;
+      auto pjump = [&](float* v) {
+#pragma unroll
+        for (int st = 0; st < VPJ; st++) {
+          const int src = (anc >> (8 * st)) & 255;
+#pragma unroll
+          for (int t = 0; t < 6; t++) {
+            const float x = __shfl_sync(FULL, v[t], src & 31);
+            if (src != 255) v[t] += x;
+          }
+        }
+      };
+      float V[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      if (live) {
+        int dof = o_dofadr[0];
+        for (int j = o_jntadr[0]; j < o_jntadr[0] + o_jntnum[0]; j++) {
+          const int jt = j == o_jntadr[0] ? o_jtype[0] : AT1(int, jnt_type, j);
+          const int nd = jt == J_FREE ? 6 : (jt == J_BALL ? 3 : 1);
+          for (int k = 0; k < nd; k++) {
+            const float* c = sh + O_CDOF + 6 * (dof + k);
+            for (int t = 0; t < 6; t++) V[t] += c[t] * qv[dof + k];
+          }
+          dof += nd;
+        }
+      }
+      pjump(V);
+      // the parent's velocity (lane pid after the jumps), then the joints as the level loop does them
+      float cv[6], ca[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, cdd[6];
+      for (int t = 0; t < 6; t++) cv[t] = __shfl_sync(FULL, V[t], pid & 31);
+      if (live) {
+        if (pid == 0)
+          for (int t = 0; t < 6; t++) cv[t] = 0.f;
+        int dof = o_dofadr[0];
+        for (int j = o_jntadr[0]; j < o_jntadr[0] + o_jntnum[0]; j++) {
+          const int jt = j == o_jntadr[0] ? o_jtype[0] : AT1(int, jnt_type, j);
+          const int nd = jt == J_FREE ? 6 : (jt == J_BALL ? 3 : 1);
+          const int lin = jt == J_FREE ? 3 : 0;
+          for (int k = 0; k < lin; k++) {
+            const float* c = sh + O_CDOF + 6 * (dof + k);
+            for (int t = 0; t < 6; t++) cv[t] += c[t] * qv[dof + k];
+          }
+          for (int k = lin; k < nd; k++) {
+            mcross(cv, sh + O_CDOF + 6 * (dof + k), cdd);
+            for (int t = 0; t < 6; t++) ca[t] += cdd[t] * qv[dof + k];
+          }
+          for (int k = lin; k < nd; k++) {
+            const float* c = sh + O_CDOF + 6 * (dof + k);
+            for (int t = 0; t < 6; t++) cv[t] += c[t] * qv[dof + k];
+          }
+          dof += nd;
+        }
+      }
+      pjump(ca);
+      float g0[6];
+      for (int t = 0; t < 6; t++) g0[t] = sacc[t];  // (the world's: gravity)
+      __syncwarp();
+      if (live)
+        for (int t = 0; t < 6; t++) { svel[6 * b + t] = cv[t]; sacc[6 * b + t] = g0[t] + ca[t]; }
+      __syncwarp();
+    }
+    if (0)
+#endif
     for (int lev = 1; lev < ((ABL & 1) ? 1 : nlevel); lev++) {
 #pragma unroll
       for (int kk = 0; kk < NBK; kk++) {
@@ -1313,6 +1381,7 @@ def _kinematics_native(
   pack: int = 0,
   l2hint: int = 0,
   ssk: int = 0,
+  vpj: int = 0,
   layout: tuple = (),
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
@@ -1361,6 +1430,7 @@ def _kinematics_native(
     "SUM2": int(os.environ.get("MJW_KIN_SUM2", "1") == "1" and o_frc % 2 == 0 and (3 + 4 + 3) * nbody % 2 == 0),
     "L2HINT": l2hint,
     "SSK": ssk if (3 + 4 + 3) * nbody % 2 == 0 else 0,
+    "VPJ": vpj if (nbody <= 32 and vel and not vwrite) else 0,
     "COMPACT2": int(compact2),
     "O_QV": o_qv,
     "MONE": int(_MONE),
@@ -1863,4 +1933,12 @@ _SSK = os.environ.get("MJW_KIN_SSK", "0") == "1"  # experiment (slower: per-op t
 def ssk_of(m) -> int:
   """kin_cn SSK: ops per lane of crb's static schedule (io m._kin_ssched), 0: the subtree loops."""
   t = getattr(m, "_kin_ssched", None)
-  return t.shape[0] // 32 if (_SSK and t is not None) else 0
+  return t if (_SSK and t is not None) else 0
+
+
+_VPJ = os.environ.get("MJW_KIN_VPJ", "1") == "1"  # experiment
+
+
+def vpj_of(m) -> int:
+  """kin_cn VPJ: pointer-jumping steps of the velocity stage (io m._kin_vpj), 0: the level loop."""
+  return getattr(m, "_kin_vpj", 0) if _VPJ else 0

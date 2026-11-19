@@ -1810,7 +1810,35 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     tab = np.full((kk, 32), 0xFFFF, dtype=np.int64)
     for ln in range(32):
       tab[: len(lanes[ln]), ln] = lanes[ln]
-    m._kin_ssched = wp.array(tab.reshape(-1).astype(np.uint32).view(np.int32), dtype=int)
+    m._kin_ssched = tab.reshape(-1).astype(np.uint32).view(np.int32)
+  # experiment (kin_cn VPJ): per body its ancestors 1, 2, 4, 8 levels up (8 bits each, 255: none) for path sums by
+  # pointer jumping; m._kin_aux = these, then the SSK table
+  m._kin_vpj = 0
+  anc = np.full(mjm.nbody, -1, dtype=np.int64)
+  if 1 < mjm.nbody <= 32:
+    dep_ = np.zeros(mjm.nbody, dtype=np.int64)
+    for b_ in range(1, mjm.nbody):
+      dep_[b_] = dep_[mjm.body_parentid[b_]] + 1
+    steps = max(1, int(np.ceil(np.log2(max(int(dep_.max()), 1) + 1))))
+    if steps <= 4:
+      m._kin_vpj = steps
+      for b_ in range(mjm.nbody):
+        word, a_ = 0, b_
+        for s_ in range(4):
+          dist = 1 << s_
+          x = b_
+          for _ in range(dist):
+            x = int(mjm.body_parentid[x]) if x > 0 else -1
+            if x < 0:
+              break
+          word |= (x if x > 0 else 255) << (8 * s_)
+        anc[b_] = word
+  aux = [anc.astype(np.uint32).view(np.int32)]
+  if m._kin_ssched is not None:
+    aux.append(m._kin_ssched)
+  m._kin_aux = wp.array(np.concatenate(aux), dtype=int)
+  if m._kin_ssched is not None:
+    m._kin_ssched = len(m._kin_ssched) // 32  # (ops per lane)
   m._contact_prec = None
   if mjm.ngeom <= 256 and mjm.nv <= 64 and gpt is not None:
     ng = mjm.ngeom
