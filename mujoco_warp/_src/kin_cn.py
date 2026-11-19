@@ -143,6 +143,7 @@ _SRC = r"""
 #define RS @RS@  // experiment (MJW_KIN_RS): subtree sums by doubling in RS levels (lane = body), 0: loops
 #define MPF @MPF@
 #define QVPF @QVPF@
+#define NVB_ ((NV_REAL + 31) / 32 > 0 ? (NV_REAL + 31) / 32 : 1)  // (dof rounds, at least one)
 #define LPF @LPF@
 #define FPF @FPF@  // experiment (MJW_KIN_FPF): the force stage's index chains and joint state at the start  // experiment (MJW_KIN_LPF): the rows' loads at the kernel start
 #define BPK @BPK@  // experiment (MJW_KIN_BPK): the bodies' topology from one static record each  // experiment (MJW_KIN_QVPF): qvel prefetched at the kernel start  // experiment (MJW_KIN_MPF): M's entry pairs prefetched
@@ -263,9 +264,9 @@ if (lane == 0) {
 __syncwarp();
 
 #if VEL && !KW2 && QVPF  // (the velocities' loads issued at the start, read at the velocity stage)
-float qvpf[(NV_REAL + 31) / 32];
+float qvpf[NVB_];
 #pragma unroll
-for (int r = 0; r < (NV_REAL + 31) / 32; r++) qvpf[r] = lane + 32 * r < NV_REAL ? AT(float, qvel_in, w, lane + 32 * r) : 0.f;
+for (int r = 0; r < NVB_; r++) qvpf[r] = lane + 32 * r < NV_REAL ? AT(float, qvel_in, w, lane + 32 * r) : 0.f;
 #endif
 #if ROWS && LPF  // (the rows' joint state and parameters loaded at the start: in flight during the kinematics)
 #if RLIM
@@ -281,9 +282,9 @@ if (lane < jnt_limited_slide_hinge_adr.shape[0]) {
 }
 #endif
 #if RFRIC
-float lpfl[(NV_REAL + 31) / 32];
+float lpfl[NVB_];
 #pragma unroll
-for (int r = 0; r < (NV_REAL + 31) / 32; r++) lpfl[r] = lane + 32 * r < NV_REAL ? BAT(float, dof_frictionloss, lane + 32 * r) : 0.f;
+for (int r = 0; r < NVB_; r++) lpfl[r] = lane + 32 * r < NV_REAL ? BAT(float, dof_frictionloss, lane + 32 * r) : 0.f;
 #endif
 #endif
 #if FRC && FPF  // (the force stage's dependent index chains and joint state, loaded at the start)
@@ -298,10 +299,10 @@ if (lane < NU) {
   fpa_c = AT(float, ctrl_in, w, fpa_ua);
 #endif
 }
-int fpd_pk[(NV_REAL + 31) / 32], fpd_jt[(NV_REAL + 31) / 32];
-float fpd_q[(NV_REAL + 31) / 32];
+int fpd_pk[NVB_], fpd_jt[NVB_];
+float fpd_q[NVB_];
 #pragma unroll
-for (int r = 0; r < (NV_REAL + 31) / 32; r++) {
+for (int r = 0; r < NVB_; r++) {
   const int d = lane + 32 * r;
   fpd_pk[r] = 0;
   fpd_jt[r] = -1;
@@ -784,7 +785,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     float* sacc = sh + O_VACC;
 #if !KW2 && QVPF
 #pragma unroll
-    for (int r = 0; r < (NV_REAL + 31) / 32; r++)
+    for (int r = 0; r < NVB_; r++)
       if (lane + 32 * r < NV_REAL) qv[lane + 32 * r] = qvpf[r];
 #else
     for (int d = lane; d < NV_REAL; d += 32) qv[d] = AT(float, qvel_in, w, d);
@@ -1057,7 +1058,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     }
     __syncwarp();
 #pragma unroll
-    for (int kd = 0; kd < (NV_REAL + 31) / 32; kd++) {
+    for (int kd = 0; kd < NVB_; kd++) {
       const int d = lane + 32 * kd;
       if (d >= NV_REAL) continue;
 #if FPF && PACK
