@@ -269,7 +269,7 @@ def _obb_filter_rel(
 
 _BP_SHGEOM = __import__("os").environ.get("MJW_BP_SHGEOM", "1") == "1"  # experiment: see _nxn_broadphase_world
 _BP_LD2 = __import__("os").environ.get("MJW_BP_LD2", "1") == "1"  # experiment: the pair tables by 8-byte loads
-_BP_SHP = __import__("os").environ.get("MJW_BP_SHP", "1") == "1"  # experiment: see _nxn_broadphase_world
+_BP_SHP = __import__("os").environ.get("MJW_BP_SHP", "0") == "1"  # experiment: see _nxn_broadphase_world
 _BP_XR = __import__("os").environ.get("MJW_BP_XR", "1") == "1"  # experiment: position + radius in one shared entry
 
 
