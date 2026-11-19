@@ -119,12 +119,28 @@ _SRC = r"""
 #else
 #define T6ADD(t, j) do { for (int k = 0; k < 6; k++) t[k] += sh[O_FRC + 10 * (j) + k]; } while (0)
 #endif
+// RS: subtree (= contiguous body range [b, b + n)) sums by doubling, lane = body: V holds window sums of 2^l bodies,
+// the range takes the windows of n's set bits, lowest first (no loops over subtrees; V is consumed)
+#define RSUM(V, S, N, K) do { \
+  for (int t_ = 0; t_ < (K); t_++) (S)[t_] = 0.f; \
+  _Pragma("unroll") for (int sl = 0; sl < RS; sl++) { \
+    const int src_ = lane + ((N) & ((1 << sl) - 1)); \
+    const bool on_ = ((N) >> sl) & 1; \
+    _Pragma("unroll") for (int t_ = 0; t_ < (K); t_++) { \
+      const float x_ = __shfl_sync(FULL, (V)[t_], src_ & 31); \
+      if (on_) (S)[t_] += x_; \
+      const float y_ = __shfl_down_sync(FULL, (V)[t_], 1 << sl); \
+      if (lane + (1 << sl) < 32) (V)[t_] += y_; \
+    } \
+  } \
+} while (0)
 #define MONE @MONE@
 #define COMPACT2 @COMPACT2@
 #define O_QV @O_QV@
 // L2HINT (bits: 1 cdof and subtree com for contact rows, 2 M, 4 geom positions): hand-offs read later this substep
 // stored with an L2 evict-last policy (kin_cn.l2hint: only while they fit the L2)
 #define L2HINT @L2HINT@
+#define RS @RS@  // experiment (MJW_KIN_RS): subtree sums by doubling in RS levels (lane = body), 0: loops
 #define VPJ @VPJ@  // experiment (MJW_KIN_VPJ): cvel / cacc by pointer jumping in VPJ steps (lane = body)
 #define SSK @SSK@  // experiment (MJW_KIN_SSK): crb by a static schedule of SSK ops per lane
 #define STK(bit, p, v) do { if (L2HINT & (bit)) { unsigned long long _pol; \
@@ -435,6 +451,29 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 #if FLATW  // (flat copies of contiguous shared blocks: whole sectors per store, no partial-sector fills)
   for (int e = lane; e < 3 * NBODY; e += 32) (&AT(float, xipos_out, w, 0))[e] = sh[O_XIPOS + e];
 #endif
+#if RS
+  {  // subtree com: mass-weighted position sums over the range by doubling
+    const int b = lane;
+    const int n = b < NBODY ? (b == 0 ? NBODY : AT1(int, body_subtreenum, b)) : 0;
+    float v[3] = {0.f, 0.f, 0.f}, S[3];
+    if (b < NBODY) {
+      const float mb = AT(float, body_mass, mid, b);
+      v[0] = sh[O_XIPOS + 3 * b] * mb; v[1] = sh[O_XIPOS + 3 * b + 1] * mb; v[2] = sh[O_XIPOS + 3 * b + 2] * mb;
+    }
+    RSUM(v, S, n, 3);
+    if (b < NBODY) {
+      const float sm = AT(float, body_subtreemass, smid, b);
+      if (sm < MINVAL) st3(S, sh + O_XIPOS + 3 * b);
+      else { S[0] /= sm; S[1] /= sm; S[2] /= sm; }
+    }
+    __syncwarp();
+    if (b < NBODY) {
+      st3(sh + O_SCOM + 3 * b, S);
+      if (!FLATW) st3(&AT(float, subtree_com_out, w, b), S);
+    }
+  }
+  if (0)
+#endif
   for (int b = lane + 1; b < NBODY; b += 32) {  // subtree com over the contiguous subtree range
     float com[3] = {0.f, 0.f, 0.f};
     const int n = AT1(int, body_subtreenum, b);
@@ -449,7 +488,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     if (!FLATW) st3(&AT(float, subtree_com_out, w, b), com);
   }
   __syncwarp();
-  if (lane == 0) {
+  if (!RS && lane == 0) {
     float m0 = AT(float, body_mass, mid, 0);
     float com[3] = {sh[O_XIPOS] * m0, sh[O_XIPOS + 1] * m0, sh[O_XIPOS + 2] * m0};
     for (int r = 1; r < NBODY; r += AT1(int, body_subtreenum, r)) {
@@ -559,6 +598,24 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   __syncwarp();
   if (!(SKIP & 1))
     for (int e = lane; e < 10 * NBODY; e += 32) (&AT(float, crb_out, w, 0))[e] = sh[O_CRB + e];
+  if (0)
+#endif
+#if RS
+  {  // crb: the cinert range sums by doubling (the world body: its own)
+    const int b = lane;
+    const int n = b < NBODY ? (b == 0 ? 1 : AT1(int, body_subtreenum, b)) : 0;
+    float v[10], S[10];
+    for (int k = 0; k < 10; k++) v[k] = b < NBODY ? sh[O_CIN + 10 * b + k] : 0.f;
+    RSUM(v, S, n, 10);
+    __syncwarp();
+    if (b < NBODY) {
+      float* co = &AT(float, crb_out, w, b);
+      for (int k = 0; k < 10; k++) {
+        sh[O_CRB + 10 * b + k] = S[k];
+        if (!(SKIP & 1)) co[k] = S[k];
+      }
+    }
+  }
   if (0)
 #endif
   for (int b = lane; b < NBODY; b += 32) {  // crb
@@ -760,11 +817,30 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, 0))[k] = t6[k];
     }
 #endif
-    for (int d = lane; d < ((ABL & 4) ? 0 : NV_REAL); d += 32) {  // qfrc_bias = cdof . (subtree sum of the body forces)
+#if RS
+    float F6[6];  // (lane b: its subtree's force sum)
+    {
+      const int b = lane;
+      const int n = b < NBODY ? AT1(int, body_subtreenum, b) : 0;
+      float v[6];
+      for (int k = 0; k < 6; k++) v[k] = b < NBODY ? sh[O_FRC + 10 * b + k] : 0.f;
+      RSUM(v, F6, n, 6);
+    }
+#endif
+    for (int d0 = 0; d0 < ((ABL & 4) ? 0 : NV_REAL); d0 += 32) {  // qfrc_bias = cdof . (subtree sum of the body forces)
+      const int d = d0 + lane;
+#if RS
+      const int b = d < NV_REAL ? AT1(int, dof_bodyid, d) : 0;
+      float t6[6];
+      for (int k = 0; k < 6; k++) t6[k] = __shfl_sync(FULL, F6[k], b & 31);
+      if (d >= NV_REAL) continue;
+#else
+      if (d >= NV_REAL) continue;
       const int b = AT1(int, dof_bodyid, d);
       float t6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       for (int j = b; j < b + AT1(int, body_subtreenum, b); j++)
         T6ADD(t6, j);
+#endif
       const float* c = sh + O_CDOF + 6 * d;
       const float bias = c[0] * t6[0] + c[1] * t6[1] + c[2] * t6[2] + c[3] * t6[3] + c[4] * t6[4] + c[5] * t6[5];
       rbias[d >> 5] = bias;  // (the force stage's lane for dof d is this one)
@@ -1431,6 +1507,7 @@ def _kinematics_native(
     "L2HINT": l2hint,
     "SSK": ssk if (3 + 4 + 3) * nbody % 2 == 0 else 0,
     "VPJ": vpj if (nbody <= 32 and vel and not vwrite) else 0,
+    "RS": max(1, (nbody - 1).bit_length()) if (_RS and 1 < nbody <= 32 and with_com and geom_mode != 1) else 0,
     "COMPACT2": int(compact2),
     "O_QV": o_qv,
     "MONE": int(_MONE),
@@ -1942,3 +2019,6 @@ _VPJ = os.environ.get("MJW_KIN_VPJ", "1") == "1"  # experiment
 def vpj_of(m) -> int:
   """kin_cn VPJ: pointer-jumping steps of the velocity stage (io m._kin_vpj), 0: the level loop."""
   return getattr(m, "_kin_vpj", 0) if _VPJ else 0
+
+
+_RS = os.environ.get("MJW_KIN_RS", "1") == "1"  # experiment
