@@ -107,6 +107,7 @@ static_assert(NV > 32 && NV <= XCW, "XINV: 32 < nv <= 36");
 #define NMS {NMS}
 #define CAP {CAP}  // experiment (MJW_CN_CAP): directions for up to KCAP rows changed since the factorization
 #define KCAP {KCAP}
+#define CAPDISP {CAPDISP}
 #define CAPMIN 1.0e-7f
 #if XINV
 static_assert(!CAP || KCAP * XCW <= 128, "XINV: the capacitance vectors in sbx");
@@ -927,6 +928,12 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #pragma unroll
       for (int j = 1; j <= KCAP; j++)
         if (j > nq) sg[j] = 1.f;
+#if CAPDISP == 0  // (one body for every count: less code, fewer instruction-cache misses)
+      CAPSOLVE(KCAP);
+#elif CAPDISP == 1
+      if (nq <= 2) CAPSOLVE(2);
+      else CAPSOLVE(KCAP);
+#else
       if (nq <= 1) CAPSOLVE(1);
 #if KCAP >= 2
       else if (nq <= 2) CAPSOLVE(2);
@@ -936,6 +943,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #endif
 #if KCAP > 2
       else CAPSOLVE(KCAP);
+#endif
 #endif
 #undef CAPSOLVE
       bad = __any_sync(FULL, bad);
@@ -1940,6 +1948,7 @@ def _solve_cn(
     UPD=int((_UPD >= 0 or _STALE > 0) and _CAP <= 0),
     CAP=int(_CAP > 0),
     KCAP=max(_CAP, 1),
+    CAPDISP=int(os.environ.get("MJW_CN_CAPDISP", "2")),
     STALE=_STALE,
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
     GJALIAS=int(
