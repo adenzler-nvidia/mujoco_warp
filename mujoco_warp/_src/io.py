@@ -1841,7 +1841,23 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       for b_ in range(1, mjm.nbody)
     )
   )
-  aux = [anc.astype(np.uint32).view(np.int32)]
+  # (kin_cn BPK: per body parent | depth << 16, jntadr | jntnum << 16, dofadr | (first joint type + 1) << 24, its qposadr)
+  bpk = np.zeros((mjm.nbody, 4), dtype=np.int64)
+  bdep = np.zeros(mjm.nbody, dtype=np.int64)
+  for b_ in range(1, mjm.nbody):
+    bdep[b_] = bdep[mjm.body_parentid[b_]] + 1
+  for b_ in range(mjm.nbody):
+    ja_, jn_ = int(mjm.body_jntadr[b_]), int(mjm.body_jntnum[b_])
+    jt_ = int(mjm.jnt_type[ja_]) if jn_ >= 1 else -1
+    qa_ = int(mjm.jnt_qposadr[ja_]) if jn_ >= 1 else -1
+    bpk[b_] = [
+      int(mjm.body_parentid[b_]) | int(bdep[b_]) << 16,
+      (ja_ & 0xFFFF) | jn_ << 16,
+      (int(mjm.body_dofadr[b_]) & 0xFFFFFF) | (jt_ + 1) << 24,
+      qa_,
+    ]
+  m._kin_bpk_ok = mjm.nbody < 65536 and mjm.njnt < 65536 and mjm.nv < (1 << 24)
+  aux = [bpk.reshape(-1).astype(np.uint32).view(np.int32), anc.astype(np.uint32).view(np.int32)]
   if m._kin_ssched is not None:
     aux.append(m._kin_ssched)
   m._kin_aux = wp.array(np.concatenate(aux), dtype=int)

@@ -1080,6 +1080,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       kin_cn.ssk_of(m) if with_com else 0,
       kin_cn.vpj_of(m) if with_com else 0,
       kin_cn.ppj_of(m),
+      kin_cn.bpk_of(m),
     )
     kernel = kin_cn._kinematics_native(*kin_fac)
   d._kin_vel_done = vel
@@ -1166,7 +1167,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     _fb_flag(m, d, frc),
     *_col_counters(m, d),
     getattr(d, "_kprof_g" if getattr(d, "_kin_geom_mode", 0) == 1 else "_kprof", None),  # (MJW_KIN_PROF)
-    m._kin_aux if ((with_com and (kin_cn.ssk_of(m) or kin_cn.vpj_of(m))) or kin_cn.ppj_of(m)) else None,
+    m._kin_aux if ((with_com and (kin_cn.ssk_of(m) or kin_cn.vpj_of(m))) or kin_cn.ppj_of(m) or kin_cn.bpk_of(m)) else None,
   ]
   d._kin_rows = rows
   if not native:

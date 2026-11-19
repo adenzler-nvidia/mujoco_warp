@@ -141,7 +141,10 @@ _SRC = r"""
 // stored with an L2 evict-last policy (kin_cn.l2hint: only while they fit the L2)
 #define L2HINT @L2HINT@
 #define RS @RS@  // experiment (MJW_KIN_RS): subtree sums by doubling in RS levels (lane = body), 0: loops
-#define MPF @MPF@  // experiment (MJW_KIN_MPF): M's entry pairs prefetched
+#define MPF @MPF@
+#define QVPF @QVPF@
+#define LPF @LPF@  // experiment (MJW_KIN_LPF): the rows' loads at the kernel start
+#define BPK @BPK@  // experiment (MJW_KIN_BPK): the bodies' topology from one static record each  // experiment (MJW_KIN_QVPF): qvel prefetched at the kernel start  // experiment (MJW_KIN_MPF): M's entry pairs prefetched
 #define PPJ @PPJ@  // experiment (MJW_KIN_PPJ): poses by pointer jumping in PPJ steps (lane = body)
 #define VPJ @VPJ@  // experiment (MJW_KIN_VPJ): cvel / cacc by pointer jumping in VPJ steps (lane = body)
 #define SSK @SSK@  // experiment (MJW_KIN_SSK): crb by a static schedule of SSK ops per lane
@@ -258,6 +261,30 @@ if (lane == 0) {
 }
 __syncwarp();
 
+#if VEL && !KW2 && QVPF  // (the velocities' loads issued at the start, read at the velocity stage)
+float qvpf[(NV_REAL + 31) / 32];
+#pragma unroll
+for (int r = 0; r < (NV_REAL + 31) / 32; r++) qvpf[r] = lane + 32 * r < NV_REAL ? AT(float, qvel_in, w, lane + 32 * r) : 0.f;
+#endif
+#if ROWS && LPF  // (the rows' joint state and parameters loaded at the start: in flight during the kinematics)
+#if RLIM
+int lpj = 0;
+float lpq = 0.f, lpr0 = 0.f, lpr1 = 0.f, lpm = 0.f;
+if (lane < jnt_limited_slide_hinge_adr.shape[0]) {
+  lpj = AT1(int, jnt_limited_slide_hinge_adr, lane);
+  const float* rg = &BAT(float, jnt_range, lpj);
+  lpr0 = rg[0];
+  lpr1 = rg[1];
+  lpq = qpos[AT1(int, jnt_qposadr, lpj)];
+  lpm = BAT(float, jnt_margin, lpj);
+}
+#endif
+#if RFRIC
+float lpfl[(NV_REAL + 31) / 32];
+#pragma unroll
+for (int r = 0; r < (NV_REAL + 31) / 32; r++) lpfl[r] = lane + 32 * r < NV_REAL ? BAT(float, dof_frictionloss, lane + 32 * r) : 0.f;
+#endif
+#endif
 // lane l owns bodies l + 32 k: model data and joint state up front, the level loop waits on parents only
 int o_pid[NBK], o_lev[NBK], o_kind[NBK], o_jntadr[NBK], o_jntnum[NBK], o_jtype[NBK], o_dofadr[NBK];
 float o_pos[NBK][3], o_quat[NBK][4], o_jpos[NBK][3], o_jaxis[NBK][3], o_q[NBK][4], o_qp[NBK][3];
@@ -266,19 +293,35 @@ for (int kk = 0; kk < NBK; kk++) {
   const int b = lane + 32 * kk;
   o_lev[kk] = -1;
   if (b > 0 && b < NBODY) {
+#if BPK  // (one 16-byte static record: io m._kin_aux)
+    const int4 bp = reinterpret_cast<const int4*>(ssched.data)[b];
+    o_lev[kk] = bp.x >> 16;
+    o_pid[kk] = bp.x & 0xFFFF;
+    const int ja = bp.y & 0xFFFF, jn = bp.y >> 16;
+#else
     o_lev[kk] = AT1(int, body_depth, b);
     o_pid[kk] = AT1(int, body_parentid, b);
     const int ja = AT1(int, body_jntadr, b), jn = AT1(int, body_jntnum, b);
+#endif
     o_jntadr[kk] = ja;
     o_jntnum[kk] = jn;
 #if VEL
+#if BPK
+    o_dofadr[kk] = bp.z & 0xFFFFFF;
+#else
     o_dofadr[kk] = AT1(int, body_dofadr, b);
+#endif
 #endif
     o_kind[kk] = 0;
     int jt = -1;
     if (jn >= 1) {
+#if BPK
+      jt = (bp.z >> 24) - 1;
+      const int qa = bp.w;
+#else
       jt = AT1(int, jnt_type, ja);
       const int qa = AT1(int, jnt_qposadr, ja);
+#endif
       o_jtype[kk] = jt;
       st3(o_jaxis[kk], &BAT(float, jnt_axis, ja));
       st3(o_jpos[kk], &BAT(float, jnt_pos, ja));
@@ -347,7 +390,7 @@ KMARK(1);
       st4(q, o_quat[0]);
     }
   }
-  const unsigned anc = live ? (unsigned)ssched.data[b] : 0xffffffffu;
+  const unsigned anc = live ? (unsigned)ssched.data[4 * NBODY + b] : 0xffffffffu;
 #pragma unroll
   for (int st = 0; st < PPJ; st++) {
     const int src = (anc >> (8 * st)) & 255;
@@ -639,7 +682,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     int dst = -1;
 #pragma unroll 5
     for (int k = 0; k < SSK; k++) {
-      const int e = __ldg(&ssched.data[NBODY + k * 32 + lane]);
+      const int e = __ldg(&ssched.data[5 * NBODY + k * 32 + lane]);
       const int src = e & 0xFFFF;
       if (src != 0xFFFF) {
         const float2 v = *reinterpret_cast<const float2*>(&sh[O_CIN + src]);
@@ -704,7 +747,13 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   {
     float* svel = sh + O_XIPOS;
     float* sacc = sh + O_VACC;
+#if !KW2 && QVPF
+#pragma unroll
+    for (int r = 0; r < (NV_REAL + 31) / 32; r++)
+      if (lane + 32 * r < NV_REAL) qv[lane + 32 * r] = qvpf[r];
+#else
     for (int d = lane; d < NV_REAL; d += 32) qv[d] = AT(float, qvel_in, w, d);
+#endif
     auto mcross = [](const float* u, const float* v, float* r) {  // math.motion_cross
       r[0] = u[1] * v[2] - u[2] * v[1]; r[1] = u[2] * v[0] - u[0] * v[2]; r[2] = u[0] * v[1] - u[1] * v[0];
       r[3] = (u[4] * v[2] - u[5] * v[1]) + (u[1] * v[5] - u[2] * v[4]);
@@ -726,7 +775,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     {  // lane b: its joints' increment, then the chain's sum by doubling (ancestors 1, 2, 4, .. levels up: io m._kin_aux)
       const int b = lane;
       const bool live = b > 0 && b < NBODY && o_lev[0] > 0;
-      const unsigned anc = live ? (unsigned)ssched.data[b] : 0xffffffffu;
+      const unsigned anc = live ? (unsigned)ssched.data[4 * NBODY + b] : 0xffffffffu;
       const int pid = live ? o_pid[0] : 0;
       auto pjump = [&](float* v) {
 #pragma unroll
@@ -1249,9 +1298,16 @@ KMARK(10);
     }
   };
 #if RFRIC
+#if LPF
+#pragma unroll
+#endif
   for (int d0 = 0; d0 < NV_REAL; d0 += 32) {
     const int d = d0 + lane;
+#if LPF
+    const float fl = lpfl[d0 / 32];
+#else
     const float fl = d < NV_REAL ? BAT(float, dof_frictionloss, d) : 0.f;
+#endif
     int efcid, rowadr;
     book(__ballot_sync(FULL, fl > 0.f), nf, efcid, rowadr);
     if (d < NV_REAL && !(SKIP & 64)) AT(int, dof_frictionadr_out, w, d) = efcid;
@@ -1281,7 +1337,16 @@ KMARK(10);
     int jnt = 0;
     float pos = 0.f, dmn = 0.f, dmx = 0.f, mg = 0.f;
     bool act = false;
-    if (jl < jnt_limited_slide_hinge_adr.shape[0]) {
+    if (LPF && j0 == 0) {
+      if (jl < jnt_limited_slide_hinge_adr.shape[0]) {
+        jnt = lpj;
+        mg = lpm;
+        dmn = lpq - lpr0;
+        dmx = lpr1 - lpq;
+        pos = fminf(dmn, dmx) - mg;
+        act = pos < 0.f;
+      }
+    } else if (jl < jnt_limited_slide_hinge_adr.shape[0]) {
       jnt = AT1(int, jnt_limited_slide_hinge_adr, jl);
       const float* rg = &BAT(float, jnt_range, jnt);
       const float q = AT(float, qpos_in, w, AT1(int, jnt_qposadr, jnt));
@@ -1539,6 +1604,7 @@ def _kinematics_native(
   ssk: int = 0,
   vpj: int = 0,
   ppj: int = 0,
+  bpk: bool = False,
   layout: tuple = (),
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
@@ -1589,6 +1655,9 @@ def _kinematics_native(
     "SSK": ssk if (3 + 4 + 3) * nbody % 2 == 0 else 0,
     "VPJ": vpj if (nbody <= 32 and vel and not vwrite) else 0,
     "MPF": int(os.environ.get("MJW_KIN_MPF", "1") == "1"),
+    "QVPF": int(os.environ.get("MJW_KIN_QVPF", "1") == "1"),
+    "LPF": int(os.environ.get("MJW_KIN_LPF", "1") == "1"),
+    "BPK": int(bpk),
     "PPJ": ppj if (nbody <= 32 and os.environ.get("MJW_KIN_LOCALT", "1") == "1") else 0,
     "RS": nbody.bit_length() if (_RS and 1 < nbody <= 32 and with_com and geom_mode != 1) else 0,
     "COMPACT2": int(compact2),
@@ -2097,6 +2166,10 @@ def ssk_of(m) -> int:
 
 
 _VPJ = os.environ.get("MJW_KIN_VPJ", "1") == "1"  # experiment
+
+
+def bpk_of(m) -> bool:
+  return os.environ.get("MJW_KIN_BPK", "1") == "1" and getattr(m, "_kin_bpk_ok", False)
 
 
 def ppj_of(m) -> int:
