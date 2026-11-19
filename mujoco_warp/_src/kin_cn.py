@@ -1400,19 +1400,33 @@ def layout_of(kernel, args) -> tuple:
   for a, v in zip(kernel.adj.args, args):
     if isinstance(v, wp.array):
       sh, st = tuple(v.shape) + (0,) * (4 - v.ndim), tuple(v.strides) + (0,) * (4 - v.ndim)
-      out.append((a.label, sh, st))
+      out.append((a.label, sh, st, v.ptr if _BAKE_PTR else None))
     elif v is None and hasattr(a.type, "ndim"):
       out.append((a.label, (0, 0, 0, 0), (0, 0, 0, 0)))
   return tuple(out)
 
 
+_BAKE_PTR = os.environ.get("MJW_BAKE_PTR", "1") == "1"  # experiment: data pointers as constants too
+
+
 def _bake(src: str, layout) -> str:
   """Array shapes and strides as compile-time constants: only the data pointers are read from the parameters."""
   defs = []
-  for name, sh, st in layout:
+  ptrs = []
+  for e in layout:
+    name, sh, st = e[:3]
     for k in range(4):
       defs.append(f"#define SH{k}_{name} {sh[k]}")
       defs.append(f"#define ST{k}_{name} {st[k]}ll")
+    if len(e) > 3 and e[3] is not None:  # (BAKE_PTR: the data pointer too; no parameter loads)
+      defs.append(f"#define DP_{name} ((decltype({name}.data)){e[3]}ull)")
+      ptrs.append(name)
+    else:
+      defs.append(f"#define DP_{name} ({name}.data)")
+  if _BAKE_PTR:
+    src = re.sub(r"\(a\)\.data\b", r"DP_##a", src)
+  if ptrs:
+    src = re.sub(r"\b(" + "|".join(ptrs) + r")\.data\b", r"DP_\1", src)
   src = re.sub(r"\(a\)\.strides\[(\d)\]", r"ST\1_##a", src)  # (in the access macros)
   src = re.sub(r"\(a\)\.shape\[(\d)\]", r"SH\1_##a", src)
   src = re.sub(r"\b([A-Za-z_]\w*)\.shape\[(\d)\]", r"SH\2_\1", src)
