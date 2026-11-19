@@ -16,6 +16,9 @@ from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
 _ON = os.environ.get("MJW_CW", "1") == "1"
+_G = int(os.environ.get("MJW_CW_G", "8"))  # lanes per world (32 / G worlds per warp)
+_MINB = int(os.environ.get("MJW_CW_MINB", "0"))  # experiment: __launch_bounds__ min blocks (of 128) per SM
+_LB = (128, _MINB) if _MINB else None
 
 
 def applicable(m: types.Model, d: types.Data, hk: int, nplean: bool) -> bool:
@@ -50,6 +53,7 @@ def _bucket(
 
 _SRC = r"""
 #define HK {HK}
+#define G {G}
 #define LEANREC {LEANREC}
 #define LEANROWS {LEANROWS}
 #define MINMU {MINMU}f
@@ -60,38 +64,50 @@ _SRC = r"""
 #define MAXIMP {MAXIMP}f
 #define DSBL_REFSAFE {DSBL_REFSAFE}
 #define FULL 0xffffffffu
+#define RW (HK < G ? HK : G)
 #define A1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define A2(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
 #define A3(T, a, i, j, k) \
   (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1] + (size_t)(k) * (a).strides[2]))
-const int lane = tid & 31;
-const int w = tid >> 5;
-if (w >= nworld) return;
-const unsigned lt = (1u << lane) - 1u;
-auto scan = [&](int v) {{  // inclusive warp prefix sum
-  for (int o = 1; o < 32; o <<= 1) {{
-    const int y = __shfl_up_sync(FULL, v, o);
-    if (lane >= o) v += y;
+// G lanes per world (32 / G worlds per warp); a lane per contact, then per Jacobian entry
+const int lane = tid & 31, gl = lane & (G - 1), gbase = lane & ~(G - 1);
+const int w = tid / G;
+const bool wv = w < nworld;
+const unsigned lt = (1u << gl) - 1u;
+auto gbits = [&](bool pr) {{ return (unsigned)((__ballot_sync(FULL, pr) >> gbase) & (G == 32 ? FULL : ((1u << G) - 1u))); }};
+auto scan = [&](int v) {{  // inclusive prefix sum over the world's lanes
+  for (int o = 1; o < G; o <<= 1) {{
+    const int y = __shfl_up_sync(FULL, v, o, G);
+    if (gl >= o) v += y;
   }}
   return v;
 }};
+auto last = [&](int v) {{ return __shfl_sync(FULL, v, G - 1, G); }};
 auto nth = [](unsigned long long mk, int n) {{
   const unsigned lo = (unsigned)mk;
   const int pl = __popc(lo);
   return n < pl ? (int)__fns(lo, 0, n + 1) : 32 + (int)__fns((unsigned)(mk >> 32), 0, n - pl + 1);
 }};
-const int ncw = min(wcnt.data[w], wlist.shape[1]);
-int nefc0 = nefc_out.data[w], nnz0 = efc_nnz_out.data[w], hc0 = hcount_out.data[w];
-const float dt = A1(float, opt_timestep, w % opt_timestep.shape[0]);
-const float iri = A1(float, opt_impratio_invsqrt, w % opt_impratio_invsqrt.shape[0]);
-const int bw = w % body_invweight0.shape[0];
-for (int c0 = 0; c0 < ncw; c0 += 32) {{
-  const int c = c0 + lane;
+const int ncw = wv ? min(wcnt.data[w], wlist.shape[1]) : 0;
+int nefc0 = 0, nnz0 = 0, hc0 = 0;
+float dt = 0.f, iri = 0.f;
+int bw = 0;
+if (wv) {{
+  nefc0 = nefc_out.data[w];
+  nnz0 = efc_nnz_out.data[w];
+  hc0 = hcount_out.data[w];
+  dt = A1(float, opt_timestep, w % opt_timestep.shape[0]);
+  iri = A1(float, opt_impratio_invsqrt, w % opt_impratio_invsqrt.shape[0]);
+  bw = w % body_invweight0.shape[0];
+}}
+for (int c0 = 0; __any_sync(FULL, c0 < ncw); c0 += G) {{
+  const int c = c0 + gl;
   const bool valid = c < ncw;
   // a lane per contact: its fields and its pair record, every load independent of the others
   int conid = 0, condim = 1, g0 = 0, g1 = 0;
   float incl = 0.f, dist = 0.f, P[3] = {{0.f, 0.f, 0.f}}, F[9];
   for (int q = 0; q < 9; q++) F[q] = 0.f;
+  int4 ra = make_int4(0, 0, 0, 0), rb = ra, rc = ra;
   if (valid) {{
     conid = A2(int, wlist, w, c);
     incl = A1(float, includemargin_in, conid);
@@ -104,15 +120,12 @@ for (int c0 = 0; c0 < ncw; c0 += 32) {{
     P[0] = pp[0]; P[1] = pp[1]; P[2] = pp[2];
     const float* ff = &A2(float, frame_in, conid, 0);
     for (int q = 0; q < 9; q++) F[q] = ff[q];
-  }}
-  const float pos = dist - incl;
-  int4 ra = make_int4(0, 0, 0, 0), rb = ra, rc = ra;
-  if (valid) {{
     const int4* rp = reinterpret_cast<const int4*>(&A2(int, prec, g0 * ngeom_t + g1, 0));
     ra = rp[0];
     rb = rp[1];
     rc = rp[2];
   }}
+  const float pos = dist - incl;
   const int gb1 = ra.x, gb2 = ra.y, pid = rb.z;
   const unsigned long long smask = (unsigned long long)(unsigned)rc.x | ((unsigned long long)(unsigned)rc.y << 32);
   const unsigned long long bm2 = (unsigned long long)(unsigned)rc.z | ((unsigned long long)(unsigned)rc.w << 32);
@@ -126,8 +139,8 @@ for (int c0 = 0; c0 < ncw; c0 += 32) {{
   int add_nefc, add_nnz;
   if (__any_sync(FULL, nr > 0 && rowadr + nnz > njmax_nnz)) {{  // (storage overflow: the contacts one at a time)
     int nf = nefc0, nz = nnz0;
-    for (int k = 0; k < 32; k++) {{
-      const int kd = __shfl_sync(FULL, ndim, k), kr = __shfl_sync(FULL, rownnz, k);
+    for (int k = 0; k < G; k++) {{
+      const int kd = __shfl_sync(FULL, ndim, k, G), kr = __shfl_sync(FULL, rownnz, k, G);
       if (kd == 0) continue;
       const int knr = min(kd, njmax - nf);
       int kadr = 0, kb = 0;
@@ -140,7 +153,7 @@ for (int c0 = 0; c0 < ncw; c0 += 32) {{
         kb = nf;
         nf += kd;
       }}
-      if (lane == k) {{
+      if (gl == k) {{
         rowadr = kadr;
         base = kb;
         nr = knr;
@@ -149,13 +162,13 @@ for (int c0 = 0; c0 < ncw; c0 += 32) {{
     add_nefc = nf - nefc0;
     add_nnz = nz - nnz0;
   }} else {{
-    add_nefc = __shfl_sync(FULL, base + ndim, 31) - nefc0;
-    add_nnz = __shfl_sync(FULL, rowadr + nnz, 31) - nnz0;
+    add_nefc = last(base + ndim) - nefc0;
+    add_nnz = last(rowadr + nnz) - nnz0;
   }}
   const bool rows_ok = valid && rowadr >= 0;
   const int sreq = rows_ok && base < njmax ? 1 : 0;
   int hs = hc0 + scan(sreq) - sreq;
-  const int add_hc = __shfl_sync(FULL, hs + sreq, 31) - hc0;
+  const int add_hc = last(hs + sreq) - hc0;
   if (!sreq || hs >= hncs || rownnz > HK) hs = -1;
   nefc0 += add_nefc;
   nnz0 += add_nnz;
@@ -174,9 +187,11 @@ for (int c0 = 0; c0 < ncw; c0 += 32) {{
     }}
   }}
 
-  // material (collision_core.contact_material_params, geom pairs: the explicit pair's or the geoms' mix)
-  float pf0 = 0.f, psr[2] = {{0.f, 0.f}}, psi[5] = {{0.f, 0.f, 0.f, 0.f, 0.f}};
-  if (rows_ok) {{
+  // the rows' parameters (collision_core.contact_material_params, constraint._efc_row / _contact_kbimp)
+  float mu1 = 0.f, Dr = 0.f, karef = 0.f, bref = 0.f;
+  float o1[3] = {{0.f, 0.f, 0.f}}, o2[3] = {{0.f, 0.f, 0.f}};
+  if (rows_ok && nrow > 0) {{
+    float pf0, psr[2], psi[5];
     if (pid >= 0) {{
       pf0 = fmaxf(MINMU, A2(float, pair_friction, w % pair_friction.shape[0], pid));
       const float* r = &A2(float, pair_solref, w % pair_solref.shape[0], pid);
@@ -214,28 +229,49 @@ for (int c0 = 0; c0 < ncw; c0 += 32) {{
       const float* i2 = &A2(float, geom_solimp, im, g1);
       for (int q = 0; q < 5; q++) psi[q] = mix * i1[q] + (1.f - mix) * i2[q];
     }}
-  }}
-  const float mu1 = condim > 1 ? pf0 : 0.f, mu2 = mu1;
-  float o1[3] = {{0.f, 0.f, 0.f}}, o2[3] = {{0.f, 0.f, 0.f}};
-  if (rows_ok) {{
+    mu1 = condim > 1 ? pf0 : 0.f;
     const float* c1 = &A2(float, subtree_com_in, w, rb.x);
     const float* c2 = &A2(float, subtree_com_in, w, rb.y);
     for (int q = 0; q < 3; q++) {{
       o1[q] = P[q] - c1[q];
       o2[q] = P[q] - c2[q];
     }}
+    float invw = A2(float, body_invweight0, bw, gb1) + A2(float, body_invweight0, bw, gb2);
+    if (condim > 1) {{
+      invw = invw + pf0 * pf0 * invw;
+      invw = invw * 2.f * pf0 * pf0 * iri * iri;
+    }}
+    float timeconst = psr[0];
+    const float dampratio = psr[1];
+    if (!(disableflags & DSBL_REFSAFE)) timeconst = fmaxf(timeconst, 2.f * dt);
+    const float dmin = fminf(fmaxf(psi[0], MINIMP), MAXIMP), dmax = fminf(fmaxf(psi[1], MINIMP), MAXIMP);
+    const float width = fmaxf(MINVAL, psi[2]), mid = fminf(fmaxf(psi[3], MINIMP), MAXIMP), power = fmaxf(1.f, psi[4]);
+    const float dmax_sq = dmax * dmax;
+    const float kk = psr[0] <= 0.f ? -psr[0] / fmaxf(MINVAL, dmax_sq)
+                                   : 1.f / fmaxf(MINVAL, dmax_sq * timeconst * timeconst * dampratio * dampratio);
+    bref = psr[1] <= 0.f ? -psr[1] / fmaxf(MINVAL, dmax) : 2.f / fmaxf(MINVAL, dmax * timeconst);
+    const float imp_x = fabsf(pos) / width;
+    float imp;
+    if (dmin == dmax || psi[2] <= MINVAL) imp = 0.5f * (dmin + dmax);
+    else if (imp_x <= 0.f) imp = dmin;
+    else if (imp_x >= 1.f) imp = dmax;
+    else if (power == 1.f) imp = dmin + imp_x * (dmax - dmin);
+    else if (imp_x <= mid) imp = fminf(fmaxf(dmin + (1.f / powf(mid, power - 1.f)) * powf(imp_x, power) * (dmax - dmin), dmin), dmax);
+    else imp = fminf(fmaxf(dmin + (1.f - (1.f / powf(1.f - mid, power - 1.f)) * powf(1.f - imp_x, power)) * (dmax - dmin), dmin), dmax);
+    Dr = 1.f / fmaxf(invw * (1.f - imp) / imp, MINVAL);
+    karef = -kk * imp * pos;
   }}
 
-  // record Jacobians: HK lanes per record contact (zeros past the support), J qvel summed in the HK-lane segment
+  // record Jacobians: entry i of the world's records on lane i mod G (zeros past the support); J qvel summed in
+  // aligned RW-lane segments, accumulated by the owner over the passes
   float a0 = 0.f, a1 = 0.f, a2 = 0.f;
-  const unsigned rbits = __ballot_sync(FULL, hs >= 0);
-  const int nrec = __popc(rbits);
+  const unsigned rbits = gbits(hs >= 0);
+  const int nit = __popc(rbits) * HK;
   const int myj = hs >= 0 ? __popc(rbits & lt) : -1;
-  constexpr int CPP = 32 / HK;
-  for (int j0 = 0; j0 < nrec; j0 += CPP) {{
-    const int j = j0 + lane / HK, kc = lane % HK;
-    const bool act = j < nrec;
-    const int own = act ? (int)__fns(rbits, 0, j + 1) : lane;
+  for (int it0 = 0; __any_sync(FULL, it0 < nit); it0 += G) {{
+    const int i = it0 + gl, j = i / HK, kc = i % HK;
+    const bool act = i < nit;
+    const int own = act ? gbase + (int)__fns(rbits, 0, j + 1) : lane;
     float fo[9], oo1[3], oo2[3];
     for (int q = 0; q < 9; q++) fo[q] = __shfl_sync(FULL, F[q], own);
     for (int q = 0; q < 3; q++) {{
@@ -244,22 +280,21 @@ for (int c0 = 0; c0 < ncw; c0 += 32) {{
     }}
     const unsigned smo_lo = __shfl_sync(FULL, (unsigned)smask, own), smo_hi = __shfl_sync(FULL, (unsigned)(smask >> 32), own);
     const unsigned bmo_lo = __shfl_sync(FULL, (unsigned)bm2, own), bmo_hi = __shfl_sync(FULL, (unsigned)(bm2 >> 32), own);
-    const int hso = __shfl_sync(FULL, hs, own), nnzo = __shfl_sync(FULL, rownnz, own), cdo = __shfl_sync(FULL, condim, own);
+    const int hso = __shfl_sync(FULL, hs, own), cdo = __shfl_sync(FULL, condim, own);
+    const unsigned long long smo = (unsigned long long)smo_lo | ((unsigned long long)smo_hi << 32);
     float j0v = 0.f, j1v = 0.f, j2v = 0.f, qv = 0.f;
-    if (act && kc < nnzo) {{
-      const unsigned long long smo = (unsigned long long)smo_lo | ((unsigned long long)smo_hi << 32);
+    if (act && kc < __popcll(smo)) {{
       const unsigned long long bmo = (unsigned long long)bmo_lo | ((unsigned long long)bmo_hi << 32);
       const int dof = nth(smo, kc);
       const float2* cd2 = reinterpret_cast<const float2*>(&A2(float, cdof_in, w, dof));
       const float2 ca = cd2[0], cb = cd2[1], cc = cd2[2];
-      const float cd[6] = {{ca.x, ca.y, cb.x, cb.y, cc.x, cc.y}};
       qv = A2(float, qvel_in, w, dof);
       const bool on2 = (bmo >> dof) & 1ull;
-      const float* o = on2 ? oo2 : oo1;
+      const float ox = on2 ? oo2[0] : oo1[0], oy = on2 ? oo2[1] : oo1[1], oz = on2 ? oo2[2] : oo1[2];
       const float sg = on2 ? 1.f : -1.f;
-      const float jp0 = sg * (cd[3] + cd[1] * o[2] - cd[2] * o[1]);
-      const float jp1 = sg * (cd[4] + cd[2] * o[0] - cd[0] * o[2]);
-      const float jp2 = sg * (cd[5] + cd[0] * o[1] - cd[1] * o[0]);
+      const float jp0 = sg * (cb.y + ca.y * oz - cb.x * oy);
+      const float jp1 = sg * (cc.x + cb.x * ox - ca.x * oz);
+      const float jp2 = sg * (cc.y + ca.x * oy - ca.y * ox);
       j0v = fo[0] * jp0 + fo[1] * jp1 + fo[2] * jp2;
       if (cdo > 1) {{
         j1v = fo[3] * jp0 + fo[4] * jp1 + fo[5] * jp2;
@@ -273,109 +308,87 @@ for (int c0 = 0; c0 < ncw; c0 += 32) {{
       hj[2 * HK] = j2v;
     }}
     float p0 = j0v * qv, p1 = j1v * qv, p2 = j2v * qv;
-    for (int o = HK / 2; o > 0; o >>= 1) {{
+    for (int o = RW / 2; o > 0; o >>= 1) {{
       p0 += __shfl_xor_sync(FULL, p0, o);
       p1 += __shfl_xor_sync(FULL, p1, o);
       p2 += __shfl_xor_sync(FULL, p2, o);
     }}
-    const bool mine = myj >= j0 && myj < j0 + CPP;
-    const int src = mine ? (myj - j0) * HK : lane;
+    const bool mine = myj >= 0 && myj * HK < it0 + G && (myj + 1) * HK > it0;
+    const int src = mine ? gbase + max(myj * HK - it0, 0) : lane;
     const float s0 = __shfl_sync(FULL, p0, src), s1 = __shfl_sync(FULL, p1, src), s2 = __shfl_sync(FULL, p2, src);
-    if (mine) {{ a0 = s0; a1 = s1; a2 = s2; }}
+    if (mine) {{ a0 += s0; a1 += s1; a2 += s2; }}
   }}
-  // contacts with rows but no record slot: the sparse rows, the whole warp on one contact at a time
-  for (unsigned nb = __ballot_sync(FULL, rows_ok && hs < 0 && nrow > 0); nb; nb &= nb - 1) {{
-    const int k = __ffs(nb) - 1;
+  // contacts with rows but no record slot: the sparse rows, the world's lanes on one contact at a time
+  for (unsigned nb = gbits(rows_ok && hs < 0 && nrow > 0); __any_sync(FULL, nb != 0u); nb &= nb - 1) {{
+    const int k = nb ? __ffs(nb) - 1 : 0;
+    const int own = gbase + k;
     float fo[9], oo1[3], oo2[3];
-    for (int q = 0; q < 9; q++) fo[q] = __shfl_sync(FULL, F[q], k);
+    for (int q = 0; q < 9; q++) fo[q] = __shfl_sync(FULL, F[q], own);
     for (int q = 0; q < 3; q++) {{
-      oo1[q] = __shfl_sync(FULL, o1[q], k);
-      oo2[q] = __shfl_sync(FULL, o2[q], k);
+      oo1[q] = __shfl_sync(FULL, o1[q], own);
+      oo2[q] = __shfl_sync(FULL, o2[q], own);
     }}
-    const unsigned long long smo = (unsigned long long)__shfl_sync(FULL, (unsigned)smask, k) |
-                                   ((unsigned long long)__shfl_sync(FULL, (unsigned)(smask >> 32), k) << 32);
-    const unsigned long long bmo = (unsigned long long)__shfl_sync(FULL, (unsigned)bm2, k) |
-                                   ((unsigned long long)__shfl_sync(FULL, (unsigned)(bm2 >> 32), k) << 32);
-    const int nnzo = __popcll(smo), cdo = __shfl_sync(FULL, condim, k), adr = __shfl_sync(FULL, rowadr, k);
-    const int nro = __shfl_sync(FULL, nrow, k);
-    const float m1 = __shfl_sync(FULL, mu1, k), m2 = __shfl_sync(FULL, mu2, k);
+    const unsigned long long smo = (unsigned long long)__shfl_sync(FULL, (unsigned)smask, own) |
+                                   ((unsigned long long)__shfl_sync(FULL, (unsigned)(smask >> 32), own) << 32);
+    const unsigned long long bmo = (unsigned long long)__shfl_sync(FULL, (unsigned)bm2, own) |
+                                   ((unsigned long long)__shfl_sync(FULL, (unsigned)(bm2 >> 32), own) << 32);
+    const int nnzo = __popcll(smo), cdo = __shfl_sync(FULL, condim, own), adr = __shfl_sync(FULL, rowadr, own);
+    const int nro = __shfl_sync(FULL, nrow, own);
+    const float m1 = __shfl_sync(FULL, mu1, own);
     float p0 = 0.f, p1 = 0.f, p2 = 0.f;
-    for (int kc = lane; kc < nnzo; kc += 32) {{
-      const int dof = nth(smo, kc);
-      const float* cd = &A2(float, cdof_in, w, dof);
-      const bool on2 = (bmo >> dof) & 1ull;
-      const float* o = on2 ? oo2 : oo1;
-      const float sg = on2 ? 1.f : -1.f;
-      const float jp0 = sg * (cd[3] + cd[1] * o[2] - cd[2] * o[1]);
-      const float jp1 = sg * (cd[4] + cd[2] * o[0] - cd[0] * o[2]);
-      const float jp2 = sg * (cd[5] + cd[0] * o[1] - cd[1] * o[0]);
-      const float j0v = fo[0] * jp0 + fo[1] * jp1 + fo[2] * jp2;
-      float j1v = 0.f, j2v = 0.f;
-      if (cdo > 1) {{
-        j1v = fo[3] * jp0 + fo[4] * jp1 + fo[5] * jp2;
-        j2v = fo[6] * jp0 + fo[7] * jp1 + fo[8] * jp2;
-      }}
-      const float qv = A2(float, qvel_in, w, dof);
-      p0 += j0v * qv;
-      p1 += j1v * qv;
-      p2 += j2v * qv;
-      for (int dimid = 0; dimid < nro; dimid++) {{
-        float J = j0v;
+    if (nb) {{
+      for (int kc = gl; kc < nnzo; kc += G) {{
+        const int dof = nth(smo, kc);
+        const float* cd = &A2(float, cdof_in, w, dof);
+        const bool on2 = (bmo >> dof) & 1ull;
+        const float* o = on2 ? oo2 : oo1;
+        const float sg = on2 ? 1.f : -1.f;
+        const float jp0 = sg * (cd[3] + cd[1] * o[2] - cd[2] * o[1]);
+        const float jp1 = sg * (cd[4] + cd[2] * o[0] - cd[0] * o[2]);
+        const float jp2 = sg * (cd[5] + cd[0] * o[1] - cd[1] * o[0]);
+        const float j0v = fo[0] * jp0 + fo[1] * jp1 + fo[2] * jp2;
+        float j1v = 0.f, j2v = 0.f;
         if (cdo > 1) {{
-          const float t = dimid < 2 ? j1v * m1 : j2v * m2;
-          J = (dimid & 1) ? j0v - t : j0v + t;
+          j1v = fo[3] * jp0 + fo[4] * jp1 + fo[5] * jp2;
+          j2v = fo[6] * jp0 + fo[7] * jp1 + fo[8] * jp2;
         }}
-        const int sp = adr + dimid * nnzo + (nnzo - 1 - kc);
-        A3(int, J_colind_out, w, 0, sp) = dof;
-        A3(float, J_out, w, 0, sp) = J;
+        const float qv = A2(float, qvel_in, w, dof);
+        p0 += j0v * qv;
+        p1 += j1v * qv;
+        p2 += j2v * qv;
+        for (int dimid = 0; dimid < nro; dimid++) {{
+          float J = j0v;
+          if (cdo > 1) {{
+            const float t = dimid < 2 ? j1v * m1 : j2v * m1;
+            J = (dimid & 1) ? j0v - t : j0v + t;
+          }}
+          const int sp = adr + dimid * nnzo + (nnzo - 1 - kc);
+          A3(int, J_colind_out, w, 0, sp) = dof;
+          A3(float, J_out, w, 0, sp) = J;
+        }}
       }}
     }}
-    for (int o = 16; o > 0; o >>= 1) {{
+    for (int o = G / 2; o > 0; o >>= 1) {{
       p0 += __shfl_xor_sync(FULL, p0, o);
       p1 += __shfl_xor_sync(FULL, p1, o);
       p2 += __shfl_xor_sync(FULL, p2, o);
     }}
-    if (lane == k) {{ a0 = p0; a1 = p1; a2 = p2; }}
+    if (nb && gl == k) {{ a0 = p0; a1 = p1; a2 = p2; }}
   }}
   if (hs >= 0) {{  // the slot's 32-byte record (meta, mask)
-    A2(float4, hmeta_out, w, hs) = make_float4((float)base, (float)nrow, mu1, mu2);
+    A2(float4, hmeta_out, w, hs) = make_float4((float)base, (float)nrow, mu1, mu1);
     *(float4*)&A2(unsigned long long, hmask_out, w, hs) =
       make_float4(__int_as_float((int)(smask & 0xffffffffull)), __int_as_float((int)(smask >> 32)),
                   __int_as_float(rowadr), __int_as_float(conid | (condim << 28)));
   }}
-
-  // rows (constraint._efc_row, _contact_kbimp; not discrete): the contact's lane
+  // rows: the contact's lane
   if (rows_ok && nrow > 0) {{
-    float invw = A2(float, body_invweight0, bw, gb1) + A2(float, body_invweight0, bw, gb2);
-    if (condim > 1) {{
-      const float f0 = pf0;
-      invw = invw + f0 * f0 * invw;
-      invw = invw * 2.f * f0 * f0 * iri * iri;
-    }}
-    float timeconst = psr[0];
-    const float dampratio = psr[1];
-    if (!(disableflags & DSBL_REFSAFE)) timeconst = fmaxf(timeconst, 2.f * dt);
-    const float dmin = fminf(fmaxf(psi[0], MINIMP), MAXIMP), dmax = fminf(fmaxf(psi[1], MINIMP), MAXIMP);
-    const float width = fmaxf(MINVAL, psi[2]), mid = fminf(fmaxf(psi[3], MINIMP), MAXIMP), power = fmaxf(1.f, psi[4]);
-    const float dmax_sq = dmax * dmax;
-    const float kk = psr[0] <= 0.f ? -psr[0] / fmaxf(MINVAL, dmax_sq)
-                                   : 1.f / fmaxf(MINVAL, dmax_sq * timeconst * timeconst * dampratio * dampratio);
-    const float b = psr[1] <= 0.f ? -psr[1] / fmaxf(MINVAL, dmax) : 2.f / fmaxf(MINVAL, dmax * timeconst);
-    const float imp_x = fabsf(pos) / width;
-    float imp;
-    if (dmin == dmax || psi[2] <= MINVAL) imp = 0.5f * (dmin + dmax);
-    else if (imp_x <= 0.f) imp = dmin;
-    else if (imp_x >= 1.f) imp = dmax;
-    else if (power == 1.f) imp = dmin + imp_x * (dmax - dmin);
-    else if (imp_x <= mid) imp = fminf(fmaxf(dmin + (1.f / powf(mid, power - 1.f)) * powf(imp_x, power) * (dmax - dmin), dmin), dmax);
-    else imp = fminf(fmaxf(dmin + (1.f - (1.f / powf(1.f - mid, power - 1.f)) * powf(1.f - imp_x, power)) * (dmax - dmin), dmin), dmax);
-    const float D = 1.f / fmaxf(invw * (1.f - imp) / imp, MINVAL);
     const int type = condim == 1 ? T_FL : T_PYR;
     for (int dimid = 0; dimid < nrow; dimid++) {{
       const int efcid = base + dimid;
       float jqv = a0;
       if (condim > 1) {{
-        const float t = dimid < 2 ? a1 * mu1 : a2 * mu2;
+        const float t = dimid < 2 ? a1 * mu1 : a2 * mu1;
         jqv = (dimid & 1) ? a0 - t : a0 + t;
       }}
 #if !LEANROWS
@@ -384,8 +397,8 @@ for (int c0 = 0; c0 < ncw; c0 += 32) {{
       A2(float, margin_out, w, efcid) = incl;
       A2(float, vel_out, w, efcid) = jqv;
 #endif
-      A2(float, D_out, w, efcid) = D;
-      A2(float, aref_out, w, efcid) = -kk * imp * pos - b * jqv;
+      A2(float, D_out, w, efcid) = Dr;
+      A2(float, aref_out, w, efcid) = karef - bref * jqv;
       if (LEANREC && hs >= 0) continue;
       A2(int, type_out, w, efcid) = type;
       A2(int, id_out, w, efcid) = conid;
@@ -393,7 +406,7 @@ for (int c0 = 0; c0 < ncw; c0 += 32) {{
     }}
   }}
 }}
-if (lane == 0) {{
+if (wv && gl == 0) {{
   nefc_out.data[w] = nefc0;
   efc_nnz_out.data[w] = nnz0;
   hcount_out.data[w] = hc0;
@@ -406,6 +419,7 @@ if (lane == 0) {{
 def _rows_world(hk: int, lean_rows: bool, leanrec: bool, layout: tuple = ()):
   src = _SRC.format(
     HK=hk,
+    G=_G,
     LEANREC=int(leanrec),
     LEANROWS=int(lean_rows),
     MINMU=repr(float(types.MJ_MINMU)),
@@ -475,7 +489,7 @@ def _rows_world(hk: int, lean_rows: bool, leanrec: bool, layout: tuple = ()):
     wlist: wp.array2d[int],
   ): ...
 
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=_LB)
   def kernel(
     nworld: int,
     opt_timestep: wp.array[float],
@@ -656,4 +670,4 @@ def launch(m: types.Model, d: types.Data, hk: int, efc_nnz, frame2d, hand, hncs:
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
   kernel = _rows_world(hk, lean_rows, leanrec, kin_cn.layout_of(kernel, args))
-  wp.launch(kernel, dim=d.nworld * 32, inputs=args, block_dim=128)
+  wp.launch(kernel, dim=(d.nworld * _G + 127) // 128 * 128, inputs=args, block_dim=128)
