@@ -33,7 +33,9 @@ _BAKE = os.environ.get("MJW_CF_BAKE", "1") == "1"  # experiment
 _LEANREC = os.environ.get("MJW_CF_LEANREC", "1") == "1"
 _NP_LEAN = os.environ.get("MJW_NP_LEAN", "1") == "1"
 _PREC = os.environ.get("MJW_CF_PREC", "1") == "1"
-_HOIST = os.environ.get("MJW_CF_HOIST", "1") == "1"  # experiment  # experiment: static pair records (io m._contact_prec)
+_HOIST = (
+  os.environ.get("MJW_CF_HOIST", "0") == "1"
+)  # experiment (slower: 80 registers)  # experiment: static pair records (io m._contact_prec)
 
 
 def np_lean(m: types.Model, d: types.Data) -> bool:
@@ -145,6 +147,7 @@ _SRC = r"""
 #define NPLEAN {NPLEAN}
 #define PREC {PREC}
 #define ATOM2 {ATOM2}
+#define JU {JU}
 #define MINMU {MINMU}f
 #define LEANREC {LEANREC}
 #define NLB {NLB}
@@ -343,8 +346,57 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   for (int q = 0; q < lane && rest; q++) rest &= rest - 1;  // this lane's first entry
 #endif
   // (PADJ: a record's frame rows in full, zeros past the support, each sector by one store: no partial sectors)
-  const int kmax = (PADJ && hs >= 0) ? HK : rownnz;
-  for (int kc = lane; kc < kmax; kc += NL) {{  // kc: ascending index, nnz: the (descending) sparse order
+#if JU && PADJ  // (record contacts: the HK / NL entries' loads first, all in flight, then their rows)
+  if (hs >= 0) {{
+    constexpr int NU = (HK + NL - 1) / NL;
+    float cdu[NU][6], qvu[NU];
+    int dofu[NU];
+#pragma unroll
+    for (int u = 0; u < NU; u++) {{
+      const int kc = lane + u * NL;
+      dofu[u] = -1;
+      qvu[u] = 0.f;
+      for (int q = 0; q < 6; q++) cdu[u][q] = 0.f;
+      if (kc < rownnz) {{
+        const int dof = nth(smask, kc);
+        dofu[u] = dof;
+        const float2* cd2 = reinterpret_cast<const float2*>(&A2(float, cdof_in, w, dof));
+        const float2 ca = cd2[0], cb = cd2[1], cc = cd2[2];
+        cdu[u][0] = ca.x; cdu[u][1] = ca.y; cdu[u][2] = cb.x; cdu[u][3] = cb.y; cdu[u][4] = cc.x; cdu[u][5] = cc.y;
+        qvu[u] = A2(float, qvel_in, w, dof);
+      }}
+    }}
+#pragma unroll
+    for (int u = 0; u < NU; u++) {{
+      const int kc = lane + u * NL;
+      if (kc >= HK) break;
+      float j0 = 0.f, j1 = 0.f, j2 = 0.f;
+      if (dofu[u] >= 0) {{
+        const float* cd = cdu[u];
+        const bool on2 = (bm2 >> dofu[u]) & 1ull;
+        const float* c = on2 ? c2 : c1;
+        const float o0 = P[0] - c[0], o1 = P[1] - c[1], o2 = P[2] - c[2];
+        const float sg = on2 ? 1.f : -1.f;
+        const float jp0 = sg * (cd[3] + cd[1] * o2 - cd[2] * o1);
+        const float jp1 = sg * (cd[4] + cd[2] * o0 - cd[0] * o2);
+        const float jp2 = sg * (cd[5] + cd[0] * o1 - cd[1] * o0);
+        j0 = F[0] * jp0 + F[1] * jp1 + F[2] * jp2;
+        if (condim > 1) {{
+          j1 = F[3] * jp0 + F[4] * jp1 + F[5] * jp2;
+          j2 = F[6] * jp0 + F[7] * jp1 + F[8] * jp2;
+        }}
+        a0 += j0 * qvu[u];
+        a1 += j1 * qvu[u];
+        a2 += j2 * qvu[u];
+      }}
+      float* hj = &A2(float, hJ_out, w, hs * 3 * HK + kc);
+      hj[0] = j0;
+      hj[HK] = j1;
+      hj[2 * HK] = j2;
+    }}
+  }} else
+#endif
+  for (int kc = lane, kmax = (PADJ && hs >= 0) ? HK : rownnz; kc < kmax; kc += NL) {{  // kc: ascending index, nnz: the (descending) sparse order
     float j0 = 0.f, j1 = 0.f, j2 = 0.f;
     if (kc < rownnz) {{
       const int nnz = rownnz - 1 - kc;
@@ -536,7 +588,8 @@ def _contact_rows_native(
     CDOF2=int(os.environ.get("MJW_CF_CDOF2", "1") == "1"),
     NPLEAN=int(nplean),
     PREC=int(prec_on),
-    ATOM2=int(os.environ.get("MJW_CF_ATOM2", "1") == "1"),
+    ATOM2=int(os.environ.get("MJW_CF_ATOM2", "0") == "1"),
+    JU=int(os.environ.get("MJW_CF_JU", "1") == "1"),
     MINMU=repr(float(types.MJ_MINMU)),
     LEANREC=int(leanrec),
     NLB=nl.bit_length() - 1,
