@@ -141,6 +141,7 @@ _SRC = r"""
 // stored with an L2 evict-last policy (kin_cn.l2hint: only while they fit the L2)
 #define L2HINT @L2HINT@
 #define RS @RS@  // experiment (MJW_KIN_RS): subtree sums by doubling in RS levels (lane = body), 0: loops
+#define MPF @MPF@  // experiment (MJW_KIN_MPF): M's entry pairs prefetched
 #define PPJ @PPJ@  // experiment (MJW_KIN_PPJ): poses by pointer jumping in PPJ steps (lane = body)
 #define VPJ @VPJ@  // experiment (MJW_KIN_VPJ): cvel / cacc by pointer jumping in VPJ steps (lane = body)
 #define SSK @SSK@  // experiment (MJW_KIN_SSK): crb by a static schedule of SSK ops per lane
@@ -1124,6 +1125,16 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 #endif
     const float d0 = __shfl_sync(FULL, dg0, mi & 31), d1 = __shfl_sync(FULL, dg1, mi & 31);
     if (!inb) continue;
+#elif MPF && defined(SH0_M_colind) && PACK  // (every round's entry pair loaded up front, all in flight)
+  constexpr int NMR = (SH0_M_colind + 31) / 32;
+  int mpr[NMR];
+#pragma unroll
+  for (int r = 0; r < NMR; r++) mpr[r] = lane + 32 * r < SH0_M_colind ? AT1(int, M_hinit_i, lane + 32 * r) : 0;
+#pragma unroll
+  for (int r = 0; r < NMR; r++) {
+    const int madr = lane + 32 * r;
+    if (madr >= SH0_M_colind) break;
+    const int mp = mpr[r], mi = mp & 255, mj = mp >> 8;
 #else
   for (int madr = lane; madr < M_colind.shape[0]; madr += 32) {
 #if PACK
@@ -1563,6 +1574,7 @@ def _kinematics_native(
     "L2HINT": l2hint,
     "SSK": ssk if (3 + 4 + 3) * nbody % 2 == 0 else 0,
     "VPJ": vpj if (nbody <= 32 and vel and not vwrite) else 0,
+    "MPF": int(os.environ.get("MJW_KIN_MPF", "1") == "1"),
     "PPJ": ppj if (nbody <= 32 and os.environ.get("MJW_KIN_LOCALT", "1") == "1") else 0,
     "RS": max(1, (nbody - 1).bit_length()) if (_RS and 1 < nbody <= 32 and with_com and geom_mode != 1) else 0,
     "COMPACT2": int(compact2),
