@@ -1253,35 +1253,29 @@ for (int it = 0; it <= opt_iterations; it++) {{
         lt0[tt] *= inv0;
         lt1[tt] = (lt1[tt] - lt0[tt] * l10) * inv1;
       }}
-      float l0 = 0.f, l1 = 0.f;
-      if (lane > k && lane < NH) {{
-        l0 = win[0] * inv0;
-        sL[TRI(lane, k)] = l0;
-      }}
+      const float l0 = lane > k && lane < NH ? win[0] * inv0 : 0.f;
+      const float l1 = lane > k + 1 && lane < NH ? (win[1] - l0 * l10) * inv1 : 0.f;
+      if (lane > k && lane < NH) sL[TRI(lane, k)] = l0;
       if (lane > k + 1 && lane < NH) {{
-        l1 = (win[1] - l0 * l10) * inv1;
         sL[TRI(lane, k + 1)] = l1;
         sbx[bo + lane - k - 2] = l0;
         sbx[bo + 32 + lane - k - 2] = l1;
       }}
-      if (lane == k) {{
-        id0 = inv0;
-        y = y0k;
-      }} else if (lane == k + 1) {{
-        id0 = inv1;
-        y = y1k;
-      }} else
-        y -= l0 * y0k + l1 * y1k;
+      // (selects, not branches: lanes k and k + 1 take the pivots' values)
+      const bool p0 = lane == k, p1 = lane == k + 1;
+      id0 = p0 ? inv0 : (p1 ? inv1 : id0);
+      y = p0 ? y0k : (p1 ? y1k : y - (l0 * y0k + l1 * y1k));
+      if (lane < NT) {{
+        float a0 = lt0[0], a1 = lt1[0];
+#pragma unroll
+        for (int tt = 1; tt < NT; tt++)
+          if (lane == tt) {{ a0 = lt0[tt]; a1 = lt1[tt]; }}
+        sL[TRI(NH + lane, k)] = a0;
+        sL[TRI(NH + lane, k + 1)] = a1;
+      }}
 #pragma unroll
       for (int tt = 0; tt < NT; tt++) {{
-        if (lane == k) {{
-          T[tt] = lt0[tt];
-          sL[TRI(NH + tt, k)] = lt0[tt];
-        }} else if (lane == k + 1) {{
-          T[tt] = lt1[tt];
-          sL[TRI(NH + tt, k + 1)] = lt1[tt];
-        }} else
-          T[tt] -= lt0[tt] * l0 + lt1[tt] * l1;
+        T[tt] = p0 ? lt0[tt] : (p1 ? lt1[tt] : T[tt] - (lt0[tt] * l0 + lt1[tt] * l1));
         bt[tt] -= lt0[tt] * y0k + lt1[tt] * y1k;
 #pragma unroll
         for (int tu = 0; tu <= tt; tu++) TB[TRI(tt, tu)] -= lt0[tt] * lt0[tu] + lt1[tt] * lt1[tu];
