@@ -1590,7 +1590,7 @@ def _kinematics_native(
     "VPJ": vpj if (nbody <= 32 and vel and not vwrite) else 0,
     "MPF": int(os.environ.get("MJW_KIN_MPF", "1") == "1"),
     "PPJ": ppj if (nbody <= 32 and os.environ.get("MJW_KIN_LOCALT", "1") == "1") else 0,
-    "RS": max(1, (nbody - 1).bit_length()) if (_RS and 1 < nbody <= 32 and with_com and geom_mode != 1) else 0,
+    "RS": nbody.bit_length() if (_RS and 1 < nbody <= 32 and with_com and geom_mode != 1) else 0,
     "COMPACT2": int(compact2),
     "O_QV": o_qv,
     "MONE": int(_MONE),
