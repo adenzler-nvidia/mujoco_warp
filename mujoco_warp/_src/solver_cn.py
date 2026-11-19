@@ -26,7 +26,8 @@ import warp as wp
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
-_MAXREG = int(os.environ.get("MJW_CN_MAXREG", "0"))
+# the solve's register cap (0: none; -1: 128 below sm_100, where 129 from Warp 1.20's headers cost 2%)
+_MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
 # the support pair table: 0 shared memory, 1 constant memory (divergent reads: slow), 2 per-lane registers
@@ -1898,6 +1899,7 @@ def _solve_cn(
   sparsem: bool = False,
   nm: int = 0,
   leanout: bool = False,
+  maxreg: int = 0,
   layout: tuple = (),
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
@@ -2110,7 +2112,7 @@ def _solve_cn(
     enable_backward=False,
     module_options={"fast_math": True, "lineinfo": os.environ.get("MJW_CN_LINEINFO") == "1"},
     **_NOSPEC,
-    cuda_max_registers=_MAXREG or None,
+    cuda_max_registers=maxreg or None,
   )
   def kernel(
     opt_tolerance: wp.array[float],
@@ -2387,6 +2389,7 @@ def launch(
     sparsem,
     m.nM,
     lean_out(m, d),
+    _MAXREG if _MAXREG >= 0 else (128 if d.qpos.device.arch < 100 else 0),
   )
   kernel = _solve_cn(*cn_fac)
   cn_args = [
