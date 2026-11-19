@@ -2150,64 +2150,63 @@ _ORDER_MB_NB = 128
   constexpr int NB = """
   + str(_ORDER_MB_NB)
   + """;
-  __shared__ int pre[NB];
-  __shared__ int lastb;
-  const int t = threadIdx.x, n = nefc_in.shape[0], w = blockIdx.x * blockDim.x + t;
+  const int n = nefc_in.shape[0], w = blockIdx.x * blockDim.x + threadIdx.x;
   if (w < n) {  // cost nefc (niter + 1), buckets of a fixed width over its bound, heaviest first
     const int c = min(nefc_in.data[w], njmax) * (niter_in.data[w] + 1);
     const int b = NB - 1 - min(c / width, NB - 1);
     key_out.data[w] = (b << 24) | atomicAdd(&hist.data[b], 1);
   }
-  __threadfence();
-  __syncthreads();
-  if (t == 0) lastb = atomicAdd(&done.data[0], 1) == (int)gridDim.x - 1;
-  __syncthreads();
-  if (!lastb) return;
-  __threadfence();
-  if (t < 32) {  // exclusive prefix over the buckets, NB / 32 per lane
+  """
+)
+def _order_mb_key(
+  njmax: int, width: int, nefc_in: wp.array[int], niter_in: wp.array[int], hist: wp.array[int], key_out: wp.array[int]
+): ...
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _order_mb1(
+  njmax: int, width: int, nefc_in: wp.array[int], niter_in: wp.array[int], hist: wp.array[int], key_out: wp.array[int]
+):
+  _order_mb_key(njmax, width, nefc_in, niter_in, hist, key_out)
+
+
+@wp.func_native(
+  """
+  constexpr int NB = """
+  + str(_ORDER_MB_NB)
+  + """;
+  __shared__ int pre[NB];
+  __shared__ int lastb;
+  const int t = threadIdx.x, n = key_in.shape[0], w = blockIdx.x * blockDim.x + t;
+  if (t < 32) {  // exclusive prefix over the buckets (every block), NB / 32 per lane
     constexpr int PL = NB / 32;
     int v[PL], sum = 0;
-    for (int k = 0; k < PL; k++) { v[k] = __ldcg(&hist.data[t * PL + k]); sum += v[k]; }
+    for (int k = 0; k < PL; k++) { v[k] = hist.data[t * PL + k]; sum += v[k]; }
     int incl = sum;
     for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, incl, o); if (t >= o) incl += y; }
     int o = incl - sum;
     for (int k = 0; k < PL; k++) { pre[t * PL + k] = o; o += v[k]; }
   }
   __syncthreads();
-  #pragma unroll 4
-  for (int v = t; v < n; v += blockDim.x) {
-    const int k = __ldcg(&key_out.data[v]);
-    order_out.data[pre[k >> 24] + (k & 0xffffff)] = v;
+  if (w < n) {
+    const int k = key_in.data[w];
+    order_out.data[pre[k >> 24] + (k & 0xffffff)] = w;
   }
   __syncthreads();
-  if (t < NB) hist.data[t] = 0;  // (ready for the next call)
-  if (t == 0) done.data[0] = 0;
+  if (t == 0) lastb = atomicAdd(&done.data[0], 1) == (int)gridDim.x - 1;
+  __syncthreads();
+  if (lastb) {  // (every block has read the histogram: ready it for the next call)
+    if (t < NB) hist.data[t] = 0;
+    if (t == 0) done.data[0] = 0;
+  }
   """
 )
-def _order_mb_block(
-  njmax: int,
-  width: int,
-  nefc_in: wp.array[int],
-  niter_in: wp.array[int],
-  hist: wp.array[int],
-  done: wp.array[int],
-  key_out: wp.array[int],
-  order_out: wp.array[int],
-): ...
+def _order_mb_scatter(key_in: wp.array[int], hist: wp.array[int], done: wp.array[int], order_out: wp.array[int]): ...
 
 
 @wp.kernel(enable_backward=False, module="unique")
-def _order_mb(
-  njmax: int,
-  width: int,
-  nefc_in: wp.array[int],
-  niter_in: wp.array[int],
-  hist: wp.array[int],
-  done: wp.array[int],
-  key_out: wp.array[int],
-  order_out: wp.array[int],
-):
-  _order_mb_block(njmax, width, nefc_in, niter_in, hist, done, key_out, order_out)
+def _order_mb2(key_in: wp.array[int], hist: wp.array[int], done: wp.array[int], order_out: wp.array[int]):
+  _order_mb_scatter(key_in, hist, done, order_out)
 
 
 _ORDER_MB_BUF = {}
@@ -2229,13 +2228,9 @@ def _order(d: types.Data, m: types.Model | None = None) -> wp.array:
     _, hist, done, keys = _ORDER_MB_BUF[key]
     order = wp.empty(n, dtype=int)
     width = max(1, (d.njmax * (int(m.opt.iterations) + 1) + _ORDER_MB_NB - 1) // _ORDER_MB_NB)
-    wp.launch(
-      _order_mb,
-      dim=(n + 1023) // 1024 * 1024,
-      inputs=[d.njmax, width, d.nefc, d.solver_niter, hist, done],
-      outputs=[keys, order],
-      block_dim=1024,
-    )
+    nb = (n + 255) // 256 * 256
+    wp.launch(_order_mb1, dim=nb, inputs=[d.njmax, width, d.nefc, d.solver_niter, hist], outputs=[keys], block_dim=256)
+    wp.launch(_order_mb2, dim=nb, inputs=[keys, hist, done], outputs=[order], block_dim=256)
     return order
   if _ORDER1 and d.nefc.device.is_cuda:  # (one block: shared-memory histogram, no global atomics or memset)
     order = wp.empty(n, dtype=int)
