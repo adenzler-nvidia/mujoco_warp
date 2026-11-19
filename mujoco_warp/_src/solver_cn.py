@@ -92,6 +92,7 @@ _SRC = r"""
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
 #define FSEG {FSEG}
+#define FPAIR {FPAIR}
 #define JV4 {JV4}
 #define JVL {JVL}
 #define STALE {STALE}
@@ -177,8 +178,9 @@ __shared__ float sV[5 * NV], sJar[NR], sJv[NR];
 #if GJALIAS
 #define sGJ sJv
 #define sbx sJv
+static_assert(!FPAIR || NR >= 128, "FPAIR: two double-buffered columns in sJv");
 #else
-__shared__ __align__(16) float sGJbx[(NGJ > 2 * (HS + 32)) ? NGJ : 2 * (HS + 32)];
+__shared__ __align__(16) float sGJbx[(NGJ > 2 * (HS + 32)) ? (NGJ > 128 ? NGJ : 128) : (FPAIR ? 128 : 2 * (HS + 32))];
 #define sGJ sGJbx
 #define sbx sGJbx
 #endif
@@ -1215,6 +1217,82 @@ for (int it = 0; it <= opt_iterations; it++) {{
     float y = lane < NH ? sV[V_GRAD + lane] : 0.f;
     __syncwarp();
     float dn = win[0];
+#if FPAIR
+    // two columns per step: both pivots, the y and tail entries by shuffles, every lane derives column k + 1's
+    // multipliers itself; one broadcast round trip and a rank-2 window update per pair
+#pragma unroll
+    for (int seg = 0; seg < NH / FSEG; seg++)
+#pragma unroll 1
+    for (int k = seg * FSEG; k < (seg + 1) * FSEG; k += 2) {{
+#define WB2 (NH - 2 - seg * FSEG)
+      const int bo = ((k >> 1) & 1) * 64;
+      const float dk = __shfl_sync(FULL, win[0], k);
+      const float ak1 = __shfl_sync(FULL, win[0], k + 1);
+      const float dk1 = __shfl_sync(FULL, win[1], k + 1);
+      const float yk = __shfl_sync(FULL, y, k), yk1 = __shfl_sync(FULL, y, k + 1);
+      float lt0[NT1], lt1[NT1];
+#pragma unroll
+      for (int tt = 0; tt < NT; tt++) {{
+        lt0[tt] = __shfl_sync(FULL, T[tt], k);
+        lt1[tt] = __shfl_sync(FULL, T[tt], k + 1);
+      }}
+      const float inv0 = 1.f / sqrtf(fmaxf(dk, MINVAL));
+      const float l10 = ak1 * inv0;
+      const float inv1 = 1.f / sqrtf(fmaxf(dk1 - l10 * l10, MINVAL));
+      const float y0k = yk * inv0;
+      const float y1k = (yk1 - l10 * y0k) * inv1;
+#pragma unroll
+      for (int tt = 0; tt < NT; tt++) {{
+        lt0[tt] *= inv0;
+        lt1[tt] = (lt1[tt] - lt0[tt] * l10) * inv1;
+      }}
+      float l0 = 0.f, l1 = 0.f;
+      if (lane > k && lane < NH) {{
+        l0 = win[0] * inv0;
+        sL[TRI(lane, k)] = l0;
+      }}
+      if (lane > k + 1 && lane < NH) {{
+        l1 = (win[1] - l0 * l10) * inv1;
+        sL[TRI(lane, k + 1)] = l1;
+        sbx[bo + lane - k - 2] = l0;
+        sbx[bo + 32 + lane - k - 2] = l1;
+      }}
+      if (lane == k) {{
+        id0 = inv0;
+        y = y0k;
+      }} else if (lane == k + 1) {{
+        id0 = inv1;
+        y = y1k;
+      }} else
+        y -= l0 * y0k + l1 * y1k;
+#pragma unroll
+      for (int tt = 0; tt < NT; tt++) {{
+        if (lane == k) {{
+          T[tt] = lt0[tt];
+          sL[TRI(NH + tt, k)] = lt0[tt];
+        }} else if (lane == k + 1) {{
+          T[tt] = lt1[tt];
+          sL[TRI(NH + tt, k + 1)] = lt1[tt];
+        }} else
+          T[tt] -= lt0[tt] * l0 + lt1[tt] * l1;
+        bt[tt] -= lt0[tt] * y0k + lt1[tt] * y1k;
+#pragma unroll
+        for (int tu = 0; tu <= tt; tu++) TB[TRI(tt, tu)] -= lt0[tt] * lt0[tu] + lt1[tt] * lt1[tu];
+      }}
+      __syncwarp();
+#pragma unroll
+      for (int grp = 0; grp < (NH + 1) / 4; grp++) {{
+        if (4 * grp >= WB2) break;
+        const float4 c = *reinterpret_cast<const float4*>(&sbx[bo + 4 * grp]);
+        const float4 e = *reinterpret_cast<const float4*>(&sbx[bo + 32 + 4 * grp]);
+        const float cc[4] = {{c.x, c.y, c.z, c.w}}, ee[4] = {{e.x, e.y, e.z, e.w}};
+#pragma unroll
+        for (int jj = 0; jj < 4; jj++)
+          if (4 * grp + jj < WB2) win[4 * grp + jj] = win[4 * grp + jj + 2] - l0 * cc[jj] - l1 * ee[jj];
+      }}
+    }}
+#undef WB2
+#else
 #if FSEG  // (segments of FSEG columns, each with a compile-time window bound: FSHRINK's saving, less code)
 #pragma unroll
     for (int seg = 0; seg < (NH + FSEG - 1) / FSEG; seg++)
@@ -1292,6 +1370,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
       win[NH - 1] = 0.f;
     }}
 #undef WBOUND
+#endif
     // the tail block (every lane), forward and backward
     float xt[NT1];
 #pragma unroll
@@ -1702,7 +1781,10 @@ def _solve_cn(
     JVG=int(__import__("os").environ.get("MJW_CN_JVG", "0") == "1"),
     FSHFL=int(_FSHFL),
     FSHRINK=int(_FSHRINK),
-    FSEG=_FSEG,  # (slower: the solve is latency- and register-bound)
+    FSEG=_FSEG,
+    FPAIR=int(
+      _FPAIR and nv > 32 and _FSEG > 0 and _FSEG % 2 == 0 and 32 % _FSEG == 0
+    ),  # (slower: the solve is latency- and register-bound)
     MV2=int(__import__("os").environ.get("MJW_CN_MV2", "0") == "1"),  # (neutral)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
@@ -2197,6 +2279,7 @@ _BAKE_IMPL = os.environ.get("MJW_CN_BAKE_IMPL", "0") == "1"  # experiment: impli
 _BAKE_SOLVE = os.environ.get("MJW_CN_BAKE_SOLVE", "0") == "1"  # experiment: the solve with baked layouts
 _FSHFL = os.environ.get("MJW_CN_FSHFL", "0") == "1"  # experiment: factorization multiplier by shuffle (solve; slower)
 _FSHRINK = os.environ.get("MJW_CN_FSHRINK", "0") == "1"  # experiment: unrolled columns, shrinking window (solve; +16%)
+_FPAIR = os.environ.get("MJW_CN_FPAIR", "0") == "1"  # experiment: the solve's factorization two columns per step
 _FSEG = int(os.environ.get("MJW_CN_FSEG", "4"))  # experiment: the solve's columns in segments with a static window bound
 _FSHRINK_IMPL = os.environ.get("MJW_CN_FSHRINK_IMPL", "1") == "1"  # experiment: the same in implicitfast
 _FSHFL_IMPL = os.environ.get("MJW_CN_FSHFL_IMPL", "0") == "1"  # experiment: the same in implicitfast (slower)
@@ -2293,6 +2376,7 @@ _IMPL_SRC = r"""
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
 #define FSEG 0
+#define FPAIR 0
 #define MINVAL {MINVAL}f
 #define FULL 0xffffffffu
 #define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
