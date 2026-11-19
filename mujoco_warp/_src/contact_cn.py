@@ -32,6 +32,7 @@ _NL = int(os.environ.get("MJW_CF_NL", "8"))
 _BAKE = os.environ.get("MJW_CF_BAKE", "1") == "1"  # experiment
 _LEANREC = os.environ.get("MJW_CF_LEANREC", "1") == "1"
 _NP_LEAN = os.environ.get("MJW_NP_LEAN", "1") == "1"
+_PREC = os.environ.get("MJW_CF_PREC", "1") == "1"  # experiment: static pair records (io m._contact_prec)
 
 
 def np_lean(m: types.Model, d: types.Data) -> bool:
@@ -141,6 +142,8 @@ _SRC = r"""
 #define NTHBIT {NTHBIT}
 #define CDOF2 {CDOF2}
 #define NPLEAN {NPLEAN}
+#define PREC {PREC}
+#define FAKEATOM {FAKEATOM}
 #define MINMU {MINMU}f
 #define LEANREC {LEANREC}
 #define NLB {NLB}
@@ -173,12 +176,22 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   const int ndim = condim == 1 ? 1 : 2 * (condim - 1);
   const int w = A1(int, worldid_in, conid);
   const int* gg = &A1(int, geom_in, conid);
+#if PREC  // (the pair's static handles in one 48-byte record: io m._contact_prec)
+  const int4* rp_ = reinterpret_cast<const int4*>(&A2(int, prec, gg[0] * ngeom_t + gg[1], 0));
+  const int4 ra_ = rp_[0], rb_ = rp_[1], rc_ = rp_[2];
+  const int gb1 = ra_.x, gb2 = ra_.y, body1 = ra_.z, body2 = ra_.w;
+#else
   const int gb1 = A1(int, geom_bodyid, gg[0]), gb2 = A1(int, geom_bodyid, gg[1]);
   const int body1 = A1(int, body_weldid, gb1), body2 = A1(int, body_weldid, gb2);
+#endif
 #if NPLEAN
   // collision_core.contact_material_params (geom pairs only: np_lean): friction[0], solref, solimp
   float pf0, psr[2], psi[5];
+#if PREC
+  const int pid = rb_.z;
+#else
   const int pid = A1(int, geom_pair_table, gg[0] * ngeom_t + gg[1]);
+#endif
   if (pid >= 0) {{  // an explicit pair's parameters (contact_material_params' pairid > -1 branch)
     pf0 = fmaxf(MINMU, A2(float, pair_friction, w % pair_friction.shape[0], pid));
     const float* r = &A2(float, pair_solref, w % pair_solref.shape[0], pid);
@@ -220,13 +233,23 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
 #endif
 
   // the support: the dofs on exactly one of the two chains (ancestor dof masks), ascending
+#if PREC
+  const unsigned long long smask = (unsigned long long)(unsigned)rc_.x | ((unsigned long long)(unsigned)rc_.y << 32);
+  const unsigned long long bm2 = (unsigned long long)(unsigned)rc_.z | ((unsigned long long)(unsigned)rc_.w << 32);
+#else
   const unsigned long long bm2 = A1(unsigned long long, body_dofmask, body2);
   const unsigned long long smask = A1(unsigned long long, body_dofmask, body1) ^ bm2;
+#endif
   const int rownnz = __popcll(smask);
 
   // storage, rows, record slot (constraint._reserve_efc_nnz; no jtdaj: the fused solvers do not read it)
   int rowadr = 0, base = 0, hs = -1;
+#if FAKEATOM  // (timing experiment only: no reservations, wrong results)
+  if (lane == 0) {{ rowadr = 0; base = (conid * 4) % max(njmax - 8, 1); hs = conid % hncs; }}
+  if (0) {{
+#else
   if (lane == 0) {{
+#endif
     const int nr = min(ndim, njmax - nefc_out.data[w]);
     if (nr > 0) {{
       rowadr = atomicAdd(&efc_nnz_out.data[w], nr * rownnz);
@@ -273,8 +296,13 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   const float mu1 = condim > 1 ? A2(float, friction2d_in, conid, 0) : 0.f;
   const float mu2 = condim > 1 ? A2(float, friction2d_in, conid, 1) : 0.f;
 #endif
+#if PREC
+  const float* c1 = &A2(float, subtree_com_in, w, rb_.x);
+  const float* c2 = &A2(float, subtree_com_in, w, rb_.y);
+#else
   const float* c1 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body1));
   const float* c2 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body2));
+#endif
   float a0 = 0.f, a1 = 0.f, a2 = 0.f;
 #if NTHBIT  // (the kc-th dof of the chain mask directly, no bit walks)
   auto nth = [](unsigned long long mk, int n) {{
@@ -426,7 +454,13 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
 
 @cache_kernel
 def _contact_rows_native(
-  hk: int, lean_rows: bool = False, nl: int = 8, leanrec: bool = False, nplean: bool = False, layout: tuple = ()
+  hk: int,
+  lean_rows: bool = False,
+  nl: int = 8,
+  leanrec: bool = False,
+  nplean: bool = False,
+  layout: tuple = (),
+  prec_on: bool = False,
 ):
   src = _SRC.format(
     HK=hk,
@@ -435,6 +469,8 @@ def _contact_rows_native(
     NTHBIT=int(os.environ.get("MJW_CF_NTHBIT", "1") == "1"),
     CDOF2=int(os.environ.get("MJW_CF_CDOF2", "1") == "1"),
     NPLEAN=int(nplean),
+    PREC=int(prec_on),
+    FAKEATOM=int(os.environ.get("MJW_CF_FAKEATOM", "0") == "1"),
     MINMU=repr(float(types.MJ_MINMU)),
     LEANREC=int(leanrec),
     NLB=nl.bit_length() - 1,
@@ -516,6 +552,7 @@ def _contact_rows_native(
     pair_friction: wp.array2d[types.vec5],
     pair_solref: wp.array2d[wp.vec2],
     pair_solimp: wp.array2d[types.vec5],
+    prec: wp.array2d[int],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -581,6 +618,7 @@ def _contact_rows_native(
     pair_friction: wp.array2d[types.vec5],
     pair_solref: wp.array2d[wp.vec2],
     pair_solimp: wp.array2d[types.vec5],
+    prec: wp.array2d[int],
   ):
     tid = wp.tid()
     rows(
@@ -646,6 +684,7 @@ def _contact_rows_native(
       pair_friction,
       pair_solref,
       pair_solimp,
+      prec,
     )
 
   return kernel
@@ -664,7 +703,8 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
   if contact_cw.applicable(m, d, hk, nplean):  # (experiment: a warp per world, no atomics)
     contact_cw.launch(m, d, hk, efc_nnz, frame2d, hand, hncs, lean_rows, leanrec)
     return
-  kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean)
+  prec = getattr(m, "_contact_prec", None) if _PREC else None
+  kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean, (), prec is not None)
   args = [
     m.opt.timestep,
     int(m.opt.disableflags),
@@ -724,9 +764,10 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
     m.pair_friction,
     m.pair_solref,
     m.pair_solimp,
+    prec,
   ]
   if _BAKE:  # (array layouts as compile-time constants, kin_cn._bake)
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
-    kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean, kin_cn.layout_of(kernel, args))
+    kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean, kin_cn.layout_of(kernel, args), prec is not None)
   wp.launch(kernel, dim=dim // 8 * _NL, inputs=args)

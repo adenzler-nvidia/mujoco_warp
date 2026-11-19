@@ -15,7 +15,7 @@ import warp as wp
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
-_ON = os.environ.get("MJW_CW", "1") == "1"
+_ON = os.environ.get("MJW_CW", "0") == "1"  # (slower: per-world latency; see ANALYSIS_8K)
 _G = int(os.environ.get("MJW_CW_G", "8"))  # lanes per world (32 / G worlds per warp)
 _MINB = int(os.environ.get("MJW_CW_MINB", "0"))  # experiment: __launch_bounds__ min blocks (of 128) per SM
 _LB = (128, _MINB) if _MINB else None
