@@ -969,7 +969,8 @@ _SIDE = {}
 
 def _side_stream(device, i: int = 0):
   if (device.ordinal, i) not in _SIDE:
-    _SIDE[(device.ordinal, i)] = wp.Stream(device)
+    prio = int(__import__("os").environ.get(f"MJW_SIDE_PRIO{i}", "0"))  # experiment: lower is higher priority
+    _SIDE[(device.ordinal, i)] = wp.Stream(device, priority=prio)
   return _SIDE[(device.ordinal, i)]
 
 
