@@ -143,7 +143,8 @@ _SRC = r"""
 #define RS @RS@  // experiment (MJW_KIN_RS): subtree sums by doubling in RS levels (lane = body), 0: loops
 #define MPF @MPF@
 #define QVPF @QVPF@
-#define LPF @LPF@  // experiment (MJW_KIN_LPF): the rows' loads at the kernel start
+#define LPF @LPF@
+#define FPF @FPF@  // experiment (MJW_KIN_FPF): the force stage's index chains and joint state at the start  // experiment (MJW_KIN_LPF): the rows' loads at the kernel start
 #define BPK @BPK@  // experiment (MJW_KIN_BPK): the bodies' topology from one static record each  // experiment (MJW_KIN_QVPF): qvel prefetched at the kernel start  // experiment (MJW_KIN_MPF): M's entry pairs prefetched
 #define PPJ @PPJ@  // experiment (MJW_KIN_PPJ): poses by pointer jumping in PPJ steps (lane = body)
 #define VPJ @VPJ@  // experiment (MJW_KIN_VPJ): cvel / cacc by pointer jumping in VPJ steps (lane = body)
@@ -284,6 +285,40 @@ float lpfl[(NV_REAL + 31) / 32];
 #pragma unroll
 for (int r = 0; r < (NV_REAL + 31) / 32; r++) lpfl[r] = lane + 32 * r < NV_REAL ? BAT(float, dof_frictionloss, lane + 32 * r) : 0.f;
 #endif
+#endif
+#if FRC && FPF  // (the force stage's dependent index chains and joint state, loaded at the start)
+int fpa_dof = 0, fpa_ua = 0;
+float fpa_q = 0.f, fpa_c = 0.f;
+if (lane < NU) {
+  const int jnt = (&AT1(int, actuator_trnid, lane))[0];
+  fpa_dof = AT1(int, jnt_dofadr, jnt);
+  fpa_q = qpos[AT1(int, jnt_qposadr, jnt)];
+#if ACT
+  fpa_ua = AT1(int, actuator_ctrladr, lane);
+  fpa_c = AT(float, ctrl_in, w, fpa_ua);
+#endif
+}
+int fpd_pk[(NV_REAL + 31) / 32], fpd_jt[(NV_REAL + 31) / 32];
+float fpd_q[(NV_REAL + 31) / 32];
+#pragma unroll
+for (int r = 0; r < (NV_REAL + 31) / 32; r++) {
+  const int d = lane + 32 * r;
+  fpd_pk[r] = 0;
+  fpd_jt[r] = -1;
+  fpd_q[r] = 0.f;
+  if (d < NV_REAL) {
+    fpd_pk[r] = AT1(int, dof_jntid, d);
+#if PACK
+    const int jnt = fpd_pk[r] & 255;
+#else
+    const int jnt = fpd_pk[r];
+#endif
+#if SPRING
+    fpd_jt[r] = AT1(int, jnt_type, jnt);
+    fpd_q[r] = qpos[AT1(int, jnt_qposadr, jnt)];
+#endif
+  }
+}
 #endif
 // lane l owns bodies l + 32 k: model data and joint state up front, the level loop waits on parents only
 int o_pid[NBK], o_lev[NBK], o_kind[NBK], o_jntadr[NBK], o_jntnum[NBK], o_jtype[NBK], o_dofadr[NBK];
@@ -932,6 +967,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       RSUM(v, F6, n, 6);
     }
 #endif
+#pragma unroll
     for (int d0 = 0; d0 < ((ABL & 4) ? 0 : NV_REAL); d0 += 32) {  // qfrc_bias = cdof . (subtree sum of the body forces)
       const int d = d0 + lane;
 #if RS
@@ -948,7 +984,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 #endif
       const float* c = sh + O_CDOF + 6 * d;
       const float bias = c[0] * t6[0] + c[1] * t6[1] + c[2] * t6[2] + c[3] * t6[3] + c[4] * t6[4] + c[5] * t6[5];
-      rbias[d >> 5] = bias;  // (the force stage's lane for dof d is this one)
+      rbias[d0 >> 5] = bias;  // (the force stage's lane for dof d is this one)
       if (!(SKIP & 64) || !FRC) AT(float, qfrc_bias_out, w, d) = bias;
     }
     __syncwarp();
@@ -967,10 +1003,16 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
     __shared__ float sAF[NU > 0 ? NU : 1];
 #endif
     for (int a = lane; a < NU; a += 32) {
+#if FPF
+      const int dof = fpa_dof;
+      const float gear = BAT(float, actuator_gear, a);
+      const float len = fpa_q * gear, vel = gear * qv[dof];
+#else
       const int jnt = (&AT1(int, actuator_trnid, a))[0];
       const int dof = AT1(int, jnt_dofadr, jnt), qa = AT1(int, jnt_qposadr, jnt);
       const float gear = BAT(float, actuator_gear, a);
       const float len = AT(float, qpos_in, w, qa) * gear, vel = gear * qv[dof];
+#endif
       if (!(SKIP & 16)) {
       AT(float, actuator_length_out, w, a) = len;
       }
@@ -985,8 +1027,13 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       }
       float force = 0.f;
 #if ACT
+#if FPF
+      const int ua = fpa_ua;
+      float c = fpa_c;
+#else
       const int ua = AT1(int, actuator_ctrladr, a);
       float c = AT(float, ctrl_in, w, ua);
+#endif
 #if CLAMPCTRL
       if (AT1(bool, actuator_ctrllimited, ua)) {
         const float* cr = &BAT(float, actuator_ctrlrange, ua);
@@ -1009,8 +1056,13 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       sAF[a] = force;
     }
     __syncwarp();
-    for (int d = lane; d < NV_REAL; d += 32) {
-#if PACK  // (io: m._kin_pack, in dof_jntid's place)
+#pragma unroll
+    for (int kd = 0; kd < (NV_REAL + 31) / 32; kd++) {
+      const int d = lane + 32 * kd;
+      if (d >= NV_REAL) continue;
+#if FPF && PACK
+      const int pk = fpd_pk[kd], jnt = pk & 255, act = ((pk >> 16) & 255) - 2;
+#elif PACK  // (io: m._kin_pack, in dof_jntid's place)
       const int pk = AT1(int, dof_jntid, d), jnt = pk & 255, act = ((pk >> 16) & 255) - 2;
 #else
       const int jnt = AT1(int, dof_jntid, d), act = AT1(int, jnt_actuatorid, jnt);
@@ -1061,12 +1113,20 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 #endif
       if (idiag_out.data) AT(float, idiag_out, w, d) = idg;
 #if SPRING
+#if FPF
+      const int jt = fpd_jt[kd];
+#else
       const int jt = AT1(int, jnt_type, jnt);
+#endif
       if (jt == J_HINGE || jt == J_SLIDE) {
         const float st = BAT(float, jnt_stiffness, jnt), s0 = (&BAT(float, jnt_stiffnesspoly, jnt))[0], s1 = (&BAT(float, jnt_stiffnesspoly, jnt))[1];
         if (st != 0.f || s0 != 0.f || s1 != 0.f) {
           const int qa2 = AT1(int, jnt_qposadr, jnt);
+#if FPF
+          const float fdif = fpd_q[kd] - BAT(float, qpos_spring, qa2);
+#else
           const float fdif = AT(float, qpos_in, w, qa2) - BAT(float, qpos_spring, qa2);
+#endif
           spring = -fdif * (st + s0 * fdif + s1 * fdif * fdif);
         }
       }
@@ -1085,9 +1145,9 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       AT(float, qfrc_passive_out, w, d) = passive;
       }
 #if KW2  // (the bias comes later on this warp)
-      rpre[d >> 5] = passive + qa + AT(float, qfrc_applied_in, w, d);
+      rpre[kd] = passive + qa + AT(float, qfrc_applied_in, w, d);
 #else
-      AT(float, qfrc_smooth_out, w, d) = passive - rbias[d >> 5] + qa + AT(float, qfrc_applied_in, w, d);
+      AT(float, qfrc_smooth_out, w, d) = passive - rbias[kd] + qa + AT(float, qfrc_applied_in, w, d);
 #endif
     }
     __syncwarp();
@@ -1660,6 +1720,7 @@ def _kinematics_native(
     "MPF": int(os.environ.get("MJW_KIN_MPF", "1") == "1"),
     "QVPF": int(os.environ.get("MJW_KIN_QVPF", "1") == "1"),
     "LPF": int(os.environ.get("MJW_KIN_LPF", "1") == "1"),
+    "FPF": int(os.environ.get("MJW_KIN_FPF", "1") == "1" and nu <= 32),
     "BPK": int(bpk),
     "PPJ": ppj if (nbody <= 32 and os.environ.get("MJW_KIN_LOCALT", "1") == "1") else 0,
     "RS": nbody.bit_length() if (_RS and 1 < nbody <= 32 and with_com and geom_mode != 1) else 0,
