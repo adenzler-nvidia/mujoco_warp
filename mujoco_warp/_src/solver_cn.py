@@ -2466,7 +2466,7 @@ _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared 
 # experiment: -1 off, 0 refactor only when rows enter / leave the quadratic zone, k > 0 also rank-1 updates of the
 # factor for up to k such rows (slower: a rank-2 update costs about a refactorization)
 _UPD = int(os.environ.get("MJW_CN_UPD", "-1"))
-_CAP = int(os.environ.get("MJW_CN_CAP", "0"))  # experiment: capacitance directions for up to this many changed rows
+_CAP = int(os.environ.get("MJW_CN_CAP", "4"))  # experiment: capacitance directions for up to this many changed rows
 _STALE = int(os.environ.get("MJW_CN_STALE", "0"))  # experiment: keep the factor for up to this many changed rows
 _UPD_EPS = repr(float(os.environ.get("MJW_CN_UPD_EPS", "1e-2")))  # experiment: downdate precision floor
 _MSCAT = (
