@@ -93,6 +93,7 @@ _SRC = r"""
 #define FSHRINK {FSHRINK}
 #define FSEG {FSEG}
 #define FPAIR {FPAIR}
+#define HSETG {HSETG}
 #define JV4 {JV4}
 #define JVL {JVL}
 #define STALE {STALE}
@@ -607,11 +608,17 @@ __syncwarp();
 
 MARK(0);
 #if HSET
-static __constant__ unsigned int cHset[NSET] = {{{HSETS}}};  // a0 | a1 << 8 | a2 << 16 | b << 24 (255: none)
+#if HSETG  // (global, not constant: lanes read different entries, and the compiler may reload rSet in the loop)
+static __device__ unsigned int cHset[NSET] = {{{HSETS}}};  // a0 | a1 << 8 | a2 << 16 | b << 24 (255: none)
+#define HSETLD(i) __ldg(&cHset[i])
+#else
+static __constant__ unsigned int cHset[NSET] = {{{HSETS}}};
+#define HSETLD(i) cHset[i]
+#endif
 static __constant__ unsigned char cHcnt[HK + 1] = {{{HCNT}}};  // sets taking part for a support of n dofs
 unsigned int rSet[HSLOT];
 #pragma unroll
-for (int s = 0; s < HSLOT; s++) rSet[s] = lane + 32 * s < NSET ? cHset[lane + 32 * s] : 0xffffffffu;
+for (int s = 0; s < HSLOT; s++) rSet[s] = lane + 32 * s < NSET ? HSETLD(lane + 32 * s) : 0xffffffffu;
 #endif
 #if CPAIR == 2
 unsigned short rPair[HPAIRS];  // this lane's support pairs q = lane + 32 jj -> (a, b), a >= b
@@ -1782,6 +1789,7 @@ def _solve_cn(
     FSHFL=int(_FSHFL),
     FSHRINK=int(_FSHRINK),
     FSEG=_FSEG,
+    HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     FPAIR=int(
       _FPAIR and nv > 32 and _FSEG > 0 and _FSEG % 2 == 0 and 32 % _FSEG == 0
     ),  # (slower: the solve is latency- and register-bound)
