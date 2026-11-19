@@ -1337,7 +1337,8 @@ KMARK(10);
     int jnt = 0;
     float pos = 0.f, dmn = 0.f, dmx = 0.f, mg = 0.f;
     bool act = false;
-    if (LPF && j0 == 0) {
+#if LPF
+    if (j0 == 0) {
       if (jl < jnt_limited_slide_hinge_adr.shape[0]) {
         jnt = lpj;
         mg = lpm;
@@ -1346,7 +1347,9 @@ KMARK(10);
         pos = fminf(dmn, dmx) - mg;
         act = pos < 0.f;
       }
-    } else if (jl < jnt_limited_slide_hinge_adr.shape[0]) {
+    } else
+#endif
+    if (jl < jnt_limited_slide_hinge_adr.shape[0]) {
       jnt = AT1(int, jnt_limited_slide_hinge_adr, jl);
       const float* rg = &BAT(float, jnt_range, jnt);
       const float q = AT(float, qpos_in, w, AT1(int, jnt_qposadr, jnt));
