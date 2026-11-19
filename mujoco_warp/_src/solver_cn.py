@@ -737,10 +737,15 @@ for (int it = 0; it <= opt_iterations; it++) {{
   if (opt_iterations == 0) break;
   if (!first) {{
     niter++;
-    if (UNI(alpha == 0.f)) break;
-    if (UNI(improvement > 0.f && scale * improvement < tol)) break;
-    if (UNI(scale * sqrtf(grad_dot) < tol)) break;
-    if (niter >= opt_iterations) break;
+#if PROF  // (slot 23: why the loop ended, 1 alpha 0, 2 improvement, 3 gradient, 4 cap, 5 decrement)
+#define WHY(c) do {{ if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + 23] = (c); }} while (0)
+#else
+#define WHY(c) do {{}} while (0)
+#endif
+    if (UNI(alpha == 0.f)) {{ WHY(1); break; }}
+    if (UNI(improvement > 0.f && scale * improvement < tol)) {{ WHY(2); break; }}
+    if (UNI(scale * sqrtf(grad_dot) < tol)) {{ WHY(3); break; }}
+    if (niter >= opt_iterations) {{ WHY(4); break; }}
   }}
 
   float x0, x1;
@@ -1620,7 +1625,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
   if (i1 < NV) {{ sV[V_P + i1] = -x1; dec += sV[V_GRAD + i1] * x1; }}
   const float decrement = wsum(dec);
   MARK(4);
-  if (UNI(!first && scale * 0.5f * decrement < tol)) break;
+  if (UNI(!first && scale * 0.5f * decrement < tol)) {{ WHY(5); break; }}
   first = 0;
   __syncwarp();
 
