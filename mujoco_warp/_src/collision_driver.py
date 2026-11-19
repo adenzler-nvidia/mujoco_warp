@@ -268,6 +268,12 @@ def _obb_filter_rel(
 
 
 _BP_SHGEOM = __import__("os").environ.get("MJW_BP_SHGEOM", "1") == "1"  # experiment: see _nxn_broadphase_world
+_BP_LD2 = __import__("os").environ.get("MJW_BP_LD2", "1") == "1"  # experiment: the pair tables by 8-byte loads
+
+
+@wp.func_native("const int2 v = reinterpret_cast<const int2*>(a.data)[i]; return wp::vec2i(v.x, v.y);")
+def _ld2(a: wp.array[wp.vec2i], i: int) -> wp.vec2i: ...  # (one 8-byte load: Warp loads a vec2i's components one by one)
+
 
 # experiment: the OBB filter in box 1's frame (MJW_OBB_REL=0: per-axis dot products)
 _OBB_REL = __import__("os").environ.get("MJW_OBB_REL", "1") == "1"
@@ -1515,10 +1521,16 @@ def _nxn_broadphase_world(
       e1 = e0 + wp.static(TPB)
       i0 = wp.min(e0, npair_dyn - 1)
       i1 = wp.min(e1, npair_dyn - 1)
-      pid0 = nxn_pairid[i0]
-      pid1 = nxn_pairid[i1]
-      geom0 = nxn_geom_pair[i0]
-      geom1_ = nxn_geom_pair[i1]
+      if wp.static(_BP_LD2):
+        pid0 = _ld2(nxn_pairid, i0)
+        pid1 = _ld2(nxn_pairid, i1)
+        geom0 = _ld2(nxn_geom_pair, i0)
+        geom1_ = _ld2(nxn_geom_pair, i1)
+      else:
+        pid0 = nxn_pairid[i0]
+        pid1 = nxn_pairid[i1]
+        geom0 = nxn_geom_pair[i0]
+        geom1_ = nxn_geom_pair[i1]
       keep0 = pretest(geom_margin, geom_gap, pair_margin, pair_gap, worldid, pid0, geom0, e0 < npair_dyn)
       keep1 = pretest(geom_margin, geom_gap, pair_margin, pair_gap, worldid, pid1, geom1_, e1 < npair_dyn)
       bal0 = _bp_ballot(keep0)
@@ -1536,7 +1548,14 @@ def _nxn_broadphase_world(
     ncand = _bp_count(2, 0)
     for c in range(tl, ncand, wp.static(TPB)):
       elementid = shc(0, c, 0)
-      geom = nxn_geom_pair[elementid]
+      geom = wp.vec2i()
+      pairid = wp.vec2i()
+      if wp.static(_BP_LD2):
+        geom = _ld2(nxn_geom_pair, elementid)
+        pairid = _ld2(nxn_pairid, elementid)
+      else:
+        geom = nxn_geom_pair[elementid]
+        pairid = nxn_pairid[elementid]
       geom1 = geom[0]
       geom2 = geom[1]
       type1 = geom_type[geom1]
@@ -1547,7 +1566,6 @@ def _nxn_broadphase_world(
         if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
           continue
 
-      pairid = nxn_pairid[elementid]
       keep = False
       if wp.static(SHG):
         keep = filter_sh(pair_margin, pair_gap, geom1, geom2, pairid[0], worldid)
