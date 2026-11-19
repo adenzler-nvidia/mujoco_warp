@@ -1979,7 +1979,7 @@ def _solve_cn(
       _FPAIR and nv > 32 and _FSEG > 0 and _FSEG % 2 == 0 and 32 % _FSEG == 0
     ),  # (slower: the solve is latency- and register-bound)
     MV2=int(__import__("os").environ.get("MJW_CN_MV2", "0") == "1"),  # (neutral)
-    MBACK=int(__import__("os").environ.get("MJW_CN_MBACK", "1") == "1"),
+    MBACK=int(__import__("os").environ.get("MJW_CN_MBACK", "0") == "1"),  # (solve +4%, implicitfast unchanged)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
     SPARSEM=int(sparsem),
