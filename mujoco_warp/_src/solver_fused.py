@@ -2141,9 +2141,102 @@ def _order_cost(var: int, nb: int = 32):
   return kernel
 
 
+_ORDER_MB = os.environ.get("MJW_ORDER_MB", "1") == "1"  # experiment: many blocks, the last one scatters
+_ORDER_MB_NB = 128
+
+
+@wp.func_native(
+  """
+  constexpr int NB = """
+  + str(_ORDER_MB_NB)
+  + """;
+  __shared__ int pre[NB];
+  __shared__ int lastb;
+  const int t = threadIdx.x, n = nefc_in.shape[0], w = blockIdx.x * blockDim.x + t;
+  if (w < n) {  // cost nefc (niter + 1), buckets of a fixed width over its bound, heaviest first
+    const int c = min(nefc_in.data[w], njmax) * (niter_in.data[w] + 1);
+    const int b = NB - 1 - min(c / width, NB - 1);
+    key_out.data[w] = (b << 24) | atomicAdd(&hist.data[b], 1);
+  }
+  __threadfence();
+  __syncthreads();
+  if (t == 0) lastb = atomicAdd(&done.data[0], 1) == (int)gridDim.x - 1;
+  __syncthreads();
+  if (!lastb) return;
+  __threadfence();
+  if (t < 32) {  // exclusive prefix over the buckets, NB / 32 per lane
+    constexpr int PL = NB / 32;
+    int v[PL], sum = 0;
+    for (int k = 0; k < PL; k++) { v[k] = __ldcg(&hist.data[t * PL + k]); sum += v[k]; }
+    int incl = sum;
+    for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, incl, o); if (t >= o) incl += y; }
+    int o = incl - sum;
+    for (int k = 0; k < PL; k++) { pre[t * PL + k] = o; o += v[k]; }
+  }
+  __syncthreads();
+  #pragma unroll 4
+  for (int v = t; v < n; v += blockDim.x) {
+    const int k = __ldcg(&key_out.data[v]);
+    order_out.data[pre[k >> 24] + (k & 0xffffff)] = v;
+  }
+  __syncthreads();
+  if (t < NB) hist.data[t] = 0;  // (ready for the next call)
+  if (t == 0) done.data[0] = 0;
+  """
+)
+def _order_mb_block(
+  njmax: int,
+  width: int,
+  nefc_in: wp.array[int],
+  niter_in: wp.array[int],
+  hist: wp.array[int],
+  done: wp.array[int],
+  key_out: wp.array[int],
+  order_out: wp.array[int],
+): ...
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _order_mb(
+  njmax: int,
+  width: int,
+  nefc_in: wp.array[int],
+  niter_in: wp.array[int],
+  hist: wp.array[int],
+  done: wp.array[int],
+  key_out: wp.array[int],
+  order_out: wp.array[int],
+):
+  _order_mb_block(njmax, width, nefc_in, niter_in, hist, done, key_out, order_out)
+
+
+_ORDER_MB_BUF = {}
+
+
 def _order(d: types.Data, m: types.Model | None = None) -> wp.array:
   """Worlds in buckets of decreasing nefc: the longest solves start first."""
   n = d.nworld
+  if _ORDER_MB and _ORDER_KEY and _ORDER_VAR == 0 and m is not None and d.nefc.device.is_cuda and n < (1 << 24):
+    key = id(d.nefc)
+    if key not in _ORDER_MB_BUF or _ORDER_MB_BUF[key][0] is not d.nefc:
+      dev = d.nefc.device
+      _ORDER_MB_BUF[key] = (
+        d.nefc,
+        wp.zeros(_ORDER_MB_NB, dtype=int, device=dev),
+        wp.zeros(1, dtype=int, device=dev),
+        wp.empty(n, dtype=int, device=dev),
+      )
+    _, hist, done, keys = _ORDER_MB_BUF[key]
+    order = wp.empty(n, dtype=int)
+    width = max(1, (d.njmax * (int(m.opt.iterations) + 1) + _ORDER_MB_NB - 1) // _ORDER_MB_NB)
+    wp.launch(
+      _order_mb,
+      dim=(n + 1023) // 1024 * 1024,
+      inputs=[d.njmax, width, d.nefc, d.solver_niter, hist, done],
+      outputs=[keys, order],
+      block_dim=1024,
+    )
+    return order
   if _ORDER1 and d.nefc.device.is_cuda:  # (one block: shared-memory histogram, no global atomics or memset)
     order = wp.empty(n, dtype=int)
     if _ORDER_KEY:  # (the previous solve's iterations: d.solver_niter)
