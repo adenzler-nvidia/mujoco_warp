@@ -1786,6 +1786,31 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m._body_dofmask = wp.array(dmask, dtype=wp.uint64)
   # experiment: per geom pair (g1, g2) its contact's static handles (contact_cw): geom bodies, weld bodies, their
   # roots, the explicit pair (-1: none), the support mask (xor of the chains) and body2's chain; 12 ints, 16-byte rows
+  # experiment (kin_cn SSK): crb's subtree sums as lane-uniform op lists, tasks (body, float pair) packed onto 32 lanes
+  # longest first; entry: float offset 10 j + 2 k in cinert, bit 31 starts body b's task (own value), 0xFFFF pads
+  m._kin_ssched = None
+  if 1 < mjm.nbody <= 6000:
+    nsub = np.ones(mjm.nbody, dtype=np.int64)
+    for b_ in range(mjm.nbody - 1, 0, -1):
+      nsub[mjm.body_parentid[b_]] += nsub[b_]
+    tasks = []
+    for b_ in range(mjm.nbody):
+      for k_ in range(5):
+        ops = [(1 << 31) | (10 * b_ + 2 * k_)]
+        if b_:
+          ops += [10 * j_ + 2 * k_ for j_ in range(b_ + 1, b_ + int(nsub[b_]))]
+        tasks.append(ops)
+    load = [0] * 32
+    lanes = [[] for _ in range(32)]
+    for ops in sorted(tasks, key=lambda t: -len(t)):
+      ln = min(range(32), key=lambda i: load[i])
+      lanes[ln] += ops
+      load[ln] += len(ops)
+    kk = max(load)
+    tab = np.full((kk, 32), 0xFFFF, dtype=np.int64)
+    for ln in range(32):
+      tab[: len(lanes[ln]), ln] = lanes[ln]
+    m._kin_ssched = wp.array(tab.reshape(-1).astype(np.uint32).view(np.int32), dtype=int)
   m._contact_prec = None
   if mjm.ngeom <= 256 and mjm.nv <= 64 and gpt is not None:
     ng = mjm.ngeom

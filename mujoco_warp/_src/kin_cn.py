@@ -125,6 +125,7 @@ _SRC = r"""
 // L2HINT (bits: 1 cdof and subtree com for contact rows, 2 M, 4 geom positions): hand-offs read later this substep
 // stored with an L2 evict-last policy (kin_cn.l2hint: only while they fit the L2)
 #define L2HINT @L2HINT@
+#define SSK @SSK@  // experiment (MJW_KIN_SSK): crb by a static schedule of SSK ops per lane
 #define STK(bit, p, v) do { if (L2HINT & (bit)) { unsigned long long _pol; \
   asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(_pol)); \
   asm volatile("st.global.L2::cache_hint.f32 [%0], %1, %2;" :: "l"(p), "f"(v), "l"(_pol) : "memory"); } \
@@ -536,6 +537,29 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   }
 #endif
   KMARK(5);
+#if SSK > 0  // crb by a static balanced schedule (io m._kin_ssched): lane-uniform op lists, no subtree loops
+  {
+    float2 acc = make_float2(0.f, 0.f);
+    int dst = -1;
+#pragma unroll 5
+    for (int k = 0; k < SSK; k++) {
+      const int e = __ldg(&ssched.data[k * 32 + lane]);
+      const int src = e & 0xFFFF;
+      if (src != 0xFFFF) {
+        const float2 v = *reinterpret_cast<const float2*>(&sh[O_CIN + src]);
+        const bool st = e < 0;
+        if (st && dst >= 0) { sh[O_CRB + dst] = acc.x; sh[O_CRB + dst + 1] = acc.y; }
+        acc = st ? v : make_float2(acc.x + v.x, acc.y + v.y);
+        dst = st ? src : dst;
+      }
+    }
+    if (dst >= 0) { sh[O_CRB + dst] = acc.x; sh[O_CRB + dst + 1] = acc.y; }
+  }
+  __syncwarp();
+  if (!(SKIP & 1))
+    for (int e = lane; e < 10 * NBODY; e += 32) (&AT(float, crb_out, w, 0))[e] = sh[O_CRB + e];
+  if (0)
+#endif
   for (int b = lane; b < NBODY; b += 32) {  // crb
     float crb[10];
     for (int k = 0; k < 10; k++) crb[k] = sh[O_CIN + 10 * b + k];
@@ -1288,6 +1312,7 @@ def _kinematics_native(
   persist: bool = False,
   pack: int = 0,
   l2hint: int = 0,
+  ssk: int = 0,
   layout: tuple = (),
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
@@ -1335,6 +1360,7 @@ def _kinematics_native(
     "PACK": pack,
     "SUM2": int(os.environ.get("MJW_KIN_SUM2", "1") == "1" and o_frc % 2 == 0 and (3 + 4 + 3) * nbody % 2 == 0),
     "L2HINT": l2hint,
+    "SSK": ssk if (3 + 4 + 3) * nbody % 2 == 0 else 0,
     "COMPACT2": int(compact2),
     "O_QV": o_qv,
     "MONE": int(_MONE),
@@ -1526,6 +1552,7 @@ def _kinematics_native(
     ncollision_out: wp.array[int],
     nacon_out: wp.array[int],
     kprof_out: wp.array2d[wp.int64],
+    ssched: wp.array[int],
   ): ...
 
   # no grid-stride loop: the compiler would keep loop-invariant addresses live through the whole body (222 vs 72
@@ -1677,6 +1704,7 @@ def _kinematics_native(
     ncollision_out: wp.array[int],
     nacon_out: wp.array[int],
     kprof_out: wp.array2d[wp.int64],
+    ssched: wp.array[int],
   ):
     wid, lane = wp.tid()
     kin_world(
@@ -1823,6 +1851,16 @@ def _kinematics_native(
       ncollision_out,
       nacon_out,
       kprof_out,
+      ssched,
     )
 
   return kernel
+
+
+_SSK = os.environ.get("MJW_KIN_SSK", "1") == "1"  # experiment
+
+
+def ssk_of(m) -> int:
+  """kin_cn SSK: ops per lane of crb's static schedule (io m._kin_ssched), 0: the subtree loops."""
+  t = getattr(m, "_kin_ssched", None)
+  return t.shape[0] // 32 if (_SSK and t is not None) else 0
