@@ -1274,7 +1274,13 @@ KMARK(9);
 // geom frames, all geoms (a static geom's is its own value again): quaternions as one float4 store each, positions
 // staged in the dead joint scratch and copied flat (whole sectors)
 {
+#if defined(ST1_geom_xpos_out) && ST1_geom_xpos_out == 16ll  // (padded to 16 bytes: io MJW_PAD, one store each)
+  const bool stage = false;
+#define PADXPOS 1
+#else
   const bool stage = 3 * ngeom <= 6 * NJNT;
+#define PADXPOS 0
+#endif
   __syncwarp();
   for (int g = lane; g < ngeom; g += 32) {
     const int b = AT1(int, geom_bodyid, g);
@@ -1282,7 +1288,8 @@ KMARK(9);
     rot(sQ + 4 * b, &BAT(float, geom_pos, g), p);
     p[0] += sP[3 * b]; p[1] += sP[3 * b + 1]; p[2] += sP[3 * b + 2];
     qmul(sQ + 4 * b, &BAT(float, geom_quat, g), q);
-    if (stage) st3(sh + O_XANC + 3 * g, p);
+    if (PADXPOS) *(float4*)&AT(float, geom_xpos_out, w, g) = make_float4(p[0], p[1], p[2], 0.f);
+    else if (stage) st3(sh + O_XANC + 3 * g, p);
     else st3(&AT(float, geom_xpos_out, w, g), p);
     *(float4*)&AT(float, geom_xquat_out, w, g) = make_float4(q[0], q[1], q[2], q[3]);
   }

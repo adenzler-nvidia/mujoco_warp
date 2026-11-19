@@ -1929,6 +1929,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       wp.array(mpair.astype(np.int32), dtype=int),
       armtot,
     )
+  _pad_vec3_fields(m, "MJW_PADM")
   warp_util.mark_batched(m)
   return m
 
@@ -2550,6 +2551,25 @@ def _mat_to_quat(mat: np.ndarray) -> np.ndarray:
   return quat
 
 
+_PAD_BUFS = []  # (the padded fields' vec4 storage)
+
+
+def _pad_vec3_fields(obj, env: str):
+  """Experiment (MJW_PAD / MJW_PADM): the listed vec3 fields as views with 16-byte element strides over vec4 storage."""
+  import os  # noqa: PLC0415
+
+  for name in [f for f in os.environ.get(env, "").split(",") if f]:
+    a = getattr(obj, name, None)
+    if a is None or a.dtype != wp.vec3 or a.ndim != 2:
+      continue
+    n0, n1 = a.shape
+    buf = wp.zeros((n0, n1), dtype=wp.vec4, device=a.device)
+    v = wp.array(ptr=buf.ptr, dtype=wp.vec3, shape=(n0, n1), strides=(n1 * 16, 16), device=a.device, copy=False)
+    v.assign(a.numpy())
+    _PAD_BUFS.append(buf)
+    setattr(obj, name, v)
+
+
 def make_data(
   mjm: mujoco.MjModel,
   nworld: int = 1,
@@ -3133,6 +3153,7 @@ def put_data(
   d.cdof_dof.fill_(-1)
   d.nacon = wp.array([mjd.ncon * nworld], dtype=int)
 
+  _pad_vec3_fields(d, "MJW_PAD")
   warp_util.mark_batched(d)
   return d
 
