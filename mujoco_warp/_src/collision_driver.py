@@ -269,6 +269,7 @@ def _obb_filter_rel(
 
 _BP_SHGEOM = __import__("os").environ.get("MJW_BP_SHGEOM", "1") == "1"  # experiment: see _nxn_broadphase_world
 _BP_LD2 = __import__("os").environ.get("MJW_BP_LD2", "1") == "1"  # experiment: the pair tables by 8-byte loads
+_BP_SHP = __import__("os").environ.get("MJW_BP_SHP", "1") == "1"  # experiment: see _nxn_broadphase_world
 _BP_XR = __import__("os").environ.get("MJW_BP_XR", "1") == "1"  # experiment: position + radius in one shared entry
 
 
@@ -1132,6 +1133,7 @@ def _nxn_broadphase_world(
   fused_types: tuple = (),
   fused_funcs: tuple = (),
   lean: bool = False,
+  npair_explicit: int = 0,
 ):
   """One warp per world: the sphere test (as _broadphase_filter's) from shared memory, then the full filter.
 
@@ -1149,6 +1151,8 @@ def _nxn_broadphase_world(
   SPHERE = bool(opt_broadphase_filter & BroadphaseFilter.SPHERE)
   # the per-geom filter data in shared memory only while the block's static shared memory stays under 48 KB
   SHG = _BP_SHGEOM and 4 * (20 * ngeom + npair) + 1024 <= 48 * 1024
+  # (MJW_BP_SHP: the explicit pairs' margin + gap staged by coalesced loads, not loaded per candidate pair)
+  SHP = _BP_SHP and 0 < npair_explicit and 4 * (20 * ngeom + npair + npair_explicit) + 1024 <= 48 * 1024
 
   @wp.func_native(
     f"__shared__ float buf[{3 * ngeom}]; int o = 3 * i; if (op == 1) {{ buf[o] = v[0]; buf[o + 1] = v[1]; "
@@ -1158,6 +1162,9 @@ def _nxn_broadphase_world(
 
   @wp.func_native(f"__shared__ float buf[{ngeom}]; if (op == 1) buf[i] = v; return buf[i];")
   def shr(op: int, i: int, v: float) -> float: ...
+
+  @wp.func_native(f"__shared__ float buf[{max(npair_explicit, 1)}]; if (op == 1) buf[i] = v; return buf[i];")
+  def shp(op: int, i: int, v: float) -> float: ...
 
   # (MJW_BP_XR: position and bounding radius as one 16-byte shared entry, one load per geom)
   @wp.func_native(
@@ -1211,9 +1218,12 @@ def _nxn_broadphase_world(
     effective_margin1 = float(0.0)
     effective_margin2 = float(0.0)
     if pairid >= 0:
-      pair_margin_id = worldid % npair_margin if wp.static(npair_margin > 1) else 0
-      pair_gap_id = worldid % npair_gap if wp.static(npair_gap > 1) else 0
-      effective_margin1 = pair_margin[pair_margin_id, pairid] + pair_gap[pair_gap_id, pairid]
+      if wp.static(SHP):
+        effective_margin1 = shp(0, pairid, 0.0)
+      else:
+        pair_margin_id = worldid % npair_margin if wp.static(npair_margin > 1) else 0
+        pair_gap_id = worldid % npair_gap if wp.static(npair_gap > 1) else 0
+        effective_margin1 = pair_margin[pair_margin_id, pairid] + pair_gap[pair_gap_id, pairid]
     else:
       effective_margin1 = she(0, geom1, 0.0)
       effective_margin2 = she(0, geom2, 0.0)
@@ -1277,9 +1287,12 @@ def _nxn_broadphase_world(
     em1 = float(0.0)
     em2 = float(0.0)
     if pid[0] >= 0:
-      pair_margin_id = worldid % npair_margin if wp.static(npair_margin > 1) else 0
-      pair_gap_id = worldid % npair_gap if wp.static(npair_gap > 1) else 0
-      em1 = pair_margin[pair_margin_id, pid[0]] + pair_gap[pair_gap_id, pid[0]]
+      if wp.static(SHP):
+        em1 = shp(0, pid[0], 0.0)
+      else:
+        pair_margin_id = worldid % npair_margin if wp.static(npair_margin > 1) else 0
+        pair_gap_id = worldid % npair_gap if wp.static(npair_gap > 1) else 0
+        em1 = pair_margin[pair_margin_id, pid[0]] + pair_gap[pair_gap_id, pid[0]]
     else:
       margin_id = worldid % ngeom_margin if wp.static(ngeom_margin > 1) else 0
       gap_id = worldid % ngeom_gap if wp.static(ngeom_gap > 1) else 0
@@ -1555,6 +1568,11 @@ def _nxn_broadphase_world(
         margin_id = worldid % ngeom_margin if wp.static(ngeom_margin > 1) else 0
         gap_id = worldid % ngeom_gap if wp.static(ngeom_gap > 1) else 0
         she(1, g, geom_margin[margin_id, g] + geom_gap[gap_id, g])
+    if wp.static(SHP):
+      pm_id = worldid % npair_margin if wp.static(npair_margin > 1) else 0
+      pg_id = worldid % npair_gap if wp.static(npair_gap > 1) else 0
+      for i in range(tl, wp.static(max(npair_explicit, 1)), wp.static(TPB)):
+        shp(1, i, pair_margin[pm_id, i] + pair_gap[pg_id, i])
     if tl == 0:
       _bp_count(0, 0)
     _bp_syncthreads()
@@ -1857,6 +1875,7 @@ def nxn_broadphase(
         ft,
         ff,
         lean,
+        m.npair,
       ),
       dim=_BP_WORLD_TPB * d.nworld,
       block_dim=_BP_WORLD_TPB,
