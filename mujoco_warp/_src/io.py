@@ -1784,6 +1784,26 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         bits |= 1 << int(mjm.body_dofadr[b] + k)
       dmask[b] = np.uint64(bits)
   m._body_dofmask = wp.array(dmask, dtype=wp.uint64)
+  # experiment: per geom pair (g1, g2) its contact's static handles (contact_cw): geom bodies, weld bodies, their
+  # roots, the explicit pair (-1: none), the support mask (xor of the chains) and body2's chain; 12 ints, 16-byte rows
+  m._contact_prec = None
+  if mjm.ngeom <= 256 and mjm.nv <= 64 and gpt is not None:
+    ng = mjm.ngeom
+    gb_ = mjm.geom_bodyid.astype(np.int64)
+    wb_ = mjm.body_weldid[gb_].astype(np.int64)
+    rt_ = mjm.body_rootid[wb_].astype(np.int64)
+    dm_ = dmask[wb_]
+    i1, i2 = np.meshgrid(np.arange(ng), np.arange(ng), indexing="ij")
+    i1, i2 = i1.reshape(-1), i2.reshape(-1)
+    sm_ = dm_[i1] ^ dm_[i2]
+    bm_ = dm_[i2]
+    lo = lambda x: (x & np.uint64(0xFFFFFFFF)).astype(np.uint32).view(np.int32)
+    hi = lambda x: (x >> np.uint64(32)).astype(np.uint32).view(np.int32)
+    rec = np.stack(
+      [gb_[i1], gb_[i2], wb_[i1], wb_[i2], rt_[i1], rt_[i2], gpt.reshape(-1), np.zeros(ng * ng, np.int64)], axis=1
+    ).astype(np.int32)
+    rec = np.concatenate([rec, np.stack([lo(sm_), hi(sm_), lo(bm_), hi(bm_)], axis=1)], axis=1)
+    m._contact_prec = wp.array(np.ascontiguousarray(rec), dtype=int)
   # experiment: children of each body (CSR; kin_cn's bottom-up subtree sums)
   nch = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody).astype(np.int32) if mjm.nbody > 1 else np.zeros(1, np.int32)
   cadr = np.concatenate([[0], np.cumsum(nch)[:-1]]).astype(np.int32)

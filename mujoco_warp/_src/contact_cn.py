@@ -659,6 +659,11 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
   d._leanrec = leanrec
   nplean = bool(getattr(d, "_np_lean", False))  # (this step's narrowphase left contact parameters / addresses to us)
   d._np_lean = False
+  from mujoco_warp._src import contact_cw  # noqa: PLC0415
+
+  if contact_cw.applicable(m, d, hk, nplean):  # (experiment: a warp per world, no atomics)
+    contact_cw.launch(m, d, hk, efc_nnz, frame2d, hand, hncs, lean_rows, leanrec)
+    return
   kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean)
   args = [
     m.opt.timestep,
