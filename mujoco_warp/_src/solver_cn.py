@@ -89,6 +89,7 @@ _SRC = r"""
 #define GJALIAS {GJALIAS}
 #define JVG {JVG}
 #define MV2 {MV2}
+#define MBACK {MBACK}
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
 #define FSEG {FSEG}
@@ -1722,6 +1723,15 @@ for (int it = 0; it <= opt_iterations; it++) {{
 }}
 
 // outputs
+#if MBACK && MSCAT && !MGLOBAL && !SPARSEM  // (M rewritten from shared: recent in L2 for implicitfast, not a DRAM read)
+{{
+  float* Mo = (float*)Mw;
+  for (int k = lane; k < M_in.shape[1]; k += 32) {{
+    const int p = madr_tri_d.data[k];
+    Mo[k] = sM[p < 0 ? -1 - p : p];
+  }}
+}}
+#endif
 for (int i = lane; i < NV; i += 32) {{
   ROW(float, qacc_out, w)[i] = sV[V_QACC + i];
 #if WARMOUT  // (this step's warmstart copy: _advance skips it; read above by this world only)
@@ -1969,6 +1979,7 @@ def _solve_cn(
       _FPAIR and nv > 32 and _FSEG > 0 and _FSEG % 2 == 0 and 32 % _FSEG == 0
     ),  # (slower: the solve is latency- and register-bound)
     MV2=int(__import__("os").environ.get("MJW_CN_MV2", "0") == "1"),  # (neutral)
+    MBACK=int(__import__("os").environ.get("MJW_CN_MBACK", "1") == "1"),
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
     SPARSEM=int(sparsem),
