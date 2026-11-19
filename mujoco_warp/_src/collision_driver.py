@@ -269,6 +269,7 @@ def _obb_filter_rel(
 
 _BP_SHGEOM = __import__("os").environ.get("MJW_BP_SHGEOM", "1") == "1"  # experiment: see _nxn_broadphase_world
 _BP_LD2 = __import__("os").environ.get("MJW_BP_LD2", "1") == "1"  # experiment: the pair tables by 8-byte loads
+_BP_XR = __import__("os").environ.get("MJW_BP_XR", "1") == "1"  # experiment: position + radius in one shared entry
 
 
 @wp.func_native("const int2 v = reinterpret_cast<const int2*>(a.data)[i]; return wp::vec2i(v.x, v.y);")
@@ -1158,6 +1159,13 @@ def _nxn_broadphase_world(
   @wp.func_native(f"__shared__ float buf[{ngeom}]; if (op == 1) buf[i] = v; return buf[i];")
   def shr(op: int, i: int, v: float) -> float: ...
 
+  # (MJW_BP_XR: position and bounding radius as one 16-byte shared entry, one load per geom)
+  @wp.func_native(
+    f"__shared__ float4 buf[{ngeom}]; if (op == 1) buf[i] = make_float4(v[0], v[1], v[2], r); "
+    "const float4 q = buf[i]; return wp::vec4(q.x, q.y, q.z, q.w);"
+  )
+  def shxr(op: int, i: int, v: wp.vec3, r: float) -> wp.vec4: ...
+
   @wp.func_native(f"__shared__ int buf[{npair}]; if (op == 1) buf[i] = v; return buf[i];")
   def shc(op: int, i: int, v: int) -> int: ...
 
@@ -1189,7 +1197,17 @@ def _nxn_broadphase_world(
     # _broadphase_filter with the per-geom quantities from shared memory
     center1, center2 = sha(0, geom1, 0, wp.vec3(0.0)), sha(0, geom2, 0, wp.vec3(0.0))
     size1, size2 = sha(0, geom1, 1, wp.vec3(0.0)), sha(0, geom2, 1, wp.vec3(0.0))
-    rbound1, rbound2 = shr(0, geom1, 0.0), shr(0, geom2, 0.0)
+    xr1 = wp.vec4()
+    xr2 = wp.vec4()
+    rbound1 = float(0.0)
+    rbound2 = float(0.0)
+    if wp.static(_BP_XR):
+      xr1 = shxr(0, geom1, wp.vec3(0.0), 0.0)
+      xr2 = shxr(0, geom2, wp.vec3(0.0), 0.0)
+      rbound1 = xr1[3]
+      rbound2 = xr2[3]
+    else:
+      rbound1, rbound2 = shr(0, geom1, 0.0), shr(0, geom2, 0.0)
     effective_margin1 = float(0.0)
     effective_margin2 = float(0.0)
     if pairid >= 0:
@@ -1199,7 +1217,13 @@ def _nxn_broadphase_world(
     else:
       effective_margin1 = she(0, geom1, 0.0)
       effective_margin2 = she(0, geom2, 0.0)
-    xpos1, xpos2 = shx(0, geom1, wp.vec3(0.0)), shx(0, geom2, wp.vec3(0.0))
+    xpos1 = wp.vec3()
+    xpos2 = wp.vec3()
+    if wp.static(_BP_XR):
+      xpos1 = wp.vec3(xr1[0], xr1[1], xr1[2])
+      xpos2 = wp.vec3(xr2[0], xr2[1], xr2[2])
+    else:
+      xpos1, xpos2 = shx(0, geom1, wp.vec3(0.0)), shx(0, geom2, wp.vec3(0.0))
     xmat1, xmat2 = shm(0, geom1, wp.mat33(0.0)), shm(0, geom2, wp.mat33(0.0))
     if rbound1 == 0.0 or rbound2 == 0.0:
       if wp.static(opt_broadphase_filter & BroadphaseFilter.PLANE):
@@ -1236,8 +1260,18 @@ def _nxn_broadphase_world(
       return 0
     if wp.static(not SPHERE):
       return 1
-    r1 = shr(0, geom[0], 0.0)
-    r2 = shr(0, geom[1], 0.0)
+    xa = wp.vec4()
+    xb = wp.vec4()
+    r1 = float(0.0)
+    r2 = float(0.0)
+    if wp.static(_BP_XR):
+      xa = shxr(0, geom[0], wp.vec3(0.0), 0.0)
+      xb = shxr(0, geom[1], wp.vec3(0.0), 0.0)
+      r1 = xa[3]
+      r2 = xb[3]
+    else:
+      r1 = shr(0, geom[0], 0.0)
+      r2 = shr(0, geom[1], 0.0)
     if pid[1] >= 0 or r1 == 0.0 or r2 == 0.0:
       return 1
     em1 = float(0.0)
@@ -1251,7 +1285,15 @@ def _nxn_broadphase_world(
       gap_id = worldid % ngeom_gap if wp.static(ngeom_gap > 1) else 0
       em1 = geom_margin[margin_id, geom[0]] + geom_gap[gap_id, geom[0]]
       em2 = geom_margin[margin_id, geom[1]] + geom_gap[gap_id, geom[1]]
-    if _sphere_filter(r1, r2, em1, em2, shx(0, geom[0], wp.vec3(0.0)), shx(0, geom[1], wp.vec3(0.0))):
+    pa = wp.vec3()
+    pb = wp.vec3()
+    if wp.static(_BP_XR):
+      pa = wp.vec3(xa[0], xa[1], xa[2])
+      pb = wp.vec3(xb[0], xb[1], xb[2])
+    else:
+      pa = shx(0, geom[0], wp.vec3(0.0))
+      pb = shx(0, geom[1], wp.vec3(0.0))
+    if _sphere_filter(r1, r2, em1, em2, pa, pb):
       return 1
     return 0
 
@@ -1500,8 +1542,11 @@ def _nxn_broadphase_world(
     lane = tl & 31
     rbound_id = worldid % ngeom_rbound if wp.static(ngeom_rbound > 1) else 0
     for g in range(tl, wp.static(ngeom), wp.static(TPB)):
-      shx(1, g, geom_xpos_in[worldid, g])
-      shr(1, g, geom_rbound[rbound_id, g])
+      if wp.static(_BP_XR):
+        shxr(1, g, geom_xpos_in[worldid, g], geom_rbound[rbound_id, g])
+      else:
+        shx(1, g, geom_xpos_in[worldid, g])
+        shr(1, g, geom_rbound[rbound_id, g])
       if wp.static(SHG):
         aabb_id = worldid % ngeom_aabb if wp.static(ngeom_aabb > 1) else 0
         sha(1, g, 0, geom_aabb[aabb_id, g, 0])
