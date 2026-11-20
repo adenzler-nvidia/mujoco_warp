@@ -2838,8 +2838,13 @@ def _implicitfast_fused_launch(m: Model, d: Data):
     kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, tail is not None, idiag is not None)
     extra = [tail[2], tail[0], tail[1]] if tail is not None else [None, None, None]
     extra += [idiag, m._madr_tri]
-    warm = _WARM_IMPL and tail is None  # (the warmstart copy here instead of _advance's memcpy)
-    extra += [d.qacc, d.qacc_warmstart if warm else None]
+    warm = (_WARM_IMPL or _WEXT != 0.0) and tail is None  # (the warmstart copy here instead of _advance's memcpy)
+    qprev = None
+    if warm and _WEXT != 0.0:
+      qprev = getattr(d, "_qprev", None)
+      if qprev is None or qprev.shape != d.qacc.shape:
+        qprev = d._qprev = wp.clone(d.qacc)
+    extra += [d.qacc, d.qacc_warmstart if warm else None, qprev, _WEXT]
     d._warm_done = warm or getattr(d, "_warm_done", False)
   impl_args = [
     m.opt.timestep,
