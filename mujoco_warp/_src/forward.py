@@ -1318,6 +1318,17 @@ def _advance_activation(m: Model, d: Data):
 # experiment: warmstart copy on the time stream up to this many worlds per SM (beyond, it competes with implicitfast)
 _SIDE_ZERO = __import__("os").environ.get("MJW_SIDE_ZERO", "1") == "1"  # experiment
 _SIDE_WARM = float(__import__("os").environ.get("MJW_SIDE_WARM", "16"))
+_WEXT = float(__import__("os").environ.get("MJW_CN_WEXT", "1"))  # experiment: warmstart qacc + b (qacc - previous)
+
+
+@wp.kernel
+def _warm_extrapolate(b: float, qacc_in: wp.array2d[float], qprev_io: wp.array2d[float], warm_out: wp.array2d[float]):
+  w, i = wp.tid()
+  e = qacc_in[w, i]
+  warm_out[w, i] = e + b * (e - qprev_io[w, i])
+  qprev_io[w, i] = e
+
+
 _WARM_IMPL = __import__("os").environ.get("MJW_WARM_IMPL", "0") == "1"  # experiment: warmstart copy in implicitfast
 
 
@@ -1572,7 +1583,13 @@ def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.arra
     launch_next_time(m, d, _take_nnz_check(d))
 
   if not getattr(d, "_warm_done", False):
-    wp.copy(d.qacc_warmstart, d.qacc)
+    if _WEXT != 0.0 and m.nv:
+      qprev = getattr(d, "_qprev", None)
+      if qprev is None or qprev.shape != d.qacc.shape:
+        qprev = d._qprev = wp.clone(d.qacc)
+      wp.launch(_warm_extrapolate, dim=d.qacc.shape, inputs=[_WEXT, d.qacc, qprev, d.qacc_warmstart])
+    else:
+      wp.copy(d.qacc_warmstart, d.qacc)
   d._warm_done = False
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
