@@ -92,6 +92,7 @@ _SRC = r"""
 #define MV2 {MV2}
 #define JTF2 {JTF2}
 #define JTF3 {JTF3}
+#define GUNC {GUNC}
 #define PREF {PREF}
 #define MBACK {MBACK}
 #define FSHFL {FSHFL}
@@ -812,10 +813,16 @@ for (int it = 0; it <= opt_iterations; it++) {{
     for (int i = 0; i < nblk; i++) {{
       unsigned lo = __shfl_sync(FULL, glo, i);
       float h0 = __shfl_sync(FULL, g0, i), h1 = __shfl_sync(FULL, g1, i), h2 = __shfl_sync(FULL, g2, i);
+#if GUNC  // (unconditional loads, the support bit as a factor: no branch, the iterations' loads overlap)
+      const float on = (float)((lo >> lane) & 1u);
+      const float* J = HJ + (c0 + i) * 3 * HK + min(__popc(lo & ((1u << lane) - 1u)), HK - 1);
+      acc0 += on * (h0 * J[0] + h1 * J[HK] + h2 * J[2 * HK]);
+#else
       if ((lo >> lane) & 1u) {{
         const float* J = HJ + (c0 + i) * 3 * HK + __popc(lo & ((1u << lane) - 1u));
         acc0 += h0 * J[0] + h1 * J[HK] + h2 * J[2 * HK];
       }}
+#endif
     }}
 #if NV > 32
     for (unsigned hb = __ballot_sync(FULL, ghi != 0u); hb; hb &= hb - 1) {{
@@ -2106,7 +2113,8 @@ def _solve_cn(
     MV2=int(__import__("os").environ.get("MJW_CN_MV2", "0") == "1"),  # (neutral)
     PREF=int(os.environ.get("MJW_CN_PREF", "0")),
     JTF2=int(jtf2),
-    JTF3=int(os.environ.get("MJW_CN_JTF3", "1") == "1" and not jtf2),
+    JTF3=int(os.environ.get("MJW_CN_JTF3", "0") == "1" and not jtf2),  # (gather 3x slower: shared atomics)
+    GUNC=int(os.environ.get("MJW_CN_GUNC", "1") == "1"),
     MBACK=int(__import__("os").environ.get("MJW_CN_MBACK", "0") == "1"),  # (solve +4%, implicitfast unchanged)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
