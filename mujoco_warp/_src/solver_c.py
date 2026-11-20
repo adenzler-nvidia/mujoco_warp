@@ -60,6 +60,15 @@ _LINEARPOS = int(types.ConstraintState.LINEARPOS.value)
 
 _C = os.environ.get("MJW_SOLVER_C", "1") == "1"
 NR_MAX = int(os.environ.get("MJW_C_NR", "128"))  # rows in shared memory
+_FBPRE = os.environ.get("MJW_C_FBPRE", "1") == "1"  # experiment: the too-many-rows worlds on a side stream
+
+
+@wp.kernel
+def _fb_mark(nefc_in: wp.array[int], nr: int, prefb_out: wp.array[int]):
+  w = wp.tid()
+  prefb_out[w] = wp.where(nefc_in[w] > nr, 1, 0)
+
+
 _MAXREG = int(os.environ.get("MJW_C_MAXREG", "0"))
 _ORDER = os.environ.get("MJW_C_ORDER", "1") == "1"
 _ORDER_WAVES = float(os.environ.get("MJW_C_ORDER_WAVES", "1.2"))  # ordering above this many waves (at 8 per SM)
@@ -1239,6 +1248,29 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   if _NATIVE and m.nv <= 40:  # (the factorization's tail block in registers; 6-bit dofs in the row map)
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
+    # worlds with more rows than the native solve holds: solved concurrently on a side stream (the native solve
+    # skips them) instead of after it under a conditional node (a full barrier)
+    pre = _FBPRE and nr < njmax
+    side = None
+    if pre:
+      from mujoco_warp._src import smooth  # noqa: PLC0415
+
+      key2 = (id(d.qacc), "pre")
+      if key2 not in _FALLBACK or _FALLBACK[key2][0] is not d.qacc:
+        _FALLBACK[key2] = (d.qacc, wp.zeros(d.nworld, dtype=int, device=d.qacc.device))
+      prefb = _FALLBACK[key2][1]
+      leanrec_pre = bool(getattr(d, "_leanrec", False))
+      main = wp.get_stream(d.qacc.device)
+      side = smooth._side_stream(d.qacc.device, 3)
+      side.wait_stream(main)
+      with wp.ScopedStream(side):
+        wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr], outputs=[prefb])
+        if leanrec_pre:
+          from mujoco_warp._src import contact_cn  # noqa: PLC0415
+
+          contact_cn.fallback_rows(m, d, prefb)
+        solver_fused.solve_fused(m, d, worlds=prefb, order=False)
+
     solver_cn.launch(
       m,
       d,
@@ -1253,6 +1285,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       any_fallback,
       order,
       prof,
+      pre,
     )
     warm = bool(getattr(d, "_warm_done", False))
     leanrec = bool(getattr(d, "_leanrec", False))  # (contact_cn left record rows' fields to the fallback worlds)
@@ -1268,6 +1301,10 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
         wp.copy(d.qacc_warmstart, d.qacc)
 
     wp.capture_if(any_fallback, on_true=_fallback)
+    if side is not None:
+      wp.get_stream(d.qacc.device).wait_stream(side)
+      if warm:  # (the native solve wrote every world's warmstart: the side worlds' qacc changed)
+        wp.copy(d.qacc_warmstart, d.qacc)
     return
   kernel = _solve_c(m.nv, njmax, nr, hk, constraint.HAND_NCS, warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None)
   wp.launch_tiled(

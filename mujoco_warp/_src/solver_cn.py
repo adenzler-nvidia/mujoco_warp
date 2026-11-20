@@ -130,6 +130,7 @@ _SRC = r"""
 #define CAPU {CAPU}
 #define MUNR {MUNR}
 #define SDD {SDD}
+#define PREFB {PREFB}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -252,9 +253,6 @@ volatile __shared__ float spad[SPAD];  // experiment (MJW_CN_SPAD): occupancy se
 #if GJALIAS  // (the assembly's staging and the factorization's broadcast live in sJv: dead from the gradient to the
              // line search's J p, MJW_CN_GJALIAS)
 __shared__ float sV[5 * NV], sJar[NR];
-#if SDD  // (MJW_CN_SDD: the rows' D in shared memory: within the 12-worlds-per-SM budget)
-__shared__ float sDd[NR];
-#endif
 __shared__ __align__(16) float sJv[NR];
 #else
 __shared__ float sV[5 * NV], sJar[NR], sJv[NR];
@@ -271,6 +269,9 @@ __shared__ __align__(16) float sGJbx[(NGJ > 2 * (HS + 32)) ? (NGJ > 128 ? NGJ : 
 #define sbx sGJbx
 #endif
 // sMap: the contact slot (>= 0), or a single-entry row: -1 - dof (entry +1), -65 - dof (entry -1)
+#if SDD  // (MJW_CN_SDD: the rows' D in shared memory: +512 B)
+__shared__ float sDd[NR];
+#endif
 __shared__ signed char sMap[NR];
 // row states, two rows per byte (rows r, r + 32 of one lane: only the owner lane writes them)
 __shared__ unsigned char sZp[((NR + 63) / 64) * 32];
@@ -339,6 +340,12 @@ const int nefc = UNI_INT(min(nefc_in.data[w], NJ), NJBITS);
 const int ne = UNI_INT(min(ne_in.data[w], NJ), NJBITS);
 const int nf = UNI_INT(min(nf_in.data[w], NJ), NJBITS);
 const int ncw = UNI_INT(min(hcount_in.data[w], 127), 7);
+#if PREFB  // (solver_c: the worlds with more rows than NR are solved on a side stream)
+if (nefc > NR) {{
+  if (lane == 0) fallback_out.data[w] = 0;
+  return;
+}}
+#endif
 const float tol = opt_tolerance.data[w % opt_tolerance.shape[0]];
 auto kind = [&](int r) {{ return r < ne ? 0 : (r < ne + nf ? 1 : 2); }};
 
@@ -2328,6 +2335,7 @@ def _solve_cn(
   jtf2: bool = False,
   qj0: bool = False,
   dofs: bool = False,
+  prefb: bool = False,
   layout: tuple = (),
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
@@ -2409,7 +2417,8 @@ def _solve_cn(
     BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
     CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),
     MUNR=int(os.environ.get("MJW_CN_MUNR", "0")),  # (neutral)
-    SDD=int(os.environ.get("MJW_CN_SDD", "1") == "1"),  # (the capacitance forward solve's unroll: 0 full)
+    SDD=int(os.environ.get("MJW_CN_SDD", "0") == "1"),  # (12 -> 11 worlds per SM at NR 128)
+    PREFB=int(prefb),  # (the capacitance forward solve's unroll: 0 full)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
@@ -2821,6 +2830,7 @@ def launch(
   any_fallback,
   order,
   prof=None,
+  pre=False,
 ):
   from mujoco_warp._src import constraint  # noqa: PLC0415
 
@@ -2858,6 +2868,7 @@ def launch(
     hgeo is not None,
     hjq is not None,
     dofs,
+    pre,
   )
   kernel = _solve_cn(*cn_fac)
   cn_args = [
