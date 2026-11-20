@@ -2229,7 +2229,7 @@ def _solve_cn(
     FSHFL=int(_FSHFL),
     FSHRINK=int(_FSHRINK),
     FSEG=_FSEG,
-    RSQ=int(os.environ.get("MJW_CN_RSQ", "1") == "1"),
+    RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
     FPAIR=int(
@@ -3019,7 +3019,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
     FSHFL=int(_FSHFL_IMPL),
     FSHRINK=int(_FSHRINK_IMPL),
-    RSQ=int(os.environ.get("MJW_CN_RSQ", "1") == "1"),
+    RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
   )
   if layout:
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
