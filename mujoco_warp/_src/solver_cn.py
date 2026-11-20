@@ -1263,7 +1263,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
         BWDSOLVE(y0, NVH)
 #else
 #if BROLL
-#pragma unroll 1
+#pragma unroll BROLL
 #endif
         for (int kb = (NV < 32 ? NV : 32) - 1; kb >= 0; kb--) {{
           const float xk = __shfl_sync(FULL, y0 * id0, kb);
@@ -1882,7 +1882,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
     BWDSOLVE(y, NH)
 #else
 #if BROLL
-#pragma unroll 1
+#pragma unroll BROLL
 #endif
     for (int kb = NH - 1; kb >= 0; kb--) {{
       float xk = __shfl_sync(FULL, y * id0, kb);
@@ -2303,7 +2303,7 @@ def _solve_cn(
     FSHRINK=int(_FSHRINK),
     FSEG=_FSEG,
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
-    BROLL=int(os.environ.get("MJW_CN_BROLL", "1") == "1"),
+    BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
@@ -3121,7 +3121,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     FSHFL=int(_FSHFL_IMPL),
     FSHRINK=int(_FSHRINK_IMPL),
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
-    BROLL=int(os.environ.get("MJW_CN_BROLL", "1") == "1"),
+    BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
   )
   if layout:
