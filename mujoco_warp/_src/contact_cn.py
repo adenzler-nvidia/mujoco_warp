@@ -158,6 +158,8 @@ _SRC = r"""
 #define ATOM2 {ATOM2}
 #define HGEO {HGEO}
 #define HDOFL {HDOFL}
+#define NTH2 {NTH2}
+#define POW2 {POW2}
 #define QJ0 {QJ0}
 #define JU {JU}
 #define MINMU {MINMU}f
@@ -352,7 +354,17 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   auto nth = [](unsigned long long mk, int n) {{
     const unsigned lo = (unsigned)mk;
     const int pl = __popc(lo);
+#if NTH2  // (MJW_CF_NTH2: the n-th set bit by a popc bisection, no __fns)
+    unsigned x = n < pl ? lo : (unsigned)(mk >> 32);
+    int k = n < pl ? n : n - pl, pos = n < pl ? 0 : 32, c;
+    c = __popc(x & 0xffffu); if (k >= c) {{ k -= c; x >>= 16; pos += 16; }}
+    c = __popc(x & 0xffu); if (k >= c) {{ k -= c; x >>= 8; pos += 8; }}
+    c = __popc(x & 0xfu); if (k >= c) {{ k -= c; x >>= 4; pos += 4; }}
+    c = __popc(x & 0x3u); if (k >= c) {{ k -= c; x >>= 2; pos += 2; }}
+    return pos + (k >= (int)(x & 1u) ? 1 : 0);
+#else
     return n < pl ? (int)__fns(lo, 0, n + 1) : 32 + (int)__fns((unsigned)(mk >> 32), 0, n - pl + 1);
+#endif
   }};
 #else
   unsigned long long rest = smask;
@@ -566,6 +578,13 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   else if (imp_x <= 0.f) imp = dmin;
   else if (imp_x >= 1.f) imp = dmax;
   else if (power == 1.f) imp = dmin + imp_x * (dmax - dmin);
+#if POW2  // (MJW_CF_POW2: the common power 2 without powf)
+  else if (power == 2.f && imp_x <= mid) imp = fminf(fmaxf(dmin + (imp_x * imp_x / mid) * (dmax - dmin), dmin), dmax);
+  else if (power == 2.f) {{
+    const float u = 1.f - imp_x;
+    imp = fminf(fmaxf(dmin + (1.f - (u * u / (1.f - mid))) * (dmax - dmin), dmin), dmax);
+  }}
+#endif
   else if (imp_x <= mid) imp = fminf(fmaxf(dmin + (1.f / powf(mid, power - 1.f)) * powf(imp_x, power) * (dmax - dmin), dmin), dmax);
   else imp = fminf(fmaxf(dmin + (1.f - (1.f / powf(1.f - mid, power - 1.f)) * powf(1.f - imp_x, power)) * (dmax - dmin), dmin), dmax);
   const float D = 1.f / fmaxf(invw * (1.f - imp) / imp, MINVAL);
@@ -655,6 +674,8 @@ def _contact_rows_native(
     ATOM2=int(os.environ.get("MJW_CF_ATOM2", "0") == "1"),
     HGEO=int(hgeo_on),
     HDOFL=int(hgeo_on and _dofl_on()),
+    NTH2=int(os.environ.get("MJW_CF_NTH2", "1") == "1"),
+    POW2=int(os.environ.get("MJW_CF_POW2", "1") == "1"),
     QJ0=int(qj0_on),
     JU=int(os.environ.get("MJW_CF_JU", "1") == "1"),
     MINMU=repr(float(types.MJ_MINMU)),
