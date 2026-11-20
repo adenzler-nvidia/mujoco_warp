@@ -106,6 +106,7 @@ _SRC = r"""
 #define FSHRINK {FSHRINK}
 #define FSEG {FSEG}
 #define TBLK {TBLK}
+#define BROLL {BROLL}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -1261,6 +1262,9 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #if TBLK
         BWDSOLVE(y0, NVH)
 #else
+#if BROLL
+#pragma unroll 1
+#endif
         for (int kb = (NV < 32 ? NV : 32) - 1; kb >= 0; kb--) {{
           const float xk = __shfl_sync(FULL, y0 * id0, kb);
           if (lane == kb) y0 = xk;
@@ -1877,6 +1881,9 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #if TBLK
     BWDSOLVE(y, NH)
 #else
+#if BROLL
+#pragma unroll 1
+#endif
     for (int kb = NH - 1; kb >= 0; kb--) {{
       float xk = __shfl_sync(FULL, y * id0, kb);
       if (lane == kb) y = xk;
@@ -2296,6 +2303,7 @@ def _solve_cn(
     FSHRINK=int(_FSHRINK),
     FSEG=_FSEG,
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
+    BROLL=int(os.environ.get("MJW_CN_BROLL", "1") == "1"),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
@@ -2925,6 +2933,7 @@ _IMPL_SRC = r"""
 #define FSHRINK {FSHRINK}
 #define FSEG 0
 #define TBLK {TBLK}
+#define BROLL {BROLL}
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
 #define BWDSOLVE(Y, NB) \
@@ -3112,6 +3121,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     FSHFL=int(_FSHFL_IMPL),
     FSHRINK=int(_FSHRINK_IMPL),
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
+    BROLL=int(os.environ.get("MJW_CN_BROLL", "1") == "1"),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
   )
   if layout:
