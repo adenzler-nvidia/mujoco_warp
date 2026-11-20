@@ -266,6 +266,24 @@ __syncwarp();
 
 #if FTF
 float wft[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};  // (lane b: body b's applied wrench about its root's subtree com)
+// (xfrc_applied: force, torque; the wrench about the root subtree com: torque + offset x force, force)
+#define FTF_WRENCH() do { \
+  if (lane > 0 && lane < NBODY) { \
+    const float* ft = &AT(float, xfrc_applied_in, w, lane); \
+    const float f0 = ft[0], f1 = ft[1], f2 = ft[2]; \
+    if (f0 != 0.f || f1 != 0.f || f2 != 0.f || ft[3] != 0.f || ft[4] != 0.f || ft[5] != 0.f) { \
+      const int root = AT1(int, body_rootid, lane); \
+      const float o0 = sh[O_XIPOS + 3 * lane] - sh[O_SCOM + 3 * root], o1 = sh[O_XIPOS + 3 * lane + 1] - sh[O_SCOM + 3 * root + 1], \
+                  o2 = sh[O_XIPOS + 3 * lane + 2] - sh[O_SCOM + 3 * root + 2]; \
+      wft[0] = ft[3] + (o1 * f2 - o2 * f1); \
+      wft[1] = ft[4] + (o2 * f0 - o0 * f2); \
+      wft[2] = ft[5] + (o0 * f1 - o1 * f0); \
+      wft[3] = f0; \
+      wft[4] = f1; \
+      wft[5] = f2; \
+    } \
+  } \
+} while (0)
 #endif
 #if VEL && !KW2 && QVPF  // (the velocities' loads issued at the start, read at the velocity stage)
 float qvpf[NVB_];
@@ -644,22 +662,8 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
 #if FLATW
   for (int e = lane; e < 3 * NBODY; e += 32) STK(1, &(&AT(float, subtree_com_out, w, 0))[e], sh[O_SCOM + e]);
 #endif
-#if FTF
-  if (lane > 0 && lane < NBODY) {
-    const float* ft = &AT(float, xfrc_applied_in, w, lane);  // (force, torque)
-    const float f0 = ft[0], f1 = ft[1], f2 = ft[2];
-    if (f0 != 0.f || f1 != 0.f || f2 != 0.f || ft[3] != 0.f || ft[4] != 0.f || ft[5] != 0.f) {
-      const int root = AT1(int, body_rootid, lane);
-      const float o0 = sh[O_XIPOS + 3 * lane] - sh[O_SCOM + 3 * root], o1 = sh[O_XIPOS + 3 * lane + 1] - sh[O_SCOM + 3 * root + 1],
-                  o2 = sh[O_XIPOS + 3 * lane + 2] - sh[O_SCOM + 3 * root + 2];
-      wft[0] = ft[3] + (o1 * f2 - o2 * f1);
-      wft[1] = ft[4] + (o2 * f0 - o0 * f2);
-      wft[2] = ft[5] + (o0 * f1 - o1 * f0);
-      wft[3] = f0;
-      wft[4] = f1;
-      wft[5] = f2;
-    }
-  }
+#if FTF && !KW2  // (two warps: warp 1 takes them at the start of its velocity stage)
+  FTF_WRENCH();
 #endif
   KMARK(4);
   for (int b = lane; b < NBODY; b += 32) {  // cinert
@@ -799,6 +803,9 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   __syncwarp();
   KMARK(6);
 #if VEL
+#if FTF && KW2  // (before cvel takes the inertial frames' space)
+  FTF_WRENCH();
+#endif
   // com_vel and rne (flg_acc = False), as smooth._velocity_fused: cvel / cacc down the tree (in the dead inertial
   // frame and joint scratch), body forces in place of cinert, qfrc_bias from their subtree sums
   {
@@ -1756,7 +1763,7 @@ def _kinematics_native(
     "LPF": int(os.environ.get("MJW_KIN_LPF", "1") == "1"),
     "FPF": int(os.environ.get("MJW_KIN_FPF", "1") == "1" and nu <= 32),
     "BPK": int(bpk),
-    "FTF": int(ftf and vel and with_com and nbody <= 32 and not kw2 and geom_mode != 1),
+    "FTF": int(ftf and vel and with_com and nbody <= 32 and geom_mode != 1),
     "PPJ": ppj if (nbody <= 32 and os.environ.get("MJW_KIN_LOCALT", "1") == "1") else 0,
     "RS": nbody.bit_length() if (_RS and 1 < nbody <= 32 and with_com and geom_mode != 1) else 0,
     "COMPACT2": int(compact2),
@@ -2304,6 +2311,5 @@ def ftf_of(m, d, frc: bool, vel: bool) -> bool:
     and not sensors
     and bool(_KIN_SKIP & 64)
     and skip64_ok()
-    and not kw2_on(d, frc)
     and getattr(d, "_kin_geom_mode", 0) != 1
   )
