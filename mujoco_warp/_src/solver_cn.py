@@ -2116,7 +2116,7 @@ def _solve_cn(
     JTF2=int(jtf2),
     JTF3=int(os.environ.get("MJW_CN_JTF3", "0") == "1" and not jtf2),  # (gather 3x slower: shared atomics)
     GUNC=int(os.environ.get("MJW_CN_GUNC", "1") == "1"),
-    JVU=int(os.environ.get("MJW_CN_JVU", "1") == "1"),
+    JVU=int(os.environ.get("MJW_CN_JVU", "0") == "1"),  # (J p 8.7k -> 9.9k cycles)
     MBACK=int(__import__("os").environ.get("MJW_CN_MBACK", "0") == "1"),  # (solve +4%, implicitfast unchanged)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
