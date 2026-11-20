@@ -4734,6 +4734,18 @@ def contact_hand(m: types.Model, d: types.Data):
   return _HAND_BUF[key][1:5]
 
 
+_DOFS_BUF = {}
+
+
+def contact_dofs(m: types.Model, d: types.Data):
+  """Per contact slot the support's dofs as bytes (the solver's J v), contact_hand's K bytes per slot."""
+  key = id(d.contact.dist)
+  if key not in _DOFS_BUF or _DOFS_BUF[key][0] is not d.contact.dist:
+    k = _CONTACT_K[id(m.body_tree)][0]
+    _DOFS_BUF[key] = (d.contact.dist, wp.zeros((d.nworld, HAND_NCS * k // 4), dtype=float, device=d.contact.dist.device))
+  return _DOFS_BUF[key][1]
+
+
 _JQ0_BUF = {}
 _QJ0 = (
   __import__("os").environ.get("MJW_CN_QJ0", "0") == "1"

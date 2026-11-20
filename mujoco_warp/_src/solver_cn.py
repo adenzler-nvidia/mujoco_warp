@@ -32,6 +32,15 @@ _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
 
 
+_DOFS = os.environ.get("MJW_CN_DOFS", "1") == "1"  # experiment: dof bytes per slot, written by the solve's init
+
+
+def _HK_OF(m):
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  return constraint._CONTACT_K[id(m.body_tree)][0]
+
+
 def _dofl():
   from mujoco_warp._src import constraint, contact_cn  # noqa: PLC0415
 
@@ -106,6 +115,7 @@ _SRC = r"""
 #define JTF4 {JTF4}
 #define DOFL {DOFL}
 #define DOFR {DOFR}
+#define DOFS {DOFS}
 #define PW {PW}
 #define QJ0 {QJ0}
 #define GUNC {GUNC}
@@ -336,7 +346,7 @@ const float* FL = ROW(const float, efc_frictionloss_in, w);
 #define META(c) AT(const float4, hmeta_in, w, c)
 #define MASK(c) AT(const unsigned long long, hmask_in, w, c)
 const float* HJ = ROW(const float, hJ_in, w);
-#if JTF2 || JTF4 || DOFL
+#if JTF2 || JTF4 || DOFL || DOFS
 const float* HGEO = ROW(const float, hgeo_in, w);
 #endif
 #if QJ0
@@ -578,6 +588,23 @@ auto matvec = [&](int off, int out) {{
   }}
 }};
 #endif
+#if DOFS  // (MJW_CN_DOFS: the slots' support dofs as bytes, written once per substep for the J v passes)
+for (int c = lane; c < ncw; c += 32) {{
+  unsigned long long mk = MASK(c);
+  unsigned* dst = reinterpret_cast<unsigned*>(reinterpret_cast<unsigned char*>(const_cast<float*>(HGEO)) + c * HK);
+#pragma unroll
+  for (int q = 0; q < HK / 4; q++) {{
+    unsigned x = 0u;
+#pragma unroll
+    for (int t = 0; t < 4; t++) {{
+      x |= (mk ? (unsigned)(__ffsll(mk) - 1) : 0u) << (8 * t);
+      mk &= mk - 1;
+    }}
+    dst[q] = x;
+  }}
+}}
+__syncwarp();
+#endif
 #if DOFR  // (MJW_CN_DOFR: this lane's contact's support dofs as bytes, once per substep: J v without bit walks)
 unsigned dlr[HK / 4];
 {{
@@ -649,7 +676,7 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
       if (JVU || q < nq) {{  // (JVU: every quad, zeros past the support: no branch between the quads' loads)
         const float4 a = J4[q], b = J4[HK / 4 + q], e = J4[HK / 2 + q];
         float v[4];
-#if DOFL  // (the support's dof bytes from contact rows)
+#if DOFL || DOFS  // (the support's dof bytes, from contact rows or written at init)
         const unsigned dq = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(HGEO) + c * HK)[q];
 #pragma unroll
         for (int t = 0; t < 4; t++) v[t] = sV[off + ((dq >> (8 * t)) & 255u)];
@@ -2268,6 +2295,7 @@ def _solve_cn(
   maxreg: int = 0,
   jtf2: bool = False,
   qj0: bool = False,
+  dofs: bool = False,
   layout: tuple = (),
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
@@ -2358,7 +2386,8 @@ def _solve_cn(
     JTF2=int(jtf2 and not _dofl() and os.environ.get("MJW_CN_JTF4", "1") != "1"),
     JTF4=int(jtf2 and not _dofl() and os.environ.get("MJW_CN_JTF4", "1") == "1"),
     DOFL=int(jtf2 and _dofl()),
-    DOFR=int(os.environ.get("MJW_CN_DOFR", "1") == "1"),
+    DOFR=int(os.environ.get("MJW_CN_DOFR", "0") == "1"),  # (+5%: registers)
+    DOFS=int(dofs),
     PW=int(os.environ.get("MJW_CN_PW", "8")),
     JTF3=int(os.environ.get("MJW_CN_JTF3", "0") == "1" and not jtf2),  # (gather 3x slower: shared atomics)
     QJ0=int(qj0),
@@ -2762,6 +2791,9 @@ def launch(
 
   crows = constraint.crows_active(m, d)
   hgeo = constraint.contact_geo(m, d) if getattr(d, "_hgeo_ok", False) else None  # (this step's contact rows wrote it)
+  dofs = hgeo is None and _DOFS and constraint.contact_hand(m, d) is not None and _HK_OF(m) % 4 == 0
+  if dofs:  # (the solve's own buffer: the slots' dof bytes, written at init)
+    hgeo = constraint.contact_dofs(m, d)
   hjq = constraint.contact_jq0(m, d) if (getattr(d, "_hjq_ok", False) and not run_qacc_smooth) else None
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   tail, tail_in = _tail(m, d, fallback, any_fallback)
@@ -2789,8 +2821,9 @@ def launch(
     m.nM,
     lean_out(m, d),
     _MAXREG if _MAXREG >= 0 else 128,
-    hgeo is not None,
+    hgeo is not None and not dofs,
     hjq is not None,
+    dofs,
   )
   kernel = _solve_cn(*cn_fac)
   cn_args = [
