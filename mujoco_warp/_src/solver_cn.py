@@ -2398,7 +2398,7 @@ def _solve_cn(
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
     BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
     CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),
-    MUNR=int(os.environ.get("MJW_CN_MUNR", "1")),  # (the capacitance forward solve's unroll: 0 full)
+    MUNR=int(os.environ.get("MJW_CN_MUNR", "0")),  # (neutral)  # (the capacitance forward solve's unroll: 0 full)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
