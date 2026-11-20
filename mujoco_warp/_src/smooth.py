@@ -1044,6 +1044,7 @@ def launch_geoms_only(m: Model, d: Data):
 
 
 def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
+  d._kin_ftf = False
   _, _, nlevel, body_depth = _kin_levels(m)
   kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, _LEAN)
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
@@ -1081,7 +1082,9 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       kin_cn.vpj_of(m) if with_com else 0,
       kin_cn.ppj_of(m),
       kin_cn.bpk_of(m),
+      kin_cn.ftf_of(m, d, frc, vel) and _LEAN,
     )
+    d._kin_ftf = kin_fac[-1]
     kernel = kin_cn._kinematics_native(*kin_fac)
   d._kin_vel_done = vel
   d._kin_frc = frc
@@ -1168,6 +1171,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     *_col_counters(m, d),
     getattr(d, "_kprof_g" if getattr(d, "_kin_geom_mode", 0) == 1 else "_kprof", None),  # (MJW_KIN_PROF)
     m._kin_aux if ((with_com and (kin_cn.ssk_of(m) or kin_cn.vpj_of(m))) or kin_cn.ppj_of(m) or kin_cn.bpk_of(m)) else None,
+    d.xfrc_applied if getattr(d, "_kin_ftf", False) else None,
   ]
   d._kin_rows = rows
   if not native:
@@ -1263,7 +1267,8 @@ def kinematics_com_crb(m: Model, d: Data):
   """kinematics, com_pos and crb in one kernel: the per-body intermediates stay in shared memory."""
   _launch_kinematics_fused(m, d, with_com=True)
   d._side_ft = None
-  if getattr(d, "_kin_frc", False) and _SIDE_FT and d.qvel.device.is_cuda:
+  d._ftf_done = getattr(d, "_kin_ftf", False)
+  if getattr(d, "_kin_frc", False) and _SIDE_FT and d.qvel.device.is_cuda and not getattr(d, "_kin_ftf", False):
     # J' xfrc_applied into qfrc_smooth on a side stream, concurrent with collision and the constraints (joined by
     # forward._qfrc_smooth_launch before anything reads qfrc_smooth)
     from mujoco_warp._src import support  # noqa: PLC0415

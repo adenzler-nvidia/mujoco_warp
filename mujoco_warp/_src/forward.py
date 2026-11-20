@@ -4947,9 +4947,11 @@ def _qfrc_smooth_launch(m: Model, d: Data, enable_sleep: bool):
   if getattr(d, "_kin_frc", False):  # (qfrc_smooth from the native kinematics kernel)
     side = getattr(d, "_side_ft", None)  # (xfrc_applied already accumulating on a side stream: join it)
     d._side_ft = None
+    ftf = getattr(d, "_ftf_done", False)  # (xfrc_applied already in the kinematics kernel's qfrc_smooth: kin_cn FTF)
+    d._ftf_done = False
     if side is not None:
       wp.get_stream(d.qvel.device).wait_stream(side)
-    else:
+    elif not ftf:
       xfrc_accumulate(m, d, d.qfrc_smooth)
     return
   wp.launch(

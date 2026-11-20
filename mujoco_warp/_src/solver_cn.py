@@ -90,6 +90,7 @@ _SRC = r"""
 #define GJALIAS {GJALIAS}
 #define JVG {JVG}
 #define MV2 {MV2}
+#define PREF {PREF}
 #define MBACK {MBACK}
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
@@ -275,6 +276,15 @@ const float* FL = ROW(const float, efc_frictionloss_in, w);
 #define META(c) AT(const float4, hmeta_in, w, c)
 #define MASK(c) AT(const unsigned long long, hmask_in, w, c)
 const float* HJ = ROW(const float, hJ_in, w);
+// PREF: the contact records' lines prefetched into L1 ahead of a pass over them (issued, then other work)
+auto prefetch_records = [&]() {{
+#if PREF > 0
+  const int nl = (ncw * 3 * HK * 4 + 127) / 128;
+  for (int l = lane; l < nl; l += 32) asm volatile("prefetch.global.L1 [%0];" ::"l"(HJ + 32 * l));
+  if (lane < (ncw * 16 + 127) / 128) asm volatile("prefetch.global.L1 [%0];" ::"l"((const char*)&META(0) + 128 * lane));
+  if (lane < (ncw * 8 + 127) / 128) asm volatile("prefetch.global.L1 [%0];" ::"l"((const char*)&MASK(0) + 128 * lane));
+#endif
+}};
 
 #if CROWS
 // the contact records' Jacobians and the rows' J qvel / aref (the rest: constraint._contact_fold_reserve);
@@ -652,6 +662,7 @@ float id0 = 1.f, id1 = 1.f;
 float improvement = 0.f, alpha = 1.f;
 #pragma unroll 1  // (a compile-time iteration count, e.g. Warp's graph specialization, must not unroll the solve)
 for (int it = 0; it <= opt_iterations; it++) {{
+  if (PREF & 2) prefetch_records();  // (for J' f, during the zones)
   // zones and forces at the current point (forces to sJv), J' f, whether a zone changed
   int chg = 0, nchg = 0;
   unsigned qf = 0u;  // (UPD: this lane's rows, bit t: row lane + 32 t, whose quadratic membership changed)
@@ -1632,6 +1643,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
   __syncwarp();
 
   // line search setup: M p, J p, the quadratic terms along p
+  if (PREF & 1) prefetch_records();  // (the M p product hides their latency before J p reads them)
   matvec(V_P, V_MP);
   rows_jv(V_P);
   float lg1 = 0.f, lg2 = 0.f;
@@ -1658,6 +1670,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
   }}
   const float qa1 = wsum(lg1), qa2 = wsum(lg2);
   MARK(5);
+  if (PREF & 4) prefetch_records();  // (for the next iteration's J' f, during the line search)
   // exact line search: 1-D Newton with bisection fallback on the bracket, stopping when a Newton step
   // kept every row on its piece
   float alpha_ls = 0.f, a_lo = 0.f, a_hi = 1.0e30f, d0 = 0.f;
@@ -1981,6 +1994,7 @@ def _solve_cn(
       _FPAIR and nv > 32 and _FSEG > 0 and _FSEG % 2 == 0 and 32 % _FSEG == 0
     ),  # (slower: the solve is latency- and register-bound)
     MV2=int(__import__("os").environ.get("MJW_CN_MV2", "0") == "1"),  # (neutral)
+    PREF=int(os.environ.get("MJW_CN_PREF", "0")),
     MBACK=int(__import__("os").environ.get("MJW_CN_MBACK", "0") == "1"),  # (solve +4%, implicitfast unchanged)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),

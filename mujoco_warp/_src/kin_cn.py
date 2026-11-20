@@ -146,7 +146,8 @@ _SRC = r"""
 #define NVB_ ((NV_REAL + 31) / 32 > 0 ? (NV_REAL + 31) / 32 : 1)  // (dof rounds, at least one)
 #define LPF @LPF@
 #define FPF @FPF@  // experiment (MJW_KIN_FPF): the force stage's index chains and joint state at the start  // experiment (MJW_KIN_LPF): the rows' loads at the kernel start
-#define BPK @BPK@  // experiment (MJW_KIN_BPK): the bodies' topology from one static record each  // experiment (MJW_KIN_QVPF): qvel prefetched at the kernel start  // experiment (MJW_KIN_MPF): M's entry pairs prefetched
+#define BPK @BPK@
+#define FTF @FTF@  // experiment (MJW_KIN_FTF): J' xfrc_applied as wrenches off the body forces (no xipos output)  // experiment (MJW_KIN_BPK): the bodies' topology from one static record each  // experiment (MJW_KIN_QVPF): qvel prefetched at the kernel start  // experiment (MJW_KIN_MPF): M's entry pairs prefetched
 #define PPJ @PPJ@  // experiment (MJW_KIN_PPJ): poses by pointer jumping in PPJ steps (lane = body)
 #define VPJ @VPJ@  // experiment (MJW_KIN_VPJ): cvel / cacc by pointer jumping in VPJ steps (lane = body)
 #define SSK @SSK@  // experiment (MJW_KIN_SSK): crb by a static schedule of SSK ops per lane
@@ -263,6 +264,9 @@ if (lane == 0) {
 }
 __syncwarp();
 
+#if FTF
+float wft[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};  // (lane b: body b's applied wrench about its root's subtree com)
+#endif
 #if VEL && !KW2 && QVPF  // (the velocities' loads issued at the start, read at the velocity stage)
 float qvpf[NVB_];
 #pragma unroll
@@ -568,7 +572,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   rot(sQ + 4 * b, &BAT(float, body_ipos, b), xipos);
   xipos[0] += sP[3 * b]; xipos[1] += sP[3 * b + 1]; xipos[2] += sP[3 * b + 2];
   qmul(sQ + 4 * b, &BAT(float, body_iquat, b), xiquat);
-  if (!(FLATW && WITH_COM) && GEOMMODE != 1) st3(&AT(float, xipos_out, w, b), xipos);
+  if (!(FLATW && WITH_COM) && GEOMMODE != 1 && !FTF) st3(&AT(float, xipos_out, w, b), xipos);
 #if !LEAN
   st4(&AT(float, xiquat_out, w, b), xiquat);
 #endif
@@ -584,7 +588,7 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   __syncwarp();
   KMARK(3);
 #if FLATW  // (flat copies of contiguous shared blocks: whole sectors per store, no partial-sector fills)
-  for (int e = lane; e < 3 * NBODY; e += 32) (&AT(float, xipos_out, w, 0))[e] = sh[O_XIPOS + e];
+  for (int e = lane; e < (FTF ? 0 : 3 * NBODY); e += 32) (&AT(float, xipos_out, w, 0))[e] = sh[O_XIPOS + e];
 #endif
 #if RS
   {  // subtree com: mass-weighted position sums over the range by doubling
@@ -639,6 +643,23 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   __syncwarp();
 #if FLATW
   for (int e = lane; e < 3 * NBODY; e += 32) STK(1, &(&AT(float, subtree_com_out, w, 0))[e], sh[O_SCOM + e]);
+#endif
+#if FTF
+  if (lane > 0 && lane < NBODY) {
+    const float* ft = &AT(float, xfrc_applied_in, w, lane);  // (force, torque)
+    const float f0 = ft[0], f1 = ft[1], f2 = ft[2];
+    if (f0 != 0.f || f1 != 0.f || f2 != 0.f || ft[3] != 0.f || ft[4] != 0.f || ft[5] != 0.f) {
+      const int root = AT1(int, body_rootid, lane);
+      const float o0 = sh[O_XIPOS + 3 * lane] - sh[O_SCOM + 3 * root], o1 = sh[O_XIPOS + 3 * lane + 1] - sh[O_SCOM + 3 * root + 1],
+                  o2 = sh[O_XIPOS + 3 * lane + 2] - sh[O_SCOM + 3 * root + 2];
+      wft[0] = ft[3] + (o1 * f2 - o2 * f1);
+      wft[1] = ft[4] + (o2 * f0 - o0 * f2);
+      wft[2] = ft[5] + (o0 * f1 - o1 * f0);
+      wft[3] = f0;
+      wft[4] = f1;
+      wft[5] = f2;
+    }
+  }
 #endif
   KMARK(4);
   for (int b = lane; b < NBODY; b += 32) {  // cinert
@@ -940,7 +961,11 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         f[4] += cv[2] * ic[3] - cv[0] * ic[5];
         f[5] += cv[0] * ic[4] - cv[1] * ic[3];
       }
+#if FTF  // (qfrc_smooth = ... - cdof . subtree sums of (f - wrench): J' xfrc_applied included)
+      for (int k = 0; k < 6; k++) fo[k] = f[k] - wft[k];
+#else
       for (int k = 0; k < 6; k++) fo[k] = f[k];
+#endif
     }
     __syncwarp();
 #if VWRITE
@@ -1676,6 +1701,7 @@ def _kinematics_native(
   vpj: int = 0,
   ppj: int = 0,
   bpk: bool = False,
+  ftf: bool = False,
   layout: tuple = (),
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
@@ -1730,6 +1756,7 @@ def _kinematics_native(
     "LPF": int(os.environ.get("MJW_KIN_LPF", "1") == "1"),
     "FPF": int(os.environ.get("MJW_KIN_FPF", "1") == "1" and nu <= 32),
     "BPK": int(bpk),
+    "FTF": int(ftf and vel and with_com and nbody <= 32 and not kw2 and geom_mode != 1),
     "PPJ": ppj if (nbody <= 32 and os.environ.get("MJW_KIN_LOCALT", "1") == "1") else 0,
     "RS": nbody.bit_length() if (_RS and 1 < nbody <= 32 and with_com and geom_mode != 1) else 0,
     "COMPACT2": int(compact2),
@@ -1924,6 +1951,7 @@ def _kinematics_native(
     nacon_out: wp.array[int],
     kprof_out: wp.array2d[wp.int64],
     ssched: wp.array[int],
+    xfrc_applied_in: wp.array2d[wp.spatial_vector],
   ): ...
 
   # no grid-stride loop: the compiler would keep loop-invariant addresses live through the whole body (222 vs 72
@@ -2076,6 +2104,7 @@ def _kinematics_native(
     nacon_out: wp.array[int],
     kprof_out: wp.array2d[wp.int64],
     ssched: wp.array[int],
+    xfrc_applied_in: wp.array2d[wp.spatial_vector],
   ):
     wid, lane = wp.tid()
     kin_world(
@@ -2223,6 +2252,7 @@ def _kinematics_native(
       nacon_out,
       kprof_out,
       ssched,
+      xfrc_applied_in,
     )
 
   return kernel
@@ -2258,3 +2288,22 @@ def vpj_of(m) -> int:
 
 
 _RS = os.environ.get("MJW_KIN_RS", "1") == "1"  # experiment
+
+
+_FTF = os.environ.get("MJW_KIN_FTF", "1") == "1"  # experiment
+
+
+def ftf_of(m, d, frc: bool, vel: bool) -> bool:
+  """kin_cn FTF: J' xfrc_applied in the kinematics kernel (lean, no sensors, no qfrc_bias output, one warp)."""
+  sensors = m.nsensor > 0 and not (m.opt.disableflags & types.DisableBit.SENSOR)
+  return (
+    _FTF
+    and frc
+    and vel
+    and m.nbody <= 32
+    and not sensors
+    and bool(_KIN_SKIP & 64)
+    and skip64_ok()
+    and not kw2_on(d, frc)
+    and getattr(d, "_kin_geom_mode", 0) != 1
+  )
