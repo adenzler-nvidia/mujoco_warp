@@ -1300,11 +1300,11 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       if warm:  # (the native solve wrote every world's warmstart: the fallback worlds' qacc changed)
         wp.copy(d.qacc_warmstart, d.qacc)
 
-    wp.capture_if(any_fallback, on_true=_fallback)
-    if side is not None:
+    if side is not None:  # (joined before the conditional: a capture cannot pause with unjoined work)
       wp.get_stream(d.qacc.device).wait_stream(side)
       if warm:  # (the native solve wrote every world's warmstart: the side worlds' qacc changed)
         wp.copy(d.qacc_warmstart, d.qacc)
+    wp.capture_if(any_fallback, on_true=_fallback)
     return
   kernel = _solve_c(m.nv, njmax, nr, hk, constraint.HAND_NCS, warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None)
   wp.launch_tiled(
