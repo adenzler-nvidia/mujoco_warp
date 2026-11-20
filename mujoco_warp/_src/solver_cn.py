@@ -30,6 +30,7 @@ from mujoco_warp._src.warp_util import cache_kernel
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
+_WEXT = float(os.environ.get("MJW_CN_WEXT", "1"))  # experiment: warmstart qacc + b (qacc - previous qacc)
 # the support pair table: 0 shared memory, 1 constant memory (divergent reads: slow), 2 per-lane registers
 _CPAIR = int(os.environ.get("MJW_CN_CPAIR", "0"))
 # the assembly's pairs in sets of 3 sharing a column b (NablaEngine's layout): G_b once per set, J rows staged only
@@ -92,6 +93,8 @@ _SRC = r"""
 #define MV2 {MV2}
 #define JTF2 {JTF2}
 #define JTF3 {JTF3}
+#define WEXT {WEXT}
+#define WEXTB {WEXTB}f
 #define JTF4 {JTF4}
 #define PW {PW}
 #define QJ0 {QJ0}
@@ -1966,7 +1969,13 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #endif
 for (int i = lane; i < NV; i += 32) {{
   ROW(float, qacc_out, w)[i] = sV[V_QACC + i];
-#if WARMOUT  // (this step's warmstart copy: _advance skips it; read above by this world only)
+#if WARMOUT && WEXT  // (extrapolated from the last two qaccs: MJW_CN_WEXT)
+  {{
+    const float e = sV[V_QACC + i], pr = ROW(float, qprev_io, w)[i];
+    ROW(float, qprev_io, w)[i] = e;
+    ROW(float, qacc_warmstart_in, w)[i] = e + WEXTB * (e - pr);
+  }}
+#elif WARMOUT  // (this step's warmstart copy: _advance skips it; read above by this world only)
   ROW(float, qacc_warmstart_in, w)[i] = sV[V_QACC + i];
 #endif
   ROW(float, efc_Ma_out, w)[i] = sV[V_MA + i];
@@ -2156,6 +2165,8 @@ def _solve_cn(
     CROWS=int(crows),
     TAIL=int(tail > 0),
     WARMOUT=int(warmout),
+    WEXT=int(_WEXT != 0.0),
+    WEXTB=repr(float(_WEXT)),
     VEC4=int(_VEC4),
     MSCAT=int(_MSCAT),
     TACT=int(tail & 1),
@@ -2348,6 +2359,7 @@ def _solve_cn(
     msp_in: wp.array[int],
     hgeo_in: wp.array2d[float],
     hjq_in: wp.array2d[float],
+    qprev_io: wp.array2d[float],
   ): ...
 
   @wp.kernel(
@@ -2451,6 +2463,7 @@ def _solve_cn(
     msp_in: wp.array[int],
     hgeo_in: wp.array2d[float],
     hjq_in: wp.array2d[float],
+    qprev_io: wp.array2d[float],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -2548,6 +2561,7 @@ def _solve_cn(
       msp_in,
       hgeo_in,
       hjq_in,
+      qprev_io,
     )
 
   return kernel
@@ -2621,6 +2635,11 @@ def launch(
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   tail, tail_in = _tail(m, d, fallback, any_fallback)
   warmout = warm_out_ok(m, d) and not tail
+  qprev = None
+  if warmout and _WEXT != 0.0:
+    qprev = getattr(d, "_qprev", None)
+    if qprev is None or qprev.shape != d.qacc.shape:
+      qprev = d._qprev = wp.clone(d.qacc_warmstart)
   d._warm_done = warmout
   sparsem = _SPARSEM and getattr(m, "_msp", None) is not None and not _MGLOBAL
   cn_fac = (
@@ -2714,6 +2733,7 @@ def launch(
     m._msp if sparsem else None,
     hgeo,
     hjq,
+    qprev,
   ]
   if _BAKE_SOLVE:  # (array layouts as compile-time constants)
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
