@@ -407,14 +407,34 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
         b1 += j1 * qau[u];
         b2 += j2 * qau[u];
       }}
-#if HDOFL  // (the support's dofs as bytes, ascending, 0 past the support: the solve's J v without bit walks)
-      reinterpret_cast<unsigned char*>(&A2(float, hgeo_out, w, 0))[hs * HK + kc] = (unsigned char)(dofu[u] >= 0 ? dofu[u] : 0);
-#endif
       float* hj = &A2(float, hJ_out, w, hs * 3 * HK + kc);
       hj[0] = j0;
       hj[HK] = j1;
       hj[2 * HK] = j2;
     }}
+#if HDOFL  // (the support's dofs as bytes, ascending, 0 past the support: the solve's J v without bit walks), 16-byte stores
+    {{
+      static_assert(HK % 16 == 0 && NL % 4 == 0, "HDOFL: whole 16-byte words");
+      unsigned wv[NU];
+#pragma unroll
+      for (int u = 0; u < NU; u++) {{
+        const unsigned b = dofu[u] >= 0 ? (unsigned)dofu[u] : 0u;
+        unsigned x = 0u;
+#pragma unroll
+        for (int t = 0; t < 4; t++) x |= (__shfl_sync(gm, b, (lane & ~3) + t, NL) & 255u) << (8 * t);
+        wv[u] = x;
+      }}
+#pragma unroll
+      for (int q4 = 0; q4 < HK / 16; q4++) {{
+        unsigned qw[4];
+#pragma unroll
+        for (int t = 0; t < 4; t++) qw[t] = __shfl_sync(gm, wv[(16 * q4 + 4 * t) / NL], (16 * q4 + 4 * t) % NL, NL);
+        if (lane == 0)
+          reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&A2(float, hgeo_out, w, 0)) + hs * HK)[q4] =
+            make_uint4(qw[0], qw[1], qw[2], qw[3]);
+      }}
+    }}
+#endif
   }} else
 #endif
   for (int kc = lane, kmax = (PADJ && hs >= 0) ? HK : rownnz; kc < kmax; kc += NL) {{  // kc: ascending index, nnz: the (descending) sparse order
