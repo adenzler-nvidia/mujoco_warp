@@ -134,6 +134,7 @@ _SRC = r"""
 #define GALIAS {GALIAS}
 #define FLRK {FLRK}
 #define QSR {QSR}
+#define MV3 {MV3}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -604,6 +605,20 @@ auto matvec = [&](int off, int out) {{
     p = wsum(p);
     if (lane == 0) sV[out + r] = p;
   }}
+}};
+#elif MV3 && NV <= 64  // (MJW_CN_MV3: both of a lane's rows in one pass over the columns, v loaded once per column)
+auto matvec = [&](int off, int out) {{
+  const int a = lane < NV ? lane : NV - 1, b = lane + 32 < NV ? lane + 32 : NV - 1;
+  const int ba = a * (a + 1) / 2, bb = b * (b + 1) / 2;
+  float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+  for (int j = 0; j < NV; j++) {{
+    const float v = sV[off + j];
+    s0 += sM[j <= a ? ba + j : j * (j + 1) / 2 + a] * v;
+    if (NV > 32) s1 += sM[j <= b ? bb + j : j * (j + 1) / 2 + b] * v;
+  }}
+  if (lane < NV) sV[out + lane] = s0;
+  if (NV > 32 && lane + 32 < NV) sV[out + lane + 32] = s1;
 }};
 #elif !(INITOPT & 1)
 auto matvec = [&](int off, int out) {{
@@ -2453,6 +2468,7 @@ def _solve_cn(
     GALIAS=int(os.environ.get("MJW_CN_GALIAS", "1") == "1"),
     FLRK=int(os.environ.get("MJW_CN_FLR", "1") == "1"),
     QSR=int(os.environ.get("MJW_CN_QSR", "1") == "1"),
+    MV3=int(os.environ.get("MJW_CN_MV3", "1") == "1"),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
