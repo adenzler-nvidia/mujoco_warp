@@ -34,6 +34,14 @@ _LEANREC = os.environ.get("MJW_CF_LEANREC", "1") == "1"
 _NP_LEAN = os.environ.get("MJW_NP_LEAN", "1") == "1"
 _PREC = os.environ.get("MJW_CF_PREC", "1") == "1"
 _JU = os.environ.get("MJW_CF_JU", "1") == "1" and os.environ.get("MJW_CF_PADJ", "1") == "1"  # (QJ0 rides on JU)
+
+
+def _dofl_on():
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  return constraint._DOFL and _JU
+
+
 _HOIST = (
   os.environ.get("MJW_CF_HOIST", "0") == "1"
 )  # experiment (slower: 80 registers)  # experiment: static pair records (io m._contact_prec)
@@ -149,6 +157,7 @@ _SRC = r"""
 #define PREC {PREC}
 #define ATOM2 {ATOM2}
 #define HGEO {HGEO}
+#define HDOFL {HDOFL}
 #define QJ0 {QJ0}
 #define JU {JU}
 #define MINMU {MINMU}f
@@ -398,6 +407,9 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
         b1 += j1 * qau[u];
         b2 += j2 * qau[u];
       }}
+#if HDOFL  // (the support's dofs as bytes, ascending, 0 past the support: the solve's J v without bit walks)
+      reinterpret_cast<unsigned char*>(&A2(float, hgeo_out, w, 0))[hs * HK + kc] = (unsigned char)(dofu[u] >= 0 ? dofu[u] : 0);
+#endif
       float* hj = &A2(float, hJ_out, w, hs * 3 * HK + kc);
       hj[0] = j0;
       hj[HK] = j1;
@@ -471,7 +483,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
 #if QJ0
   if (hs >= 0 && lane == NL - 1) *reinterpret_cast<float4*>(&A2(float, hjq_out, w, 4 * hs)) = make_float4(b0, b1, b2, 0.f);
 #endif
-#if HGEO
+#if HGEO && !HDOFL
   if (hs >= 0 && lane >= 2 && lane < 7) {{  // (the slot's geometry: the solve's J' f from cdof, MJW_CN_JTF2)
     const float o1x = P[0] - c1[0], o1y = P[1] - c1[1], o1z = P[2] - c1[2];
     const float o2x = P[0] - c2[0], o2y = P[1] - c2[1], o2z = P[2] - c2[2];
@@ -622,6 +634,7 @@ def _contact_rows_native(
     PREC=int(prec_on),
     ATOM2=int(os.environ.get("MJW_CF_ATOM2", "0") == "1"),
     HGEO=int(hgeo_on),
+    HDOFL=int(hgeo_on and _dofl_on()),
     QJ0=int(qj0_on),
     JU=int(os.environ.get("MJW_CF_JU", "1") == "1"),
     MINMU=repr(float(types.MJ_MINMU)),

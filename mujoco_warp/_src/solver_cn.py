@@ -30,6 +30,14 @@ from mujoco_warp._src.warp_util import cache_kernel
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
+
+
+def _dofl():
+  from mujoco_warp._src import constraint, contact_cn  # noqa: PLC0415
+
+  return constraint._DOFL and contact_cn._JU
+
+
 _WEXT = float(os.environ.get("MJW_CN_WEXT", "0"))  # experiment: warmstart qacc + b (qacc - previous qacc)
 # the support pair table: 0 shared memory, 1 constant memory (divergent reads: slow), 2 per-lane registers
 _CPAIR = int(os.environ.get("MJW_CN_CPAIR", "0"))
@@ -96,6 +104,7 @@ _SRC = r"""
 #define WEXT {WEXT}
 #define WEXTB {WEXTB}f
 #define JTF4 {JTF4}
+#define DOFL {DOFL}
 #define PW {PW}
 #define QJ0 {QJ0}
 #define GUNC {GUNC}
@@ -326,7 +335,7 @@ const float* FL = ROW(const float, efc_frictionloss_in, w);
 #define META(c) AT(const float4, hmeta_in, w, c)
 #define MASK(c) AT(const unsigned long long, hmask_in, w, c)
 const float* HJ = ROW(const float, hJ_in, w);
-#if JTF2 || JTF4
+#if JTF2 || JTF4 || DOFL
 const float* HGEO = ROW(const float, hgeo_in, w);
 #endif
 #if QJ0
@@ -623,11 +632,17 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
       if (JVU || q < nq) {{  // (JVU: every quad, zeros past the support: no branch between the quads' loads)
         const float4 a = J4[q], b = J4[HK / 4 + q], e = J4[HK / 2 + q];
         float v[4];
+#if DOFL  // (the support's dof bytes from contact rows)
+        const unsigned dq = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(HGEO) + c * HK)[q];
+#pragma unroll
+        for (int t = 0; t < 4; t++) v[t] = sV[off + ((dq >> (8 * t)) & 255u)];
+#else
 #pragma unroll
         for (int t = 0; t < 4; t++) {{
           v[t] = mk ? sV[off + __ffsll(mk) - 1] : 0.f;
           mk &= mk - 1;
         }}
+#endif
         un += a.x * v[0] + a.y * v[1] + a.z * v[2] + a.w * v[3];
         u1 += b.x * v[0] + b.y * v[1] + b.z * v[2] + b.w * v[3];
         u2 += e.x * v[0] + e.y * v[1] + e.z * v[2] + e.w * v[3];
@@ -2312,8 +2327,9 @@ def _solve_cn(
     ),  # (slower: the solve is latency- and register-bound)
     MV2=int(__import__("os").environ.get("MJW_CN_MV2", "0") == "1"),  # (neutral)
     PREF=int(os.environ.get("MJW_CN_PREF", "0")),
-    JTF2=int(jtf2 and os.environ.get("MJW_CN_JTF4", "1") != "1"),
-    JTF4=int(jtf2 and os.environ.get("MJW_CN_JTF4", "1") == "1"),
+    JTF2=int(jtf2 and not _dofl() and os.environ.get("MJW_CN_JTF4", "1") != "1"),
+    JTF4=int(jtf2 and not _dofl() and os.environ.get("MJW_CN_JTF4", "1") == "1"),
+    DOFL=int(jtf2 and _dofl()),
     PW=int(os.environ.get("MJW_CN_PW", "8")),
     JTF3=int(os.environ.get("MJW_CN_JTF3", "0") == "1" and not jtf2),  # (gather 3x slower: shared atomics)
     QJ0=int(qj0),
