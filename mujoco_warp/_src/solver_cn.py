@@ -2794,6 +2794,8 @@ def launch(
   dofs = hgeo is None and _DOFS and constraint.contact_hand(m, d) is not None and _HK_OF(m) % 4 == 0
   if dofs:  # (the solve's own buffer: the slots' dof bytes, written at init)
     hgeo = constraint.contact_dofs(m, d)
+  elif os.environ.get("MJW_CN_DOFS_ALLOC") == "1" and constraint.contact_hand(m, d) is not None:  # (probe)
+    constraint.contact_dofs(m, d)
   hjq = constraint.contact_jq0(m, d) if (getattr(d, "_hjq_ok", False) and not run_qacc_smooth) else None
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   tail, tail_in = _tail(m, d, fallback, any_fallback)
