@@ -128,6 +128,7 @@ _SRC = r"""
 #define TBLK {TBLK}
 #define BROLL {BROLL}
 #define CAPU {CAPU}
+#define MUNR {MUNR}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -510,6 +511,11 @@ for (int e = 4 * (NTRI / 4) + lane; e < NTRI; e += 32) sM[e] = 0.f;
 for (int e = lane; e < NTRI; e += 32) sM[e] = 0.f;  // (then M's entries, loaded in order, into their places)
 #endif
 __syncwarp();
+#if MUNR == 1  // (MJW_CN_MUNR: the M entries' loads of several rounds in flight)
+#pragma unroll 4
+#elif MUNR == 2
+#pragma unroll 12
+#endif
 for (int k = lane; k < M_in.shape[1]; k += 32) {{
   const int p = madr_tri_d.data[k];
   const float v = Mw[k];
@@ -2391,7 +2397,8 @@ def _solve_cn(
     FSEG=_FSEG,
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
     BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
-    CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),  # (the capacitance forward solve's unroll: 0 full)
+    CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),
+    MUNR=int(os.environ.get("MJW_CN_MUNR", "1")),  # (the capacitance forward solve's unroll: 0 full)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
