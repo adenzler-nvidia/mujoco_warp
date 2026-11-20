@@ -129,6 +129,7 @@ _SRC = r"""
 #define BROLL {BROLL}
 #define CAPU {CAPU}
 #define MUNR {MUNR}
+#define SDD {SDD}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -251,6 +252,9 @@ volatile __shared__ float spad[SPAD];  // experiment (MJW_CN_SPAD): occupancy se
 #if GJALIAS  // (the assembly's staging and the factorization's broadcast live in sJv: dead from the gradient to the
              // line search's J p, MJW_CN_GJALIAS)
 __shared__ float sV[5 * NV], sJar[NR];
+#if SDD  // (MJW_CN_SDD: the rows' D in shared memory: within the 12-worlds-per-SM budget)
+__shared__ float sDd[NR];
+#endif
 __shared__ __align__(16) float sJv[NR];
 #else
 __shared__ float sV[5 * NV], sJar[NR], sJv[NR];
@@ -342,7 +346,13 @@ auto kind = [&](int r) {{ return r < ne ? 0 : (r < ne + nf ? 1 : 2); }};
 float* Mrow = ROW(float, Mg, w);
 #endif
 const float* QSM = ROW(const float, qfrc_smooth_in, w);
+#if SDD
+for (int r = lane; r < nefc; r += 32) sDd[r] = ROW(const float, efc_D_in, w)[r];
+__syncwarp();
+const float* D = sDd;
+#else
 const float* D = ROW(const float, efc_D_in, w);
+#endif
 const float* FL = ROW(const float, efc_frictionloss_in, w);
 // the slot records (strided: constraint.contact_hand packs meta and mask)
 #define META(c) AT(const float4, hmeta_in, w, c)
@@ -2398,7 +2408,8 @@ def _solve_cn(
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
     BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
     CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),
-    MUNR=int(os.environ.get("MJW_CN_MUNR", "0")),  # (neutral)  # (the capacitance forward solve's unroll: 0 full)
+    MUNR=int(os.environ.get("MJW_CN_MUNR", "0")),  # (neutral)
+    SDD=int(os.environ.get("MJW_CN_SDD", "1") == "1"),  # (the capacitance forward solve's unroll: 0 full)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
