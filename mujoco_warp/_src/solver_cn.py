@@ -105,6 +105,7 @@ _SRC = r"""
 #define WEXTB {WEXTB}f
 #define JTF4 {JTF4}
 #define DOFL {DOFL}
+#define DOFR {DOFR}
 #define PW {PW}
 #define QJ0 {QJ0}
 #define GUNC {GUNC}
@@ -577,6 +578,22 @@ auto matvec = [&](int off, int out) {{
   }}
 }};
 #endif
+#if DOFR  // (MJW_CN_DOFR: this lane's contact's support dofs as bytes, once per substep: J v without bit walks)
+unsigned dlr[HK / 4];
+{{
+  unsigned long long mk = lane < ncw ? MASK(lane) : 0ull;
+#pragma unroll
+  for (int q = 0; q < HK / 4; q++) {{
+    unsigned x = 0u;
+#pragma unroll
+    for (int t = 0; t < 4; t++) {{
+      x |= (mk ? (unsigned)(__ffsll(mk) - 1) : 0u) << (8 * t);
+      mk &= mk - 1;
+    }}
+    dlr[q] = x;
+  }}
+}}
+#endif
 auto rows_jv = [&](int off) {{  // J v for every row into sJv
 #if JVG  // 8 lanes per contact over its support entries (coalesced record loads), sums by shuffles in the group
   const int jg = lane / JVL, jl = lane % JVL;
@@ -636,6 +653,17 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
         const unsigned dq = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(HGEO) + c * HK)[q];
 #pragma unroll
         for (int t = 0; t < 4; t++) v[t] = sV[off + ((dq >> (8 * t)) & 255u)];
+#elif DOFR
+        if (c == lane) {{
+#pragma unroll
+          for (int t = 0; t < 4; t++) v[t] = sV[off + ((dlr[q] >> (8 * t)) & 255u)];
+        }} else {{
+#pragma unroll
+          for (int t = 0; t < 4; t++) {{
+            v[t] = mk ? sV[off + __ffsll(mk) - 1] : 0.f;
+            mk &= mk - 1;
+          }}
+        }}
 #else
 #pragma unroll
         for (int t = 0; t < 4; t++) {{
@@ -2330,6 +2358,7 @@ def _solve_cn(
     JTF2=int(jtf2 and not _dofl() and os.environ.get("MJW_CN_JTF4", "1") != "1"),
     JTF4=int(jtf2 and not _dofl() and os.environ.get("MJW_CN_JTF4", "1") == "1"),
     DOFL=int(jtf2 and _dofl()),
+    DOFR=int(os.environ.get("MJW_CN_DOFR", "1") == "1"),
     PW=int(os.environ.get("MJW_CN_PW", "8")),
     JTF3=int(os.environ.get("MJW_CN_JTF3", "0") == "1" and not jtf2),  # (gather 3x slower: shared atomics)
     QJ0=int(qj0),
