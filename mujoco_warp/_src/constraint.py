@@ -4735,7 +4735,7 @@ def contact_hand(m: types.Model, d: types.Data):
 
 
 _JQ0_BUF = {}
-_QJ0 = __import__("os").environ.get("MJW_CN_QJ0", "1") == "1"  # experiment: the solve's first J qacc from contact rows
+_QJ0 = __import__("os").environ.get("MJW_CN_QJ0", "0") == "1"  # experiment: the solve's first J qacc from contact rows (neutral)
 
 
 def contact_jq0(m: types.Model, d: types.Data):
