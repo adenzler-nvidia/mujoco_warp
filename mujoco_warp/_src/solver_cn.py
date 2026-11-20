@@ -127,6 +127,7 @@ _SRC = r"""
 #define FSEG {FSEG}
 #define TBLK {TBLK}
 #define BROLL {BROLL}
+#define BPF {BPF}
 #define CAPU {CAPU}
 #define MUNR {MUNR}
 #define SDD {SDD}
@@ -374,6 +375,7 @@ float* Mrow = ROW(float, Mg, w);
 #endif
 const float* QSM = ROW(const float, qfrc_smooth_in, w);
 #if SDD
+#pragma unroll 1
 for (int r = lane; r < nefc; r += 32) sDd[r] = ROW(const float, efc_D_in, w)[r];
 __syncwarp();
 const float* D = sDd;
@@ -656,7 +658,7 @@ auto matvec = [&](int off, int out) {{
 for (int c = lane; c < ncw; c += 32) {{
   unsigned long long mk = MASK(c);
   unsigned* dst = const_cast<unsigned*>(DOFB(c));
-#pragma unroll
+#pragma unroll 1
   for (int q = 0; q < HK / 4; q++) {{
     unsigned x = 0u;
 #pragma unroll
@@ -1416,6 +1418,19 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #if TBLK
         BWDSOLVE(y0, NVH)
 #else
+#if BPF
+        {{
+          float ln = lane < NVH - 1 ? sL[TRI(NVH - 1, lane)] : 0.f;
+#pragma unroll 1
+          for (int kb = NVH - 1; kb >= 0; kb--) {{
+            const float lk = ln;
+            ln = (kb > 0 && lane < kb - 1) ? sL[TRI(kb - 1, lane)] : 0.f;
+            const float xk = __shfl_sync(FULL, y0 * id0, kb);
+            if (lane == kb) y0 = xk;
+            else if (lane < kb) y0 -= lk * xk;
+          }}
+        }}
+#else
 #if BROLL
 #pragma unroll BROLL
 #endif
@@ -1424,6 +1439,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
           if (lane == kb) y0 = xk;
           else if (lane < kb) y0 -= sL[TRI(kb, lane)] * xk;
         }}
+#endif
 #endif
 #endif
         x0 = y0;
@@ -2035,6 +2051,19 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #if TBLK
     BWDSOLVE(y, NH)
 #else
+#if BPF  // (MJW_CN_BPF: rolled, the next row's entry loaded a step ahead: less code, the load off the chain)
+    {{
+      float ln = lane < NH - 1 ? sL[TRI(NH - 1, lane)] : 0.f;
+#pragma unroll 1
+      for (int kb = NH - 1; kb >= 0; kb--) {{
+        const float lk = ln;
+        ln = (kb > 0 && lane < kb - 1) ? sL[TRI(kb - 1, lane)] : 0.f;
+        const float xk = __shfl_sync(FULL, y * id0, kb);
+        if (lane == kb) y = xk;
+        else if (lane < kb) y -= lk * xk;
+      }}
+    }}
+#else
 #if BROLL
 #pragma unroll BROLL
 #endif
@@ -2043,6 +2072,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
       if (lane == kb) y = xk;
       else if (lane < kb) y -= sL[TRI(kb, lane)] * xk;
     }}
+#endif
 #endif
     x0 = lane < NH ? y : 0.f;
     x1 = 0.f;
@@ -2465,6 +2495,7 @@ def _solve_cn(
     FSEG=_FSEG,
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
     BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
+    BPF=int(os.environ.get("MJW_CN_BPF", "1") == "1"),
     CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),
     MUNR=int(os.environ.get("MJW_CN_MUNR", "0")),  # (neutral)
     SDD=int(os.environ.get("MJW_CN_SDD", "1") == "1"),  # (with GALIAS: 12 worlds per SM at NR 128)
@@ -3111,6 +3142,7 @@ _IMPL_SRC = r"""
 #define FSEG 0
 #define TBLK {TBLK}
 #define BROLL {BROLL}
+#define BPF {BPF}
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
 #define BWDSOLVE(Y, NB) \
@@ -3299,6 +3331,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     FSHRINK=int(_FSHRINK_IMPL),
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
     BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
+    BPF=int(os.environ.get("MJW_CN_BPF", "1") == "1"),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
   )
   if layout:
