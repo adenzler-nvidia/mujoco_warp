@@ -147,6 +147,7 @@ _SRC = r"""
 #define NPLEAN {NPLEAN}
 #define PREC {PREC}
 #define ATOM2 {ATOM2}
+#define HGEO {HGEO}
 #define JU {JU}
 #define MINMU {MINMU}f
 #define LEANREC {LEANREC}
@@ -454,6 +455,19 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     a1 += __shfl_xor_sync(gm, a1, o, NL);
     a2 += __shfl_xor_sync(gm, a2, o, NL);
   }}
+#if HGEO
+  if (hs >= 0 && lane >= 2 && lane < 7) {{  // (the slot's geometry: the solve's J' f from cdof, MJW_CN_JTF2)
+    const float o1x = P[0] - c1[0], o1y = P[1] - c1[1], o1z = P[2] - c1[2];
+    const float o2x = P[0] - c2[0], o2y = P[1] - c2[1], o2z = P[2] - c2[2];
+    float4 v;
+    if (lane == 2) v = make_float4(F[0], F[1], F[2], F[3]);
+    else if (lane == 3) v = make_float4(F[4], F[5], F[6], F[7]);
+    else if (lane == 4) v = make_float4(F[8], o1x, o1y, o1z);
+    else if (lane == 5) v = make_float4(o2x, o2y, o2z, __int_as_float((int)(bm2 & 0xffffffffull)));
+    else v = make_float4(__int_as_float((int)(bm2 >> 32)), 0.f, 0.f, 0.f);
+    reinterpret_cast<float4*>(&A2(float, hgeo_out, w, hs * 20))[lane - 2] = v;
+  }}
+#endif
   if (hs >= 0 && lane < 2) {{  // the slot's 32-byte record (meta, mask) by one store
     float4* dst;
     float4 v;
@@ -578,6 +592,7 @@ def _contact_rows_native(
   nplean: bool = False,
   layout: tuple = (),
   prec_on: bool = False,
+  hgeo_on: bool = False,
 ):
   src = _hoist(_SRC) if _HOIST else _SRC
   src = src.format(
@@ -589,6 +604,7 @@ def _contact_rows_native(
     NPLEAN=int(nplean),
     PREC=int(prec_on),
     ATOM2=int(os.environ.get("MJW_CF_ATOM2", "0") == "1"),
+    HGEO=int(hgeo_on),
     JU=int(os.environ.get("MJW_CF_JU", "1") == "1"),
     MINMU=repr(float(types.MJ_MINMU)),
     LEANREC=int(leanrec),
@@ -672,6 +688,7 @@ def _contact_rows_native(
     pair_solref: wp.array2d[wp.vec2],
     pair_solimp: wp.array2d[types.vec5],
     prec: wp.array2d[int],
+    hgeo_out: wp.array2d[float],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -738,6 +755,7 @@ def _contact_rows_native(
     pair_solref: wp.array2d[wp.vec2],
     pair_solimp: wp.array2d[types.vec5],
     prec: wp.array2d[int],
+    hgeo_out: wp.array2d[float],
   ):
     tid = wp.tid()
     rows(
@@ -804,6 +822,7 @@ def _contact_rows_native(
       pair_solref,
       pair_solimp,
       prec,
+      hgeo_out,
     )
 
   return kernel
@@ -823,7 +842,11 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
     contact_cw.launch(m, d, hk, efc_nnz, frame2d, hand, hncs, lean_rows, leanrec)
     return
   prec = getattr(m, "_contact_prec", None) if _PREC else None
-  kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean, (), prec is not None)
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  hgeo = constraint.contact_geo(m, d)
+  d._hgeo_ok = hgeo is not None
+  kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean, (), prec is not None, hgeo is not None)
   args = [
     m.opt.timestep,
     int(m.opt.disableflags),
@@ -884,9 +907,12 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
     m.pair_solref,
     m.pair_solimp,
     prec,
+    hgeo,
   ]
   if _BAKE:  # (array layouts as compile-time constants, kin_cn._bake)
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
-    kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean, kin_cn.layout_of(kernel, args), prec is not None)
+    kernel = _contact_rows_native(
+      hk, lean_rows, _NL, leanrec, nplean, kin_cn.layout_of(kernel, args), prec is not None, hgeo is not None
+    )
   wp.launch(kernel, dim=dim // 8 * _NL, inputs=args)

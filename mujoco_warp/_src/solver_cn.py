@@ -90,6 +90,7 @@ _SRC = r"""
 #define GJALIAS {GJALIAS}
 #define JVG {JVG}
 #define MV2 {MV2}
+#define JTF2 {JTF2}
 #define PREF {PREF}
 #define MBACK {MBACK}
 #define FSHFL {FSHFL}
@@ -276,6 +277,9 @@ const float* FL = ROW(const float, efc_frictionloss_in, w);
 #define META(c) AT(const float4, hmeta_in, w, c)
 #define MASK(c) AT(const unsigned long long, hmask_in, w, c)
 const float* HJ = ROW(const float, hJ_in, w);
+#if JTF2
+const float* HGEO = ROW(const float, hgeo_in, w);
+#endif
 // PREF: the contact records' lines prefetched into L1 ahead of a pass over them (issued, then other work)
 auto prefetch_records = [&]() {{
 #if PREF > 0
@@ -695,6 +699,65 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #else
 #define PCLK(sl, t0_) do {{}} while (0)
 #endif
+#if JTF2
+  // contacts (MJW_CN_JTF2): per contact the force F' h and its torques about each side's root subtree com, o x force;
+  // the lane of dof d adds sign (cdof_ang . torque + cdof_lin . force) of the contacts whose support holds d
+  float acc0 = 0.f, acc1 = 0.f;
+  float cda[6], cdb[6];
+#pragma unroll
+  for (int k = 0; k < 6; k++) {{
+    cda[k] = i0 < NV ? (&AT(const float, cdof_in, w, i0))[k] : 0.f;
+    cdb[k] = i1 < NV ? (&AT(const float, cdof_in, w, i1))[k] : 0.f;
+  }}
+  for (int c0 = 0; c0 < ncw; c0 += 32) {{
+    const int hc = c0 + lane;
+    unsigned glo = 0, ghi = 0, blo = 0, bhi = 0;
+    float fx = 0.f, fy = 0.f, fz = 0.f, ta0 = 0.f, ta1 = 0.f, ta2 = 0.f, tb0 = 0.f, tb1 = 0.f, tb2 = 0.f;
+    if (hc < ncw) {{
+      const float4 m = META(hc);
+      const int r0 = (int)m.x, nr = (int)m.y;
+      const float f0 = sJv[r0], f1 = nr > 1 ? sJv[r0 + 1] : 0.f, f2 = nr > 2 ? sJv[r0 + 2] : 0.f, f3 = nr > 3 ? sJv[r0 + 3] : 0.f;
+      const float g0 = f0 + f1 + f2 + f3, g1 = m.z * (f0 - f1), g2 = m.w * (f2 - f3);
+      const unsigned long long hm = MASK(hc);
+      glo = (unsigned)hm;
+      ghi = (unsigned)(hm >> 32);
+      const float4* G = reinterpret_cast<const float4*>(HGEO + hc * 20);
+      const float4 q0 = G[0], q1 = G[1], q2 = G[2], q3 = G[3], q4 = G[4];
+      fx = g0 * q0.x + g1 * q0.w + g2 * q1.z;
+      fy = g0 * q0.y + g1 * q1.x + g2 * q1.w;
+      fz = g0 * q0.z + g1 * q1.y + g2 * q2.x;
+      ta0 = q2.z * fz - q2.w * fy; ta1 = q2.w * fx - q2.y * fz; ta2 = q2.y * fy - q2.z * fx;
+      tb0 = q3.y * fz - q3.z * fy; tb1 = q3.z * fx - q3.x * fz; tb2 = q3.x * fy - q3.y * fx;
+      blo = __float_as_uint(q3.w);
+      bhi = __float_as_uint(q4.x);
+    }}
+    const int nblk = min(32, ncw - c0);
+#if UNROLL > 0
+#pragma unroll UNROLL
+#endif
+    for (int i = 0; i < nblk; i++) {{
+      const unsigned lo = __shfl_sync(FULL, glo, i), bl = __shfl_sync(FULL, blo, i);
+      const float hx = __shfl_sync(FULL, fx, i), hy = __shfl_sync(FULL, fy, i), hz = __shfl_sync(FULL, fz, i);
+      const float a0 = __shfl_sync(FULL, ta0, i), a1 = __shfl_sync(FULL, ta1, i), a2 = __shfl_sync(FULL, ta2, i);
+      const float b0 = __shfl_sync(FULL, tb0, i), b1 = __shfl_sync(FULL, tb1, i), b2 = __shfl_sync(FULL, tb2, i);
+      if ((lo >> lane) & 1u) {{
+        const bool on2 = (bl >> lane) & 1u;
+        const float v = cda[3] * hx + cda[4] * hy + cda[5] * hz +
+                        (on2 ? cda[0] * b0 + cda[1] * b1 + cda[2] * b2 : cda[0] * a0 + cda[1] * a1 + cda[2] * a2);
+        acc0 += on2 ? v : -v;
+      }}
+#if NV > 32
+      const unsigned hi = __shfl_sync(FULL, ghi, i), bh = __shfl_sync(FULL, bhi, i);
+      if ((hi >> lane) & 1u) {{
+        const bool on2 = (bh >> lane) & 1u;
+        const float v = cdb[3] * hx + cdb[4] * hy + cdb[5] * hz +
+                        (on2 ? cdb[0] * b0 + cdb[1] * b1 + cdb[2] * b2 : cdb[0] * a0 + cdb[1] * a1 + cdb[2] * a2);
+        acc1 += on2 ? v : -v;
+      }}
+#endif
+    }}
+  }}
+#else
   // contacts: gathered per dof over the supports
   float acc0 = 0.f, acc1 = 0.f;
   for (int c0 = 0; c0 < ncw; c0 += 32) {{
@@ -736,6 +799,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
     }}
 #endif
   }}
+#endif
   PCLK(24, tg0);
   float gd = 0.f;
   if (i0 < NV) {{
@@ -1928,6 +1992,7 @@ def _solve_cn(
   nm: int = 0,
   leanout: bool = False,
   maxreg: int = 0,
+  jtf2: bool = False,
   layout: tuple = (),
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
@@ -2010,6 +2075,7 @@ def _solve_cn(
     ),  # (slower: the solve is latency- and register-bound)
     MV2=int(__import__("os").environ.get("MJW_CN_MV2", "0") == "1"),  # (neutral)
     PREF=int(os.environ.get("MJW_CN_PREF", "0")),
+    JTF2=int(jtf2),
     MBACK=int(__import__("os").environ.get("MJW_CN_MBACK", "0") == "1"),  # (solve +4%, implicitfast unchanged)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
@@ -2134,6 +2200,7 @@ def _solve_cn(
     qpos_next_out: wp.array2d[float],
     madr_tri_d: wp.array[int],
     msp_in: wp.array[int],
+    hgeo_in: wp.array2d[float],
   ): ...
 
   @wp.kernel(
@@ -2235,6 +2302,7 @@ def _solve_cn(
     qpos_next_out: wp.array2d[float],
     madr_tri_d: wp.array[int],
     msp_in: wp.array[int],
+    hgeo_in: wp.array2d[float],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -2330,6 +2398,7 @@ def _solve_cn(
       qpos_next_out,
       madr_tri_d,
       msp_in,
+      hgeo_in,
     )
 
   return kernel
@@ -2398,6 +2467,7 @@ def launch(
   from mujoco_warp._src import constraint  # noqa: PLC0415
 
   crows = constraint.crows_active(m, d)
+  hgeo = constraint.contact_geo(m, d) if getattr(d, "_hgeo_ok", False) else None  # (this step's contact rows wrote it)
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   tail, tail_in = _tail(m, d, fallback, any_fallback)
   warmout = warm_out_ok(m, d) and not tail
@@ -2419,6 +2489,7 @@ def launch(
     m.nM,
     lean_out(m, d),
     _MAXREG if _MAXREG >= 0 else 128,
+    hgeo is not None,
   )
   kernel = _solve_cn(*cn_fac)
   cn_args = [
@@ -2490,6 +2561,7 @@ def launch(
     *tail_in,
     m._madr_tri_d,
     m._msp if sparsem else None,
+    hgeo,
   ]
   if _BAKE_SOLVE:  # (array layouts as compile-time constants)
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
