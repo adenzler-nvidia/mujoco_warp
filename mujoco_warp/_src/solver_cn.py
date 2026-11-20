@@ -2495,7 +2495,7 @@ def _solve_cn(
     FSEG=_FSEG,
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
     BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
-    BPF=int(os.environ.get("MJW_CN_BPF", "1") == "1"),
+    BPF=int(os.environ.get("MJW_CN_BPF", "0") == "1"),  # (step +1.5%)
     CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),
     MUNR=int(os.environ.get("MJW_CN_MUNR", "0")),  # (neutral)
     SDD=int(os.environ.get("MJW_CN_SDD", "1") == "1"),  # (with GALIAS: 12 worlds per SM at NR 128)
@@ -3331,7 +3331,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     FSHRINK=int(_FSHRINK_IMPL),
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
     BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
-    BPF=int(os.environ.get("MJW_CN_BPF", "1") == "1"),
+    BPF=int(os.environ.get("MJW_CN_BPF", "0") == "1"),  # (step +1.5%)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
   )
   if layout:
