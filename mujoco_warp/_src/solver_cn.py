@@ -30,7 +30,7 @@ from mujoco_warp._src.warp_util import cache_kernel
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
-_WEXT = float(os.environ.get("MJW_CN_WEXT", "1"))  # experiment: warmstart qacc + b (qacc - previous qacc)
+_WEXT = float(os.environ.get("MJW_CN_WEXT", "0"))  # experiment: warmstart qacc + b (qacc - previous qacc)
 # the support pair table: 0 shared memory, 1 constant memory (divergent reads: slow), 2 per-lane registers
 _CPAIR = int(os.environ.get("MJW_CN_CPAIR", "0"))
 # the assembly's pairs in sets of 3 sharing a column b (NablaEngine's layout): G_b once per set, J rows staged only

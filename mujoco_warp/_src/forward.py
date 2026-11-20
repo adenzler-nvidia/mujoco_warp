@@ -1318,7 +1318,7 @@ def _advance_activation(m: Model, d: Data):
 # experiment: warmstart copy on the time stream up to this many worlds per SM (beyond, it competes with implicitfast)
 _SIDE_ZERO = __import__("os").environ.get("MJW_SIDE_ZERO", "1") == "1"  # experiment
 _SIDE_WARM = float(__import__("os").environ.get("MJW_SIDE_WARM", "16"))
-_WEXT = float(__import__("os").environ.get("MJW_CN_WEXT", "1"))  # experiment: warmstart qacc + b (qacc - previous)
+_WEXT = float(__import__("os").environ.get("MJW_CN_WEXT", "0"))  # experiment: warmstart qacc + b (qacc - previous): 0.75 step -0.8%
 
 
 @wp.kernel
