@@ -93,6 +93,7 @@ _SRC = r"""
 #define JTF2 {JTF2}
 #define JTF3 {JTF3}
 #define GUNC {GUNC}
+#define JVU {JVU}
 #define PREF {PREF}
 #define MBACK {MBACK}
 #define FSHFL {FSHFL}
@@ -570,7 +571,7 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
     float un = 0.f, u1 = 0.f, u2 = 0.f;
 #pragma unroll
     for (int q = 0; q < HK / 4; q++) {{
-      if (q < nq) {{
+      if (JVU || q < nq) {{  // (JVU: every quad, zeros past the support: no branch between the quads' loads)
         const float4 a = J4[q], b = J4[HK / 4 + q], e = J4[HK / 2 + q];
         float v[4];
 #pragma unroll
@@ -2115,6 +2116,7 @@ def _solve_cn(
     JTF2=int(jtf2),
     JTF3=int(os.environ.get("MJW_CN_JTF3", "0") == "1" and not jtf2),  # (gather 3x slower: shared atomics)
     GUNC=int(os.environ.get("MJW_CN_GUNC", "1") == "1"),
+    JVU=int(os.environ.get("MJW_CN_JVU", "1") == "1"),
     MBACK=int(__import__("os").environ.get("MJW_CN_MBACK", "0") == "1"),  # (solve +4%, implicitfast unchanged)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
