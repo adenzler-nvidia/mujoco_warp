@@ -4734,6 +4734,20 @@ def contact_hand(m: types.Model, d: types.Data):
   return _HAND_BUF[key][1:5]
 
 
+_JQ0_BUF = {}
+_QJ0 = __import__("os").environ.get("MJW_CN_QJ0", "1") == "1"  # experiment: the solve's first J qacc from contact rows
+
+
+def contact_jq0(m: types.Model, d: types.Data):
+  """Per contact slot (contact_hand's) J qacc_warmstart along its frame rows (4 floats, the last 0); None if off."""
+  if not _QJ0 or contact_hand(m, d) is None:
+    return None
+  key = id(d.contact.dist)
+  if key not in _JQ0_BUF or _JQ0_BUF[key][0] is not d.contact.dist:
+    _JQ0_BUF[key] = (d.contact.dist, wp.zeros((d.nworld, HAND_NCS * 4), dtype=float, device=d.contact.dist.device))
+  return _JQ0_BUF[key][1]
+
+
 HGEO_W = 20  # floats per contact slot of contact_geo
 _GEO_BUF = {}
 _JTF2 = __import__("os").environ.get("MJW_CN_JTF2", "0") == "1"  # experiment: J'f from cdof and geometry (solve +5%)

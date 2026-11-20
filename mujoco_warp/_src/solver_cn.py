@@ -92,6 +92,7 @@ _SRC = r"""
 #define MV2 {MV2}
 #define JTF2 {JTF2}
 #define JTF3 {JTF3}
+#define QJ0 {QJ0}
 #define GUNC {GUNC}
 #define JVU {JVU}
 #define PREF {PREF}
@@ -282,6 +283,9 @@ const float* FL = ROW(const float, efc_frictionloss_in, w);
 const float* HJ = ROW(const float, hJ_in, w);
 #if JTF2
 const float* HGEO = ROW(const float, hgeo_in, w);
+#endif
+#if QJ0
+const float* HJQ = ROW(const float, hjq_in, w);
 #endif
 // PREF: the contact records' lines prefetched into L1 ahead of a pass over them (issued, then other work)
 auto prefetch_records = [&]() {{
@@ -626,7 +630,23 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
 }};
 
 matvec(V_QACC, V_MA);
+#if QJ0  // (the record contacts' J qacc_warmstart from contact rows: no pass over the records here)
+for (int c = lane; c < ncw; c += 32) {{
+  const float4 m = META(c);
+  const float4 q = *reinterpret_cast<const float4*>(HJQ + 4 * c);
+  const int r0 = (int)m.x, nr = (int)m.y;
+  const float un = q.x, u1 = q.y * m.z, u2 = q.z * m.w;
+  sJv[r0] = un + u1;
+  if (nr > 1) sJv[r0 + 1] = un - u1;
+  if (nr > 2) sJv[r0 + 2] = un + u2;
+  if (nr > 3) sJv[r0 + 3] = un - u2;
+}}
+for (int r = lane; r < nefc; r += 32)
+  if (sMap[r] < 0) sJv[r] = sCoef(r) * sV[V_QACC + sDof(r)];
+__syncwarp();
+#else
 rows_jv(V_QACC);
+#endif
 const float* AREF = ROW(const float, efc_aref_in, w);
 for (int r = lane; r < nefc; r += 32) {{
   sJar[r] = sJv[r] - AREF[r];
@@ -2031,6 +2051,7 @@ def _solve_cn(
   leanout: bool = False,
   maxreg: int = 0,
   jtf2: bool = False,
+  qj0: bool = False,
   layout: tuple = (),
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
@@ -2115,6 +2136,7 @@ def _solve_cn(
     PREF=int(os.environ.get("MJW_CN_PREF", "0")),
     JTF2=int(jtf2),
     JTF3=int(os.environ.get("MJW_CN_JTF3", "0") == "1" and not jtf2),  # (gather 3x slower: shared atomics)
+    QJ0=int(qj0),
     GUNC=int(os.environ.get("MJW_CN_GUNC", "1") == "1"),
     JVU=int(os.environ.get("MJW_CN_JVU", "0") == "1"),  # (J p 8.7k -> 9.9k cycles)
     MBACK=int(__import__("os").environ.get("MJW_CN_MBACK", "0") == "1"),  # (solve +4%, implicitfast unchanged)
@@ -2242,6 +2264,7 @@ def _solve_cn(
     madr_tri_d: wp.array[int],
     msp_in: wp.array[int],
     hgeo_in: wp.array2d[float],
+    hjq_in: wp.array2d[float],
   ): ...
 
   @wp.kernel(
@@ -2344,6 +2367,7 @@ def _solve_cn(
     madr_tri_d: wp.array[int],
     msp_in: wp.array[int],
     hgeo_in: wp.array2d[float],
+    hjq_in: wp.array2d[float],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -2440,6 +2464,7 @@ def _solve_cn(
       madr_tri_d,
       msp_in,
       hgeo_in,
+      hjq_in,
     )
 
   return kernel
@@ -2509,6 +2534,7 @@ def launch(
 
   crows = constraint.crows_active(m, d)
   hgeo = constraint.contact_geo(m, d) if getattr(d, "_hgeo_ok", False) else None  # (this step's contact rows wrote it)
+  hjq = constraint.contact_jq0(m, d) if (getattr(d, "_hjq_ok", False) and not run_qacc_smooth) else None
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   tail, tail_in = _tail(m, d, fallback, any_fallback)
   warmout = warm_out_ok(m, d) and not tail
@@ -2531,6 +2557,7 @@ def launch(
     lean_out(m, d),
     _MAXREG if _MAXREG >= 0 else 128,
     hgeo is not None,
+    hjq is not None,
   )
   kernel = _solve_cn(*cn_fac)
   cn_args = [
@@ -2603,6 +2630,7 @@ def launch(
     m._madr_tri_d,
     m._msp if sparsem else None,
     hgeo,
+    hjq,
   ]
   if _BAKE_SOLVE:  # (array layouts as compile-time constants)
     from mujoco_warp._src import kin_cn  # noqa: PLC0415

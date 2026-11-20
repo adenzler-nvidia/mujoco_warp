@@ -33,6 +33,7 @@ _BAKE = os.environ.get("MJW_CF_BAKE", "1") == "1"  # experiment
 _LEANREC = os.environ.get("MJW_CF_LEANREC", "1") == "1"
 _NP_LEAN = os.environ.get("MJW_NP_LEAN", "1") == "1"
 _PREC = os.environ.get("MJW_CF_PREC", "1") == "1"
+_JU = os.environ.get("MJW_CF_JU", "1") == "1" and os.environ.get("MJW_CF_PADJ", "1") == "1"  # (QJ0 rides on JU)
 _HOIST = (
   os.environ.get("MJW_CF_HOIST", "0") == "1"
 )  # experiment (slower: 80 registers)  # experiment: static pair records (io m._contact_prec)
@@ -148,6 +149,7 @@ _SRC = r"""
 #define PREC {PREC}
 #define ATOM2 {ATOM2}
 #define HGEO {HGEO}
+#define QJ0 {QJ0}
 #define JU {JU}
 #define MINMU {MINMU}f
 #define LEANREC {LEANREC}
@@ -336,6 +338,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
   const float* c2 = &A2(float, subtree_com_in, w, A1(int, body_rootid, body2));
 #endif
   float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+  float b0 = 0.f, b1 = 0.f, b2 = 0.f;  // (QJ0: J qacc_warmstart, the solve's first residual)
 #if NTHBIT  // (the kc-th dof of the chain mask directly, no bit walks)
   auto nth = [](unsigned long long mk, int n) {{
     const unsigned lo = (unsigned)mk;
@@ -350,13 +353,14 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
 #if JU && PADJ  // (record contacts: the HK / NL entries' loads first, all in flight, then their rows)
   if (hs >= 0) {{
     constexpr int NU = (HK + NL - 1) / NL;
-    float cdu[NU][6], qvu[NU];
+    float cdu[NU][6], qvu[NU], qau[NU];
     int dofu[NU];
 #pragma unroll
     for (int u = 0; u < NU; u++) {{
       const int kc = lane + u * NL;
       dofu[u] = -1;
       qvu[u] = 0.f;
+      qau[u] = 0.f;
       for (int q = 0; q < 6; q++) cdu[u][q] = 0.f;
       if (kc < rownnz) {{
         const int dof = nth(smask, kc);
@@ -365,6 +369,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
         const float2 ca = cd2[0], cb = cd2[1], cc = cd2[2];
         cdu[u][0] = ca.x; cdu[u][1] = ca.y; cdu[u][2] = cb.x; cdu[u][3] = cb.y; cdu[u][4] = cc.x; cdu[u][5] = cc.y;
         qvu[u] = A2(float, qvel_in, w, dof);
+        if (QJ0) qau[u] = A2(float, qacc0_in, w, dof);
       }}
     }}
 #pragma unroll
@@ -389,6 +394,9 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
         a0 += j0 * qvu[u];
         a1 += j1 * qvu[u];
         a2 += j2 * qvu[u];
+        b0 += j0 * qau[u];
+        b1 += j1 * qau[u];
+        b2 += j2 * qau[u];
       }}
       float* hj = &A2(float, hJ_out, w, hs * 3 * HK + kc);
       hj[0] = j0;
@@ -454,7 +462,15 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     a0 += __shfl_xor_sync(gm, a0, o, NL);
     a1 += __shfl_xor_sync(gm, a1, o, NL);
     a2 += __shfl_xor_sync(gm, a2, o, NL);
+#if QJ0
+    b0 += __shfl_xor_sync(gm, b0, o, NL);
+    b1 += __shfl_xor_sync(gm, b1, o, NL);
+    b2 += __shfl_xor_sync(gm, b2, o, NL);
+#endif
   }}
+#if QJ0
+  if (hs >= 0 && lane == NL - 1) *reinterpret_cast<float4*>(&A2(float, hjq_out, w, 4 * hs)) = make_float4(b0, b1, b2, 0.f);
+#endif
 #if HGEO
   if (hs >= 0 && lane >= 2 && lane < 7) {{  // (the slot's geometry: the solve's J' f from cdof, MJW_CN_JTF2)
     const float o1x = P[0] - c1[0], o1y = P[1] - c1[1], o1z = P[2] - c1[2];
@@ -593,6 +609,7 @@ def _contact_rows_native(
   layout: tuple = (),
   prec_on: bool = False,
   hgeo_on: bool = False,
+  qj0_on: bool = False,
 ):
   src = _hoist(_SRC) if _HOIST else _SRC
   src = src.format(
@@ -605,6 +622,7 @@ def _contact_rows_native(
     PREC=int(prec_on),
     ATOM2=int(os.environ.get("MJW_CF_ATOM2", "0") == "1"),
     HGEO=int(hgeo_on),
+    QJ0=int(qj0_on),
     JU=int(os.environ.get("MJW_CF_JU", "1") == "1"),
     MINMU=repr(float(types.MJ_MINMU)),
     LEANREC=int(leanrec),
@@ -689,6 +707,8 @@ def _contact_rows_native(
     pair_solimp: wp.array2d[types.vec5],
     prec: wp.array2d[int],
     hgeo_out: wp.array2d[float],
+    qacc0_in: wp.array2d[float],
+    hjq_out: wp.array2d[float],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -756,6 +776,8 @@ def _contact_rows_native(
     pair_solimp: wp.array2d[types.vec5],
     prec: wp.array2d[int],
     hgeo_out: wp.array2d[float],
+    qacc0_in: wp.array2d[float],
+    hjq_out: wp.array2d[float],
   ):
     tid = wp.tid()
     rows(
@@ -823,6 +845,8 @@ def _contact_rows_native(
       pair_solimp,
       prec,
       hgeo_out,
+      qacc0_in,
+      hjq_out,
     )
 
   return kernel
@@ -836,6 +860,7 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
   d._leanrec = leanrec
   nplean = bool(getattr(d, "_np_lean", False))  # (this step's narrowphase left contact parameters / addresses to us)
   d._np_lean = False
+  d._hgeo_ok = d._hjq_ok = False
   from mujoco_warp._src import contact_cw  # noqa: PLC0415
 
   if contact_cw.applicable(m, d, hk, nplean):  # (experiment: a warp per world, no atomics)
@@ -846,7 +871,9 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
 
   hgeo = constraint.contact_geo(m, d)
   d._hgeo_ok = hgeo is not None
-  kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean, (), prec is not None, hgeo is not None)
+  hjq = constraint.contact_jq0(m, d) if _JU else None
+  d._hjq_ok = hjq is not None
+  kernel = _contact_rows_native(hk, lean_rows, _NL, leanrec, nplean, (), prec is not None, hgeo is not None, hjq is not None)
   args = [
     m.opt.timestep,
     int(m.opt.disableflags),
@@ -908,11 +935,21 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
     m.pair_solimp,
     prec,
     hgeo,
+    d.qacc_warmstart if hjq is not None else None,
+    hjq,
   ]
   if _BAKE:  # (array layouts as compile-time constants, kin_cn._bake)
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
     kernel = _contact_rows_native(
-      hk, lean_rows, _NL, leanrec, nplean, kin_cn.layout_of(kernel, args), prec is not None, hgeo is not None
+      hk,
+      lean_rows,
+      _NL,
+      leanrec,
+      nplean,
+      kin_cn.layout_of(kernel, args),
+      prec is not None,
+      hgeo is not None,
+      hjq is not None,
     )
   wp.launch(kernel, dim=dim // 8 * _NL, inputs=args)
