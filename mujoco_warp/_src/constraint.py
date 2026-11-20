@@ -4753,7 +4753,7 @@ def contact_jq0(m: types.Model, d: types.Data):
 HGEO_W = 20  # floats per contact slot of contact_geo
 _GEO_BUF = {}
 _JTF2 = __import__("os").environ.get("MJW_CN_JTF2", "0") == "1"  # experiment: J'f from cdof and geometry (solve +5%)
-_JTF4 = __import__("os").environ.get("MJW_CN_JTF4", "1") == "1"  # experiment: J'f by contact patches
+_JTF4 = __import__("os").environ.get("MJW_CN_JTF4", "0") == "1"  # experiment: J'f by contact patches (gather 3x slower)
 
 
 def contact_geo(m: types.Model, d: types.Data):
