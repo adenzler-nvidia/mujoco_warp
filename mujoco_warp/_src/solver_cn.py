@@ -105,6 +105,16 @@ _SRC = r"""
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
 #define FSEG {FSEG}
+#define RSQ {RSQ}
+#if RSQ  // (MJW_CN_RSQ: the factorizations' pivots and the line search's Newton steps by the approximate MUFU forms)
+#define RSQ_(x) rsqrtf(x)
+#define RCP_(x) __frcp_rn(x)
+#define FDIV_(a, b) __fdividef(a, b)
+#else
+#define RSQ_(x) (1.f / sqrtf(x))
+#define RCP_(x) (1.f / (x))
+#define FDIV_(a, b) ((a) / (b))
+#endif
 #define FPAIR {FPAIR}
 #define HSETG {HSETG}
 #define XINV {XINV}  // experiment (MJW_CN_XINV): an explicit inverse instead of the Cholesky factor
@@ -470,7 +480,7 @@ for (int e = lane; e < NTRI; e += 32) {{
   sM[e] = v;
 }}
 #endif
-const float scale = 1.f / fmaxf(MINVAL, wsum(tr));
+const float scale = RCP_(fmaxf(MINVAL, wsum(tr)));
 for (int i = lane; i < NV; i += 32) {{
   float q = ROW(const float, qacc_warmstart_in, w)[i];
   if (RUN_QS && (nefc == 0 || !WARMSTART)) q = ROW(const float, qacc_smooth_in, w)[i];
@@ -1094,7 +1104,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
   _Pragma("unroll") for (int q = 0; q < (NQ); q++) {{ \
     const float piv = Sm[TRI(q, q)]; \
     bad |= !(fabsf(piv) > CAPMIN); \
-    const float ip = 1.f / piv; \
+    const float ip = RCP_(piv); \
     _Pragma("unroll") for (int a = q + 1; a < (NQ); a++) {{ \
       const float f = Sm[TRI(a, q)] * ip; \
       _Pragma("unroll") for (int b = q + 1; b <= a; b++) Sm[TRI(a, b)] -= f * Sm[TRI(b, q)]; \
@@ -1129,7 +1139,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
   _Pragma("unroll") for (int q = 0; q < (NQ); q++) {{ \
     const float piv = Sm[TRI(q, q)]; \
     bad |= !(fabsf(piv) > CAPMIN); \
-    const float ip = 1.f / piv; \
+    const float ip = RCP_(piv); \
     _Pragma("unroll") for (int a = q + 1; a < (NQ); a++) {{ \
       const float f = Sm[TRI(a, q)] * ip; \
       _Pragma("unroll") for (int b = q + 1; b <= a; b++) Sm[TRI(a, b)] -= f * Sm[TRI(b, q)]; \
@@ -1553,7 +1563,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #pragma unroll
           for (int u = 0; u < NT; u++) cv[32 + u] = tb[u][k - 32];
         }}
-        const float id = 1.f / fmaxf(cv[k], MINVAL);
+        const float id = RCP_(fmaxf(cv[k], MINVAL));
         const float aik = ar[k];
         const bool piv = k < 32 && lane == k;
         const float f = piv ? id - 1.f : -aik * id;
@@ -1640,9 +1650,9 @@ for (int it = 0; it <= opt_iterations; it++) {{
         lt0[tt] = __shfl_sync(FULL, T[tt], k);
         lt1[tt] = __shfl_sync(FULL, T[tt], k + 1);
       }}
-      const float inv0 = 1.f / sqrtf(fmaxf(dk, MINVAL));
+      const float inv0 = RSQ_(fmaxf(dk, MINVAL));
       const float l10 = ak1 * inv0;
-      const float inv1 = 1.f / sqrtf(fmaxf(dk1 - l10 * l10, MINVAL));
+      const float inv1 = RSQ_(fmaxf(dk1 - l10 * l10, MINVAL));
       const float y0k = yk * inv0;
       const float y1k = (yk1 - l10 * y0k) * inv1;
 #pragma unroll
@@ -1708,7 +1718,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #endif
       const int bo = (k & 1) * (HS + 32);
       float dkk = fmaxf(__shfl_sync(FULL, dn, k), MINVAL);
-      float inv = 1.f / sqrtf(dkk);
+      float inv = RSQ_(dkk);
       float l = 0.f;
       if (lane > k && lane < NH) {{
         l = win[0] * inv;
@@ -1773,7 +1783,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
     float xt[NT1];
 #pragma unroll
     for (int tt = 0; tt < NT; tt++) {{
-      float isq = 1.f / sqrtf(fmaxf(TB[TRI(tt, tt)], MINVAL));
+      float isq = RSQ_(fmaxf(TB[TRI(tt, tt)], MINVAL));
       if (lane == tt) id1 = isq;
 #pragma unroll
       for (int tv = tt + 1; tv < NT; tv++) {{
@@ -1921,7 +1931,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
     if (UNI(fabsf(fd) <= 1.0e-7f * fabsf(d0))) break;
     if (fd < 0.f) a_lo = alpha_ls;
     else a_hi = alpha_ls;
-    float nx = alpha_ls - fd / fmaxf(fdd, MINVAL);
+    float nx = alpha_ls - FDIV_(fd, fmaxf(fdd, MINVAL));
     newton = nx > a_lo && nx < a_hi;
     if (!newton) nx = a_hi < 1.0e29f ? 0.5f * (a_lo + a_hi) : 2.f * fmaxf(alpha_ls, 1.0e-6f);
     zprev = z;
@@ -2219,6 +2229,7 @@ def _solve_cn(
     FSHFL=int(_FSHFL),
     FSHRINK=int(_FSHRINK),
     FSEG=_FSEG,
+    RSQ=int(os.environ.get("MJW_CN_RSQ", "1") == "1"),
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
     FPAIR=int(
@@ -2846,6 +2857,11 @@ _IMPL_SRC = r"""
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
 #define FSEG 0
+#if {RSQ}
+#define RSQ_(x) rsqrtf(x)
+#else
+#define RSQ_(x) (1.f / sqrtf(x))
+#endif
 #define FPAIR 0
 #define MINVAL {MINVAL}f
 #define FULL 0xffffffffu
@@ -3003,6 +3019,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
     FSHFL=int(_FSHFL_IMPL),
     FSHRINK=int(_FSHRINK_IMPL),
+    RSQ=int(os.environ.get("MJW_CN_RSQ", "1") == "1"),
   )
   if layout:
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
