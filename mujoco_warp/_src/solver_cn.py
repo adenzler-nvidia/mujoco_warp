@@ -26,7 +26,7 @@ import warp as wp
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
-# the solve's register cap (0: none; -1: 128 below sm_100, where 129 from Warp 1.20's headers cost 2%)
+# the solve's register cap (0: none; -1: 128; Warp 1.20's headers give 129, 2-3% slower on sm_89 and sm_120)
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
@@ -2389,7 +2389,7 @@ def launch(
     sparsem,
     m.nM,
     lean_out(m, d),
-    _MAXREG if _MAXREG >= 0 else (128 if d.qpos.device.arch < 100 else 0),
+    _MAXREG if _MAXREG >= 0 else 128,
   )
   kernel = _solve_cn(*cn_fac)
   cn_args = [
