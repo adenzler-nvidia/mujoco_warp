@@ -2432,7 +2432,7 @@ def _solve_cn(
     BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
     CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),
     MUNR=int(os.environ.get("MJW_CN_MUNR", "0")),  # (neutral)
-    SDD=int(os.environ.get("MJW_CN_SDD", "0") == "1"),  # (12 -> 11 worlds per SM at NR 128)
+    SDD=int(os.environ.get("MJW_CN_SDD", "1") == "1"),  # (with GALIAS: 12 worlds per SM at NR 128)
     PREFB=int(prefb),
     GALIAS=int(os.environ.get("MJW_CN_GALIAS", "1") == "1"),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
