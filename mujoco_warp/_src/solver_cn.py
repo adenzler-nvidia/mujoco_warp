@@ -105,6 +105,32 @@ _SRC = r"""
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
 #define FSEG {FSEG}
+#define TBLK {TBLK}
+#define NVH (NV < 32 ? NV : 32)
+// (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
+#if TBLK
+#define BWDSOLVE(Y, NB) \
+  _Pragma("unroll 1") for (int kt = (NB) - 1; kt >= 0; kt -= 4) {{ \
+    float yq[4], ib[4], lq[4]; \
+    _Pragma("unroll") for (int q = 0; q < 4; q++) {{ \
+      yq[q] = __shfl_sync(FULL, Y, (kt - q) & 31); \
+      ib[q] = kt - q >= 0 ? __shfl_sync(FULL, id0, (kt - q) & 31) : 0.f; \
+      lq[q] = (lane < kt - 3 && kt - q >= 0) ? sL[TRI(kt - q, lane)] : 0.f; \
+    }} \
+    const float a10 = kt >= 1 ? sL[TRI(kt, kt - 1)] : 0.f; \
+    const float a20 = kt >= 2 ? sL[TRI(kt, kt - 2)] : 0.f, a21 = kt >= 2 ? sL[TRI(kt - 1, kt - 2)] : 0.f; \
+    const float a30 = kt >= 3 ? sL[TRI(kt, kt - 3)] : 0.f, a31 = kt >= 3 ? sL[TRI(kt - 1, kt - 3)] : 0.f; \
+    const float a32 = kt >= 3 ? sL[TRI(kt - 2, kt - 3)] : 0.f; \
+    const float x0 = yq[0] * ib[0]; \
+    const float x1 = (yq[1] - a10 * x0) * ib[1]; \
+    const float x2 = (yq[2] - a20 * x0 - a21 * x1) * ib[2]; \
+    const float x3 = (yq[3] - a30 * x0 - a31 * x1 - a32 * x2) * ib[3]; \
+    const int ql = kt - lane; \
+    const float xs = ql == 0 ? x0 : (ql == 1 ? x1 : (ql == 2 ? x2 : x3)); \
+    if (ql >= 0 && ql < 4) Y = xs; \
+    else if (ql >= 4) Y -= lq[0] * x0 + lq[1] * x1 + lq[2] * x2 + lq[3] * x3; \
+  }}
+#endif
 #define RSQ {RSQ}
 #if RSQ  // (MJW_CN_RSQ: the factorizations' pivots and the line search's Newton steps by the approximate MUFU forms)
 #define RSQ_(x) rsqrtf(x)
@@ -1075,7 +1101,36 @@ for (int it = 0; it <= opt_iterations; it++) {{
       // per count NQ (compile time: no branches between the right-hand sides, their chains interleave):
       // L0^-1 [g u_1 .. u_NQ] (unused columns zero), the capacitance S = diag(s) + V'V (unused: identity) and
       // V'y on every lane, S t = V'y by LDL' in registers, y - V t
-#define CAPSOLVE(NQ) do {{ \
+#if TBLK  // (MJW_CN_TBLK: 4 columns per step, the 4x4 diagonal block solved on every lane: one shuffle round trip per block)
+#define CAPFWD(NQ) \
+  _Pragma("unroll 1") for (int kt = 0; kt < NVH; kt += 4) {{ \
+    float ib[4], lb[6], l0q[4], l1q[4]; \
+    _Pragma("unroll") for (int q = 0; q < 4; q++) {{ \
+      ib[q] = kt + q < NVH ? __shfl_sync(FULL, id0, (kt + q) & 31) : 0.f; \
+      l0q[q] = (i0 > kt + 3 && i0 < NV && kt + q < NVH) ? sL[TRI(i0, kt + q)] : 0.f; \
+      l1q[q] = (i1 < NV && kt + q < NVH) ? sL[TRI(i1, kt + q)] : 0.f; \
+    }} \
+    lb[0] = kt + 1 < NVH ? sL[TRI(kt + 1, kt)] : 0.f; \
+    lb[1] = kt + 2 < NVH ? sL[TRI(kt + 2, kt)] : 0.f; \
+    lb[2] = kt + 2 < NVH ? sL[TRI(kt + 2, kt + 1)] : 0.f; \
+    lb[3] = kt + 3 < NVH ? sL[TRI(kt + 3, kt)] : 0.f; \
+    lb[4] = kt + 3 < NVH ? sL[TRI(kt + 3, kt + 1)] : 0.f; \
+    lb[5] = kt + 3 < NVH ? sL[TRI(kt + 3, kt + 2)] : 0.f; \
+    const int ql = i0 - kt; \
+    _Pragma("unroll") for (int j = 0; j <= (NQ); j++) {{ \
+      float bq[4]; \
+      _Pragma("unroll") for (int q = 0; q < 4; q++) bq[q] = __shfl_sync(FULL, cx0[j], (kt + q) & 31); \
+      const float x0 = bq[0] * ib[0]; \
+      const float x1 = (bq[1] - lb[0] * x0) * ib[1]; \
+      const float x2 = (bq[2] - lb[1] * x0 - lb[2] * x1) * ib[2]; \
+      const float x3 = (bq[3] - lb[3] * x0 - lb[4] * x1 - lb[5] * x2) * ib[3]; \
+      const float xs = ql == 0 ? x0 : (ql == 1 ? x1 : (ql == 2 ? x2 : x3)); \
+      cx0[j] = (ql >= 0 && ql < 4) ? xs : cx0[j] - (l0q[0] * x0 + l0q[1] * x1 + l0q[2] * x2 + l0q[3] * x3); \
+      cx1[j] -= l1q[0] * x0 + l1q[1] * x1 + l1q[2] * x2 + l1q[3] * x3; \
+    }} \
+  }}
+#else
+#define CAPFWD(NQ) \
   _Pragma("unroll 1") for (int k = 0; k < (NV < 32 ? NV : 32); k++) {{ \
     const float l0 = (i0 > k && i0 < NV) ? sL[TRI(i0, k)] : 0.f; \
     const float l1 = i1 < NV ? sL[TRI(i1, k)] : 0.f; \
@@ -1084,7 +1139,10 @@ for (int it = 0; it <= opt_iterations; it++) {{
       cx0[j] = i0 == k ? xk : cx0[j] - l0 * xk; \
       cx1[j] -= l1 * xk; \
     }} \
-  }} \
+  }}
+#endif
+#define CAPSOLVE(NQ) do {{ \
+  CAPFWD(NQ) \
   _Pragma("unroll 1") for (int k = 32; k < NV; k++) {{ \
     const float l1 = (i1 > k && i1 < NV) ? sL[TRI(i1, k)] : 0.f; \
     _Pragma("unroll") for (int j = 0; j <= (NQ); j++) {{ \
@@ -1200,11 +1258,15 @@ for (int it = 0; it <= opt_iterations; it++) {{
           else if (i1 < kb) y1 -= sL[TRI(kb, i1)] * xk;
           y0 -= sL[TRI(kb, i0)] * xk;
         }}
+#if TBLK
+        BWDSOLVE(y0, NVH)
+#else
         for (int kb = (NV < 32 ? NV : 32) - 1; kb >= 0; kb--) {{
           const float xk = __shfl_sync(FULL, y0 * id0, kb);
           if (lane == kb) y0 = xk;
           else if (lane < kb) y0 -= sL[TRI(kb, lane)] * xk;
         }}
+#endif
 #endif
         x0 = y0;
         x1 = y1;
@@ -1812,11 +1874,15 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #pragma unroll
     for (int tt = 0; tt < NT; tt++) y -= T[tt] * xt[tt];
     __syncwarp();
+#if TBLK
+    BWDSOLVE(y, NH)
+#else
     for (int kb = NH - 1; kb >= 0; kb--) {{
       float xk = __shfl_sync(FULL, y * id0, kb);
       if (lane == kb) y = xk;
       else if (lane < kb) y -= sL[TRI(kb, lane)] * xk;
     }}
+#endif
     x0 = lane < NH ? y : 0.f;
     x1 = 0.f;
 #pragma unroll
@@ -2229,6 +2295,7 @@ def _solve_cn(
     FSHFL=int(_FSHFL),
     FSHRINK=int(_FSHRINK),
     FSEG=_FSEG,
+    TBLK=int(os.environ.get("MJW_CN_TBLK", "1") == "1"),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
@@ -2857,6 +2924,31 @@ _IMPL_SRC = r"""
 #define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
 #define FSEG 0
+#define TBLK {TBLK}
+// (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
+#if TBLK
+#define BWDSOLVE(Y, NB) \
+  _Pragma("unroll 1") for (int kt = (NB) - 1; kt >= 0; kt -= 4) {{ \
+    float yq[4], ib[4], lq[4]; \
+    _Pragma("unroll") for (int q = 0; q < 4; q++) {{ \
+      yq[q] = __shfl_sync(FULL, Y, (kt - q) & 31); \
+      ib[q] = kt - q >= 0 ? __shfl_sync(FULL, id0, (kt - q) & 31) : 0.f; \
+      lq[q] = (lane < kt - 3 && kt - q >= 0) ? sL[TRI(kt - q, lane)] : 0.f; \
+    }} \
+    const float a10 = kt >= 1 ? sL[TRI(kt, kt - 1)] : 0.f; \
+    const float a20 = kt >= 2 ? sL[TRI(kt, kt - 2)] : 0.f, a21 = kt >= 2 ? sL[TRI(kt - 1, kt - 2)] : 0.f; \
+    const float a30 = kt >= 3 ? sL[TRI(kt, kt - 3)] : 0.f, a31 = kt >= 3 ? sL[TRI(kt - 1, kt - 3)] : 0.f; \
+    const float a32 = kt >= 3 ? sL[TRI(kt - 2, kt - 3)] : 0.f; \
+    const float x0 = yq[0] * ib[0]; \
+    const float x1 = (yq[1] - a10 * x0) * ib[1]; \
+    const float x2 = (yq[2] - a20 * x0 - a21 * x1) * ib[2]; \
+    const float x3 = (yq[3] - a30 * x0 - a31 * x1 - a32 * x2) * ib[3]; \
+    const int ql = kt - lane; \
+    const float xs = ql == 0 ? x0 : (ql == 1 ? x1 : (ql == 2 ? x2 : x3)); \
+    if (ql >= 0 && ql < 4) Y = xs; \
+    else if (ql >= 4) Y -= lq[0] * x0 + lq[1] * x1 + lq[2] * x2 + lq[3] * x3; \
+  }}
+#endif
 #if {RSQ}
 #define RSQ_(x) rsqrtf(x)
 #else
@@ -3019,6 +3111,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
     FSHFL=int(_FSHFL_IMPL),
     FSHRINK=int(_FSHRINK_IMPL),
+    TBLK=int(os.environ.get("MJW_CN_TBLK", "1") == "1"),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
   )
   if layout:
