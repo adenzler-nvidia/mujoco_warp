@@ -611,7 +611,11 @@ auto matvec = [&](int off, int out) {{
   const int a = lane < NV ? lane : NV - 1, b = lane + 32 < NV ? lane + 32 : NV - 1;
   const int ba = a * (a + 1) / 2, bb = b * (b + 1) / 2;
   float s0 = 0.f, s1 = 0.f;
+#if MV3 == 1
 #pragma unroll
+#else
+#pragma unroll MV3
+#endif
   for (int j = 0; j < NV; j++) {{
     const float v = sV[off + j];
     s0 += sM[j <= a ? ba + j : j * (j + 1) / 2 + a] * v;
@@ -2468,7 +2472,7 @@ def _solve_cn(
     GALIAS=int(os.environ.get("MJW_CN_GALIAS", "1") == "1"),
     FLRK=int(os.environ.get("MJW_CN_FLR", "1") == "1"),
     QSR=int(os.environ.get("MJW_CN_QSR", "1") == "1"),
-    MV3=int(os.environ.get("MJW_CN_MV3", "1") == "1"),
+    MV3=int(os.environ.get("MJW_CN_MV3", "0")),  # (1: full unroll, k > 1: unroll k)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
