@@ -2295,7 +2295,7 @@ def _solve_cn(
     FSHFL=int(_FSHFL),
     FSHRINK=int(_FSHRINK),
     FSEG=_FSEG,
-    TBLK=int(os.environ.get("MJW_CN_TBLK", "1") == "1"),
+    TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
@@ -3111,7 +3111,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
     FSHFL=int(_FSHFL_IMPL),
     FSHRINK=int(_FSHRINK_IMPL),
-    TBLK=int(os.environ.get("MJW_CN_TBLK", "1") == "1"),
+    TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
   )
   if layout:
