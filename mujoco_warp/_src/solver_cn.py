@@ -92,6 +92,8 @@ _SRC = r"""
 #define MV2 {MV2}
 #define JTF2 {JTF2}
 #define JTF3 {JTF3}
+#define JTF4 {JTF4}
+#define PW {PW}
 #define QJ0 {QJ0}
 #define GUNC {GUNC}
 #define JVU {JVU}
@@ -211,6 +213,9 @@ __shared__ unsigned char sZp[((NR + 63) / 64) * 32];
 #define ZGET(r) ((int)((sZp[ZIDX(r)] >> ZSH(r)) & 15) - 1)
 #define ZSET(r, v) (sZp[ZIDX(r)] = (unsigned char)((sZp[ZIDX(r)] & ~(15 << ZSH(r))) | (((v) + 1) << ZSH(r))))
 __shared__ unsigned char sGd[HK];
+#if JTF4
+__shared__ float sW[PW * 9];  // (JTF4: the patches' force and torques about each side's reference)
+#endif
 #define sDof(r) ((-1 - sMap[r]) & 63)
 #define sCoef(r) (sMap[r] >= -64 ? 1.f : -1.f)
 #if CPAIR == 0 && !HSET
@@ -281,7 +286,7 @@ const float* FL = ROW(const float, efc_frictionloss_in, w);
 #define META(c) AT(const float4, hmeta_in, w, c)
 #define MASK(c) AT(const unsigned long long, hmask_in, w, c)
 const float* HJ = ROW(const float, hJ_in, w);
-#if JTF2
+#if JTF2 || JTF4
 const float* HGEO = ROW(const float, hgeo_in, w);
 #endif
 #if QJ0
@@ -751,6 +756,82 @@ for (int it = 0; it <= opt_iterations; it++) {{
     }}
   }}
   __syncwarp();
+#elif JTF4
+  // contacts (MJW_CN_JTF4): by patches (contacts with the same support and side masks): the members' world
+  // forces and torques about each side's reference summed into sW by shared atomics, then per patch the dof
+  // lanes add sign (cdof_ang . torque + cdof_lin . force)
+  float acc0 = 0.f, acc1 = 0.f;
+  float cda[6];
+#pragma unroll
+  for (int k = 0; k < 6; k++) cda[k] = i0 < NV ? (&AT(const float, cdof_in, w, i0))[k] : 0.f;
+  for (int c0 = 0; c0 < ncw; c0 += 32) {{
+    const int hc = c0 + lane;
+    const bool con = hc < ncw;
+    unsigned long long hm = 0ull, b2 = 0ull;
+    float pv[9];
+#pragma unroll
+    for (int k = 0; k < 9; k++) pv[k] = 0.f;
+    if (con) {{
+      const float4 m = META(hc);
+      const int r0 = (int)m.x, nr = (int)m.y;
+      const float f0 = sJv[r0], f1 = nr > 1 ? sJv[r0 + 1] : 0.f, f2 = nr > 2 ? sJv[r0 + 2] : 0.f, f3 = nr > 3 ? sJv[r0 + 3] : 0.f;
+      const float g0 = f0 + f1 + f2 + f3, g1 = m.z * (f0 - f1), g2 = m.w * (f2 - f3);
+      hm = MASK(hc);
+      const float4* G = reinterpret_cast<const float4*>(HGEO + hc * 20);
+      const float4 q0 = G[0], q1 = G[1], q2 = G[2], q3 = G[3], q4 = G[4];
+      const float fx = g0 * q0.x + g1 * q0.w + g2 * q1.z;
+      const float fy = g0 * q0.y + g1 * q1.x + g2 * q1.w;
+      const float fz = g0 * q0.z + g1 * q1.y + g2 * q2.x;
+      pv[0] = fx; pv[1] = fy; pv[2] = fz;
+      pv[3] = q2.z * fz - q2.w * fy; pv[4] = q2.w * fx - q2.y * fz; pv[5] = q2.y * fy - q2.z * fx;  // o1 x f
+      pv[6] = q3.y * fz - q3.z * fy; pv[7] = q3.z * fx - q3.x * fz; pv[8] = q3.x * fy - q3.y * fx;  // o2 x f
+      b2 = (unsigned long long)__float_as_uint(q4.x) << 32 | __float_as_uint(q3.w);
+    }}
+    const unsigned uq = ~0u - lane;  // (unique keys for the idle lanes)
+    const unsigned grp = __match_any_sync(FULL, con ? hm : (unsigned long long)uq) &
+                         __match_any_sync(FULL, con ? b2 : (unsigned long long)uq);
+    const int ld = __ffs(grp) - 1;
+    unsigned leads = __ballot_sync(FULL, con && ld == lane);
+    const unsigned glo = (unsigned)hm, ghi = (unsigned)(hm >> 32), blo = (unsigned)b2;
+    while (leads) {{  // (uniform) rounds of up to PW patches
+      unsigned rest = leads;
+      for (int k = 0; k < PW && rest; k++) rest &= rest - 1;
+      const unsigned take = leads & ~rest;
+      leads = rest;
+      for (int e = lane; e < PW * 9; e += 32) sW[e] = 0.f;
+      __syncwarp();
+      if (con && ((take >> ld) & 1u)) {{
+        const int sl = __popc(take & ((1u << ld) - 1u));
+#pragma unroll
+        for (int k = 0; k < 9; k++) atomicAdd(&sW[sl * 9 + k], pv[k]);
+      }}
+      __syncwarp();
+      int sl = 0;
+      for (unsigned tk = take; tk; tk &= tk - 1, sl++) {{
+        const int l = __ffs(tk) - 1;
+        const unsigned lo = __shfl_sync(FULL, glo, l), bl = __shfl_sync(FULL, blo, l);
+        const float* W = sW + sl * 9;
+        const bool on2 = (bl >> lane) & 1u;
+        const float v = cda[3] * W[0] + cda[4] * W[1] + cda[5] * W[2] +
+                        (on2 ? cda[0] * W[6] + cda[1] * W[7] + cda[2] * W[8] : cda[0] * W[3] + cda[1] * W[4] + cda[2] * W[5]);
+        acc0 += ((lo >> lane) & 1u) ? (on2 ? v : -v) : 0.f;
+#if NV > 32
+        const unsigned hi = __shfl_sync(FULL, ghi, l);
+        if (hi) {{  // (uniform: rare)
+          const unsigned bh = __shfl_sync(FULL, (unsigned)(b2 >> 32), l);
+          if (((hi >> lane) & 1u) && i1 < NV) {{
+            const float* cb = &AT(const float, cdof_in, w, i1);
+            const bool h2 = (bh >> lane) & 1u;
+            const float u = cb[3] * W[0] + cb[4] * W[1] + cb[5] * W[2] +
+                            (h2 ? cb[0] * W[6] + cb[1] * W[7] + cb[2] * W[8] : cb[0] * W[3] + cb[1] * W[4] + cb[2] * W[5]);
+            acc1 += h2 ? u : -u;
+          }}
+        }}
+#endif
+      }}
+      __syncwarp();
+    }}
+  }}
 #elif JTF2
   // contacts (MJW_CN_JTF2): per contact the force F' h and its torques about each side's root subtree com, o x force;
   // the lane of dof d adds sign (cdof_ang . torque + cdof_lin . force) of the contacts whose support holds d
@@ -2134,7 +2215,9 @@ def _solve_cn(
     ),  # (slower: the solve is latency- and register-bound)
     MV2=int(__import__("os").environ.get("MJW_CN_MV2", "0") == "1"),  # (neutral)
     PREF=int(os.environ.get("MJW_CN_PREF", "0")),
-    JTF2=int(jtf2),
+    JTF2=int(jtf2 and os.environ.get("MJW_CN_JTF4", "1") != "1"),
+    JTF4=int(jtf2 and os.environ.get("MJW_CN_JTF4", "1") == "1"),
+    PW=int(os.environ.get("MJW_CN_PW", "8")),
     JTF3=int(os.environ.get("MJW_CN_JTF3", "0") == "1" and not jtf2),  # (gather 3x slower: shared atomics)
     QJ0=int(qj0),
     GUNC=int(os.environ.get("MJW_CN_GUNC", "1") == "1"),

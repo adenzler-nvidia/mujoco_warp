@@ -4735,7 +4735,9 @@ def contact_hand(m: types.Model, d: types.Data):
 
 
 _JQ0_BUF = {}
-_QJ0 = __import__("os").environ.get("MJW_CN_QJ0", "0") == "1"  # experiment: the solve's first J qacc from contact rows (neutral)
+_QJ0 = (
+  __import__("os").environ.get("MJW_CN_QJ0", "0") == "1"
+)  # experiment: the solve's first J qacc from contact rows (neutral)
 
 
 def contact_jq0(m: types.Model, d: types.Data):
@@ -4751,12 +4753,13 @@ def contact_jq0(m: types.Model, d: types.Data):
 HGEO_W = 20  # floats per contact slot of contact_geo
 _GEO_BUF = {}
 _JTF2 = __import__("os").environ.get("MJW_CN_JTF2", "0") == "1"  # experiment: J'f from cdof and geometry (solve +5%)
+_JTF4 = __import__("os").environ.get("MJW_CN_JTF4", "1") == "1"  # experiment: J'f by contact patches
 
 
 def contact_geo(m: types.Model, d: types.Data):
   """Per contact slot (contact_hand's) its frame, the contact point less each side's root subtree com, and body 2's
   chain as dof bits: 20 floats, F (9), o1 (3), o2 (3), bm2 (2 x 32 bits), 0 (3); None if off."""
-  if not _JTF2 or contact_hand(m, d) is None:
+  if not (_JTF2 or _JTF4) or contact_hand(m, d) is None:
     return None
   key = id(d.contact.dist)
   if key not in _GEO_BUF or _GEO_BUF[key][0] is not d.contact.dist:
