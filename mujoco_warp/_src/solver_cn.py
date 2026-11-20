@@ -32,7 +32,7 @@ _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
 
 
-_DOFS = os.environ.get("MJW_CN_DOFS", "0") == "1"  # experiment: dof bytes per slot, written by the solve's init
+_DOFS = os.environ.get("MJW_CN_DOFS", "1") == "1"  # experiment: dof bytes per slot, written by the solve's init
 
 
 def _HK_OF(m):
