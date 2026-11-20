@@ -689,6 +689,12 @@ for (int it = 0; it <= opt_iterations; it++) {{
       }}
   }}
   __syncwarp();
+#if PROF  // (slots 24: J' f gather, 25: M p, 26: J p of the line search)
+#define PCLK(sl, t0_) do {{ __syncwarp(); const long long _t = clock64(); if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + (sl)] += _t - (t0_); }} while (0)
+  long long tg0 = clock64();
+#else
+#define PCLK(sl, t0_) do {{}} while (0)
+#endif
   // contacts: gathered per dof over the supports
   float acc0 = 0.f, acc1 = 0.f;
   for (int c0 = 0; c0 < ncw; c0 += 32) {{
@@ -730,6 +736,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
     }}
 #endif
   }}
+  PCLK(24, tg0);
   float gd = 0.f;
   if (i0 < NV) {{
     float jtf = sV[V_JTF + i0] + acc0;
@@ -1643,9 +1650,17 @@ for (int it = 0; it <= opt_iterations; it++) {{
   __syncwarp();
 
   // line search setup: M p, J p, the quadratic terms along p
+#if PROF
+  long long tm0 = clock64();
+#endif
   if (PREF & 1) prefetch_records();  // (the M p product hides their latency before J p reads them)
   matvec(V_P, V_MP);
+#if PROF
+  PCLK(25, tm0);
+  long long tj0 = clock64();
+#endif
   rows_jv(V_P);
+  PCLK(26, tj0);
   float lg1 = 0.f, lg2 = 0.f;
   for (int i = lane; i < NV; i += 32) {{
     float p = sV[V_P + i];
