@@ -131,6 +131,7 @@ _SRC = r"""
 #define MUNR {MUNR}
 #define SDD {SDD}
 #define PREFB {PREFB}
+#define GALIAS {GALIAS}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -208,10 +209,20 @@ static_assert(KCAP * KCAP + KCAP <= 72, "capacitance scratch");
 #define S_LPOS {S_LPOS}
 #define V_QACC 0
 #define V_MA (NV)
+#if GALIAS  // (MJW_CN_GALIAS: J'f, the gradient and M p share a slot: J'f dies into the gradient, the
+            // gradient's last read (the decrement) precedes M p)
+#define V_P (2 * NV)
+#define V_GRAD (3 * NV)
+#define V_MP (3 * NV)
+#define V_JTF (3 * NV)
+#define NVSLOT 4
+#else
 #define V_GRAD (2 * NV)  // (qfrc_smooth from global)
 #define V_P (3 * NV)
 #define V_MP (4 * NV)
 #define V_JTF (4 * NV)
+#define NVSLOT 5
+#endif
 #define FULL 0xffffffffu
 #if CPAIR == 1
 #define sPair cPair
@@ -252,10 +263,10 @@ volatile __shared__ float spad[SPAD];  // experiment (MJW_CN_SPAD): occupancy se
 #endif
 #if GJALIAS  // (the assembly's staging and the factorization's broadcast live in sJv: dead from the gradient to the
              // line search's J p, MJW_CN_GJALIAS)
-__shared__ float sV[5 * NV], sJar[NR];
+__shared__ float sV[NVSLOT * NV], sJar[NR];
 __shared__ __align__(16) float sJv[NR];
 #else
-__shared__ float sV[5 * NV], sJar[NR], sJv[NR];
+__shared__ float sV[NVSLOT * NV], sJar[NR], sJv[NR];
 #endif
 // the assembly's staging (sGJ) and the factorization's column broadcast (sbx) never live together
 #define NGJ ((HSET ? 3 : 6) * HK)
@@ -2172,7 +2183,11 @@ for (int i = lane; i < NV; i += 32) {{
 #endif
   ROW(float, efc_Ma_out, w)[i] = sV[V_MA + i];
 #if !LEANOUT
+#if GALIAS  // (every exit follows a gradient: J'f = Ma - qfrc_smooth - grad)
+  ROW(float, qfrc_constraint_out, w)[i] = sV[V_MA + i] - QSM[i] - sV[V_GRAD + i];
+#else
   ROW(float, qfrc_constraint_out, w)[i] = sV[V_JTF + i];
+#endif
 #endif
 }}
 #if !LEANOUT  // (solver_cn.lean_out: nothing reads the constraint forces and states)
@@ -2418,7 +2433,8 @@ def _solve_cn(
     CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),
     MUNR=int(os.environ.get("MJW_CN_MUNR", "0")),  # (neutral)
     SDD=int(os.environ.get("MJW_CN_SDD", "0") == "1"),  # (12 -> 11 worlds per SM at NR 128)
-    PREFB=int(prefb),  # (the capacitance forward solve's unroll: 0 full)
+    PREFB=int(prefb),
+    GALIAS=int(os.environ.get("MJW_CN_GALIAS", "1") == "1"),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),

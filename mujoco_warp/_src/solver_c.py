@@ -60,7 +60,7 @@ _LINEARPOS = int(types.ConstraintState.LINEARPOS.value)
 
 _C = os.environ.get("MJW_SOLVER_C", "1") == "1"
 NR_MAX = int(os.environ.get("MJW_C_NR", "128"))  # rows in shared memory
-_FBPRE = os.environ.get("MJW_C_FBPRE", "1") == "1"  # experiment: the too-many-rows worlds on a side stream
+_FBPRE = os.environ.get("MJW_C_FBPRE", "0") == "1"  # experiment: the too-many-rows worlds on a side stream
 
 
 @wp.kernel
