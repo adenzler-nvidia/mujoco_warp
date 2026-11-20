@@ -32,7 +32,7 @@ _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
 
 
-_DOFS = os.environ.get("MJW_CN_DOFS", "1") == "1"  # experiment: dof bytes per slot, written by the solve's init
+_DOFS = os.environ.get("MJW_CN_DOFS", "0") == "1"  # experiment: dof bytes per slot, written by the solve's init
 
 
 def _HK_OF(m):
@@ -127,6 +127,7 @@ _SRC = r"""
 #define FSEG {FSEG}
 #define TBLK {TBLK}
 #define BROLL {BROLL}
+#define CAPU {CAPU}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -1201,8 +1202,17 @@ for (int it = 0; it <= opt_iterations; it++) {{
     }} \
   }}
 #else
+#if CAPU == 4
+#define CAPFWD_PRAGMA _Pragma("unroll 4")
+#elif CAPU == 8
+#define CAPFWD_PRAGMA _Pragma("unroll 8")
+#elif CAPU == 0
+#define CAPFWD_PRAGMA _Pragma("unroll")
+#else
+#define CAPFWD_PRAGMA _Pragma("unroll 1")
+#endif
 #define CAPFWD(NQ) \
-  _Pragma("unroll 1") for (int k = 0; k < (NV < 32 ? NV : 32); k++) {{ \
+  CAPFWD_PRAGMA for (int k = 0; k < (NV < 32 ? NV : 32); k++) {{ \
     const float l0 = (i0 > k && i0 < NV) ? sL[TRI(i0, k)] : 0.f; \
     const float l1 = i1 < NV ? sL[TRI(i1, k)] : 0.f; \
     _Pragma("unroll") for (int j = 0; j <= (NQ); j++) {{ \
@@ -2375,6 +2385,7 @@ def _solve_cn(
     FSEG=_FSEG,
     TBLK=int(os.environ.get("MJW_CN_TBLK", "0") == "1"),  # (slower: +5% solve)
     BROLL=int(os.environ.get("MJW_CN_BROLL", "0")),  # (the backward solves' unroll: 0 full)
+    CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),  # (the capacitance forward solve's unroll: 0 full)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
