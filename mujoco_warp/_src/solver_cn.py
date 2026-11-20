@@ -91,6 +91,7 @@ _SRC = r"""
 #define JVG {JVG}
 #define MV2 {MV2}
 #define JTF2 {JTF2}
+#define JTF3 {JTF3}
 #define PREF {PREF}
 #define MBACK {MBACK}
 #define FSHFL {FSHFL}
@@ -699,7 +700,36 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #else
 #define PCLK(sl, t0_) do {{}} while (0)
 #endif
-#if JTF2
+#if JTF3
+  // contacts (MJW_CN_JTF3): a lane per contact, its support entries h' J added into J'f by shared atomics (one pass
+  // over the contacts in parallel instead of a loop over them on every lane)
+  const float acc0 = 0.f, acc1 = 0.f;
+  __syncwarp();
+  for (int c = lane; c < ncw; c += 32) {{
+    const float4 m = META(c);
+    const int r0 = (int)m.x, nr = (int)m.y;
+    const float f0 = sJv[r0], f1 = nr > 1 ? sJv[r0 + 1] : 0.f, f2 = nr > 2 ? sJv[r0 + 2] : 0.f, f3 = nr > 3 ? sJv[r0 + 3] : 0.f;
+    const float h0 = f0 + f1 + f2 + f3, h1 = m.z * (f0 - f1), h2 = m.w * (f2 - f3);
+    unsigned long long mk = MASK(c);
+    const float4* J4 = reinterpret_cast<const float4*>(HJ + 3 * c * HK);
+    const int nq = (__popcll(mk) + 3) >> 2;
+#pragma unroll
+    for (int q = 0; q < HK / 4; q++) {{
+      if (q < nq) {{
+        const float4 a = J4[q], b = J4[HK / 4 + q], e = J4[HK / 2 + q];
+        const float av[4] = {{a.x, a.y, a.z, a.w}}, bv[4] = {{b.x, b.y, b.z, b.w}}, ev[4] = {{e.x, e.y, e.z, e.w}};
+#pragma unroll
+        for (int t = 0; t < 4; t++) {{
+          if (mk) {{
+            atomicAdd(&sV[V_JTF + __ffsll(mk) - 1], h0 * av[t] + h1 * bv[t] + h2 * ev[t]);
+            mk &= mk - 1;
+          }}
+        }}
+      }}
+    }}
+  }}
+  __syncwarp();
+#elif JTF2
   // contacts (MJW_CN_JTF2): per contact the force F' h and its torques about each side's root subtree com, o x force;
   // the lane of dof d adds sign (cdof_ang . torque + cdof_lin . force) of the contacts whose support holds d
   float acc0 = 0.f, acc1 = 0.f;
@@ -2076,6 +2106,7 @@ def _solve_cn(
     MV2=int(__import__("os").environ.get("MJW_CN_MV2", "0") == "1"),  # (neutral)
     PREF=int(os.environ.get("MJW_CN_PREF", "0")),
     JTF2=int(jtf2),
+    JTF3=int(os.environ.get("MJW_CN_JTF3", "1") == "1" and not jtf2),
     MBACK=int(__import__("os").environ.get("MJW_CN_MBACK", "0") == "1"),  # (solve +4%, implicitfast unchanged)
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
