@@ -132,6 +132,8 @@ _SRC = r"""
 #define SDD {SDD}
 #define PREFB {PREFB}
 #define GALIAS {GALIAS}
+#define FLRK {FLRK}
+#define QSR {QSR}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -359,6 +361,12 @@ if (nefc > NR) {{
 #endif
 const float tol = opt_tolerance.data[w % opt_tolerance.shape[0]];
 auto kind = [&](int r) {{ return r < ne ? 0 : (r < ne + nf ? 1 : 2); }};
+// (MJW_CN_FLR: the frictionloss loaded for friction rows only)
+#if FLRK
+#define FLR(r, kr) ((kr) == 1 ? FL[r] : 0.f)
+#else
+#define FLR(r, kr) FL[r]
+#endif
 
 #if MGLOBAL
 float* Mrow = ROW(float, Mg, w);
@@ -839,6 +847,12 @@ for (int jj = 0; jj < HPAIRS; jj++) {{
 #define PAIR(jj, q) sPair[q]
 #endif
 const int i0 = lane, i1 = lane + 32;
+#if QSR  // (MJW_CN_QSR: the lane's qfrc_smooth entries in registers, loaded once)
+const float QS0 = i0 < NV ? QSM[i0] : 0.f, QS1 = i1 < NV ? QSM[i1] : 0.f;
+#else
+#define QS0 QSM[i0]
+#define QS1 QSM[i1]
+#endif
 int niter = 0, first = 1;
 unsigned h0q = 0u;  // (CAP: bit t, row lane + 32 t quadratic in the factored H)
 float id0 = 1.f, id1 = 1.f;
@@ -851,7 +865,8 @@ for (int it = 0; it <= opt_iterations; it++) {{
   unsigned qf = 0u;  // (UPD: this lane's rows, bit t: row lane + 32 t, whose quadratic membership changed)
   for (int r = lane; r < nefc; r += 32) {{
     float ds, dd;
-    int z = piece(sJar[r], D[r], FL[r], kind(r), ds, dd);
+    const int kr = kind(r);
+    int z = piece(sJar[r], D[r], FLR(r, kr), kr, ds, dd);
     if (z != ZGET(r)) {{ chg = 1; nchg++; }}
     if ((z == S_QUAD) != (ZGET(r) == S_QUAD)) qf |= 1u << (r >> 5);
     ZSET(r, z);
@@ -1095,14 +1110,14 @@ for (int it = 0; it <= opt_iterations; it++) {{
   if (i0 < NV) {{
     float jtf = sV[V_JTF + i0] + acc0;
     sV[V_JTF + i0] = jtf;
-    float g = sV[V_MA + i0] - QSM[i0] - jtf;
+    float g = sV[V_MA + i0] - QS0 - jtf;
     sV[V_GRAD + i0] = g;
     gd += g * g;
   }}
   if (i1 < NV) {{
     float jtf = sV[V_JTF + i1] + acc1;
     sV[V_JTF + i1] = jtf;
-    float g = sV[V_MA + i1] - QSM[i1] - jtf;
+    float g = sV[V_MA + i1] - QS1 - jtf;
     sV[V_GRAD + i1] = g;
     gd += g * g;
   }}
@@ -2073,7 +2088,7 @@ for (int it = 0; it <= opt_iterations; it++) {{
   float lg1 = 0.f, lg2 = 0.f;
   for (int i = lane; i < NV; i += 32) {{
     float p = sV[V_P + i];
-    lg1 += p * (sV[V_MA + i] - QSM[i]);
+    lg1 += p * (sV[V_MA + i] - (i == i0 ? QS0 : QS1));
     lg2 += 0.5f * p * sV[V_MP + i];
   }}
   float rx[RT], rj[RT], rD[RT];
@@ -2107,7 +2122,8 @@ for (int it = 0; it <= opt_iterations; it++) {{
       int r = lane + 32 * t;
       if (r >= ne && r < nefc) {{
         float ds, dd;
-        int s = piece(rx[t] + alpha_ls * rj[t], rD[t], FL[r], kind(r), ds, dd);
+        const int kr = kind(r);
+        int s = piece(rx[t] + alpha_ls * rj[t], rD[t], FLR(r, kr), kr, ds, dd);
         z |= s << (3 * t);
         fd += ds * rj[t];
         fdd += dd * rj[t] * rj[t];
@@ -2136,8 +2152,8 @@ for (int it = 0; it <= opt_iterations; it++) {{
   for (int t = 0; t < RT; t++) {{
     int r = lane + 32 * t;
     if (r >= ne && r < nefc) {{
-      float fl = FL[r];
       int kr = kind(r);
+      float fl = FLR(r, kr);
       dc += cost(rx[t] + alpha_ls * rj[t], rD[t], fl, kr) - cost(rx[t], rD[t], fl, kr);
     }}
   }}
@@ -2435,6 +2451,8 @@ def _solve_cn(
     SDD=int(os.environ.get("MJW_CN_SDD", "1") == "1"),  # (with GALIAS: 12 worlds per SM at NR 128)
     PREFB=int(prefb),
     GALIAS=int(os.environ.get("MJW_CN_GALIAS", "1") == "1"),
+    FLRK=int(os.environ.get("MJW_CN_FLR", "1") == "1"),
+    QSR=int(os.environ.get("MJW_CN_QSR", "1") == "1"),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
