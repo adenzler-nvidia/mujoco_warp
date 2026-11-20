@@ -347,7 +347,9 @@ const float* FL = ROW(const float, efc_frictionloss_in, w);
 #define META(c) AT(const float4, hmeta_in, w, c)
 #define MASK(c) AT(const unsigned long long, hmask_in, w, c)
 const float* HJ = ROW(const float, hJ_in, w);
-#if JTF2 || JTF4 || DOFL || DOFS
+// DOFS: the slot's dof bytes, the record's bytes 32..63 (meta and mask take the first 32)
+#define DOFB(c) reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(&MASK(c)) + 16)
+#if JTF2 || JTF4 || DOFL
 const float* HGEO = ROW(const float, hgeo_in, w);
 #endif
 #if QJ0
@@ -592,7 +594,7 @@ auto matvec = [&](int off, int out) {{
 #if DOFS  // (MJW_CN_DOFS: the slots' support dofs as bytes, written once per substep for the J v passes)
 for (int c = lane; c < ncw; c += 32) {{
   unsigned long long mk = MASK(c);
-  unsigned* dst = reinterpret_cast<unsigned*>(reinterpret_cast<unsigned char*>(const_cast<float*>(HGEO)) + c * HK);
+  unsigned* dst = const_cast<unsigned*>(DOFB(c));
 #pragma unroll
   for (int q = 0; q < HK / 4; q++) {{
     unsigned x = 0u;
@@ -678,7 +680,11 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
         const float4 a = J4[q], b = J4[HK / 4 + q], e = J4[HK / 2 + q];
         float v[4];
 #if DOFL || DOFS  // (the support's dof bytes, from contact rows or written at init)
+#if DOFS
+        const unsigned dq = DOFB(c)[q];
+#else
         const unsigned dq = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(HGEO) + c * HK)[q];
+#endif
 #pragma unroll
         for (int t = 0; t < 4; t++) v[t] = sV[off + ((dq >> (8 * t)) & 255u)];
 #elif DOFR
@@ -2802,11 +2808,8 @@ def launch(
 
   crows = constraint.crows_active(m, d)
   hgeo = constraint.contact_geo(m, d) if getattr(d, "_hgeo_ok", False) else None  # (this step's contact rows wrote it)
-  dofs = hgeo is None and _DOFS and constraint.contact_hand(m, d) is not None and _HK_OF(m) % 4 == 0
-  if dofs:  # (the solve's own buffer: the slots' dof bytes, written at init)
-    hgeo = constraint.contact_dofs(m, d)
-  elif os.environ.get("MJW_CN_DOFS_ALLOC") == "1" and constraint.contact_hand(m, d) is not None:  # (probe)
-    constraint.contact_dofs(m, d)
+  # (the slots' dof bytes in the records' unused second half, written at init)
+  dofs = _DOFS and constraint.contact_hand(m, d) is not None and _HK_OF(m) % 4 == 0 and _HK_OF(m) <= 32
   hjq = constraint.contact_jq0(m, d) if (getattr(d, "_hjq_ok", False) and not run_qacc_smooth) else None
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
   tail, tail_in = _tail(m, d, fallback, any_fallback)
@@ -2834,7 +2837,7 @@ def launch(
     m.nM,
     lean_out(m, d),
     _MAXREG if _MAXREG >= 0 else 128,
-    hgeo is not None and not dofs,
+    hgeo is not None,
     hjq is not None,
     dofs,
   )
