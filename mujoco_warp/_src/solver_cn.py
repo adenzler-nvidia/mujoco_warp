@@ -3158,6 +3158,12 @@ def launch(
 _PWARP = int(os.environ["MJW_CN_PWARP"]) if "MJW_CN_PWARP" in os.environ else None
 
 
+def _jtf4_possible() -> bool:
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  return constraint._JTF4 or constraint._JTF2
+
+
 def _sdd_on(pwarp: int) -> bool:
   """The rows' D in shared memory: default on, off with persistent warps (one more world per SM instead)."""
   env = os.environ.get("MJW_CN_SDD")
@@ -3172,6 +3178,11 @@ def _pw_config(m: types.Model, d: types.Data, nr: int, hk: int, sparsem: bool) -
   """(warps per block, bytes per warp) of the persistent solve, or (0, 0)."""
   pwarp_env = _PWARP if _PWARP is not None else (-1 if d.qacc.device.arch >= 120 else 0)
   if pwarp_env == 0 or sparsem or _MGLOBAL or _DUMMYW or os.environ.get("MJW_CN_SPAD", "0") != "0":
+    return 0, 0
+  # (the layout the per-warp slices support: GJALIAS's condition, set staging, no JTF4)
+  hv = (max(m.nv - 32, 0) + 1 + 3) // 4
+  gjalias = os.environ.get("MJW_CN_GJALIAS", "1") == "1" and nr >= max(3 * hk if _HSET else 6 * hk, 2 * (4 * hv + 32))
+  if not gjalias or (_CPAIR == 0 and not _HSET) or os.environ.get("MJW_CN_JTF4", "1") == "1" and _jtf4_possible():
     return 0, 0
   a16 = lambda x: (x + 15) // 16 * 16  # noqa: E731
   nv = m.nv
