@@ -60,7 +60,7 @@ _LINEARPOS = int(types.ConstraintState.LINEARPOS.value)
 
 _C = os.environ.get("MJW_SOLVER_C", "1") == "1"
 NR_MAX = int(os.environ.get("MJW_C_NR", "128"))  # rows in shared memory
-_ORDER_STALE = os.environ.get("MJW_C_ORDER_STALE", "1") == "1"  # experiment: the previous substep's order
+_ORDER_STALE = os.environ.get("MJW_C_ORDER_STALE", "0") == "1"  # experiment: the previous substep's order
 
 
 @wp.kernel
