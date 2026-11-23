@@ -73,13 +73,27 @@ _FBPRE = os.environ.get("MJW_C_FBPRE", "0") == "1"  # experiment: the too-many-r
 
 
 @wp.kernel
-def _fb_mark(nefc_in: wp.array[int], nr: int, hcount_in: wp.array[int], hncs: int, prefb_out: wp.array[int]):
+def _fb_mark(
+  nefc_in: wp.array[int],
+  nr: int,
+  hcount_in: wp.array[int],
+  hncs: int,
+  prefb_out: wp.array[int],
+  list_out: wp.array[int],
+  count_out: wp.array[int],
+):
   w = wp.tid()
-  prefb_out[w] = wp.where(nefc_in[w] > nr or wp.min(hcount_in[w], 127) > hncs, 1, 0)
+  fb = nefc_in[w] > nr or wp.min(hcount_in[w], 127) > hncs
+  prefb_out[w] = wp.where(fb, 1, 0)
+  if fb and list_out:
+    list_out[wp.atomic_add(count_out, 0, 1)] = w
 
 
 _FBSIDE = os.environ.get("MJW_C_FBSIDE", "1") == "1"
-_FB_MB = os.environ.get("MJW_C_FB_MB", "1") == "1"  # experiment: no fallback conditional (see FBSIDE above)
+_FB_MB = os.environ.get("MJW_C_FB_MB", "1") == "1"
+_FB_LIST = (
+  os.environ.get("MJW_C_FB_LIST", "1") == "1"
+)  # (persistent fallback kernels over a compact list)  # experiment: no fallback conditional (see FBSIDE above)
 
 
 _FB_SAFE = {}
@@ -1322,13 +1336,31 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       side = smooth._side_stream(d.qacc.device, 3)
       side.wait_stream(main)
       with wp.ScopedStream(side):
-        wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr, hand[0], constraint.hand_slots(d)], outputs=[prefb])
-        mb = 2 * d.qacc.device.sm_count if (fbside and _FB_MB) else 0
-        if leanrec_pre:
-          from mujoco_warp._src import contact_cn  # noqa: PLC0415
+        if fbside and _FB_LIST:  # (a compact list: the persistent fallback kernels exit at once when it is empty)
+          key4 = (id(d.qacc), "fbl")
+          if key4 not in _FALLBACK or _FALLBACK[key4][0] is not d.qacc:
+            _FALLBACK[key4] = (
+              d.qacc,
+              wp.empty(d.nworld, dtype=int, device=d.qacc.device),
+              wp.zeros(1, dtype=int, device=d.qacc.device),
+            )
+          lst, cnt = _FALLBACK[key4][1], _FALLBACK[key4][2]
+          cnt.zero_()
+          wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr, hand[0], constraint.hand_slots(d)], outputs=[prefb, lst, cnt])
+          nb = 2 * d.qacc.device.sm_count
+          if leanrec_pre:
+            from mujoco_warp._src import contact_cn  # noqa: PLC0415
 
-          contact_cn.fallback_rows(m, d, prefb, max_blocks=mb)
-        solver_fused.solve_fused(m, d, worlds=prefb, order=False, max_blocks=mb)
+            contact_cn.fallback_rows_list(m, d, lst, cnt, nb)
+          solver_fused.solve_fused(m, d, order=False, persist=(lst, cnt, nb))
+        else:
+          wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr, hand[0], constraint.hand_slots(d)], outputs=[prefb, None, None])
+          mb = 2 * d.qacc.device.sm_count if (fbside and _FB_MB) else 0
+          if leanrec_pre:
+            from mujoco_warp._src import contact_cn  # noqa: PLC0415
+
+            contact_cn.fallback_rows(m, d, prefb, max_blocks=mb)
+          solver_fused.solve_fused(m, d, worlds=prefb, order=False, max_blocks=mb)
 
     solver_cn.launch(
       m,

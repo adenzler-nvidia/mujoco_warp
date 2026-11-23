@@ -112,6 +112,68 @@ def _rec_ext(hmeta: wp.array2d[wp.vec4], w: int, c: int) -> wp.vec2i: ...
 def _popc64(x: wp.uint64) -> int: ...
 
 
+@wp.kernel(enable_backward=False)
+def _leanrec_fallback_rows_list(
+  nb: int,
+  ct_pyramidal: int,
+  ct_frictionless: int,
+  list_in: wp.array[int],
+  count_in: wp.array[int],
+  hcount_in: wp.array[int],
+  hmeta_in: wp.array2d[wp.vec4],
+  hmask_in: wp.array2d[wp.uint64],
+  efc_type_out: wp.array2d[int],
+  efc_id_out: wp.array2d[int],
+  efc_frictionloss_out: wp.array2d[float],
+  efc_J_rowadr_out: wp.array2d[int],
+  efc_J_rownnz_out: wp.array2d[int],
+):
+  b, lane = wp.tid()
+  k = b
+  while k < count_in[0]:
+    w = list_in[k]
+    nc = wp.min(hcount_in[w], hmeta_in.shape[1])
+    q = lane
+    while q < 4 * nc:
+      c = q // 4
+      i = q - 4 * c
+      meta = hmeta_in[w, c]
+      if i < int(meta[1]):
+        r = int(meta[0]) + i
+        ext = _rec_ext(hmeta_in, w, c)
+        rownnz = _popc64(hmask_in[w, c])
+        efc_frictionloss_out[w, r] = 0.0
+        efc_type_out[w, r] = wp.where((ext[1] >> 28) == 1, ct_frictionless, ct_pyramidal)
+        efc_id_out[w, r] = ext[1] & 0x0FFFFFFF
+        efc_J_rowadr_out[w, r] = ext[0] + i * rownnz
+        efc_J_rownnz_out[w, r] = rownnz
+      q += 32
+    k += nb
+
+
+def fallback_rows_list(m: types.Model, d: types.Data, lst: wp.array, count: wp.array, nb: int):
+  """fallback_rows for the worlds lst[:count[0]], nb blocks of 32 (nothing to do: they exit at once)."""
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  hand = constraint.contact_hand(m, d)
+  wp.launch_tiled(
+    _leanrec_fallback_rows_list,
+    dim=nb,
+    inputs=[
+      nb,
+      int(types.ConstraintType.CONTACT_PYRAMIDAL),
+      int(types.ConstraintType.CONTACT_FRICTIONLESS),
+      lst,
+      count,
+      hand[0],
+      hand[1],
+      hand[2],
+    ],
+    outputs=[d.efc.type, d.efc.id, d.efc.frictionloss, d.efc.J_rowadr, d.efc.J_rownnz],
+    block_dim=32,
+  )
+
+
 def fallback_rows(m: types.Model, d: types.Data, fallback: wp.array, max_blocks: int = 0):
   """For the worlds in fallback: the record rows' fields a LEANREC contact_cn left out (solver_c's fallback branch)."""
   from mujoco_warp._src import constraint  # noqa: PLC0415

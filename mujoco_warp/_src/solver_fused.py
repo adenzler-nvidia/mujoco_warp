@@ -277,6 +277,7 @@ def _solve_fused(
   impl_tail: bool = False,
   impl_act: bool = False,
   impl_damper: bool = False,
+  persist: int = 0,
 ):
   from mujoco_warp._src import solver as S  # noqa: PLC0415 (solver imports this module)
 
@@ -1027,979 +1028,988 @@ def _solve_fused(
     w, lane = wp.tid()
     if wp.static(_LANE_MASK):
       lane = _lane_id()  # bounded by 32: lane-strided loops stay short instead of unrolled with a remainder
-    if order_in:
-      w = order_in[w]
-    if worlds_in:
-      if worlds_in[w] == 0:  # (solver_c solved it)
-        return
-    t_start = _clock()
-    t0 = t_start
-    nefc = _uni_int(wp.min(nefc_in[w], NJ), wp.static(NJ.bit_length()))
-    ne = _uni_int(wp.min(ne_in[w], NJ), wp.static(NJ.bit_length()))
-    nf = _uni_int(wp.min(nf_in[w], NJ), wp.static(NJ.bit_length()))
-    tol = opt_tolerance[w % opt_tolerance.shape[0]]
-    ls_tol = opt_ls_tolerance[w % opt_ls_tolerance.shape[0]]
-    i0 = lane
-    i1 = lane + 32
-    # runtime loop bounds (= NV, NH): constant trip counts get fully unrolled, and the unrolled
-    # elimination loop alone spills on sm_89
-    nv = M_elemid.shape[0]
-    nh = wp.min(nv, NH)
-
-    # M (packed) in shared memory, C = 0, and the inverse trace that scales the termination tests
-    tr = float(0.0)
-    for e in range(lane, NTRI, 32):
-      i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
-      j = e - i * (i + 1) // 2
-      adr = M_elemid[i, j]
-      v = float(0.0)
-      if adr >= 0:
-        v = M_in[w, adr]
-      if wp.static(_GLOBAL_M):
-        cg(1, Mg, w, e, v)
+    # (persist > 0: persist blocks over the list order_in of worlds_in[0] worlds; else one world per block)
+    wb = w
+    nrep = int(1)
+    if wp.static(persist > 0):
+      nrep = (worlds_in[0] - wb + wp.static(max(persist, 1)) - 1) // wp.static(max(persist, 1))
+    for rep in range(nrep):
+      if wp.static(persist > 0):
+        w = order_in[wb + rep * wp.static(max(persist, 1))]
       else:
-        sM(1, e, v)
-      cset(Cg, w, e, 0.0)
-      if i == j:
-        tr += v
-    scale = 1.0 / wp.max(types.MJ_MINVAL, _warp_sum(tr))
-    if wp.static(_PAD_SHARED > 0):
-      if lane == 99:
-        sb(3, 0, scale)
+        if order_in:
+          w = order_in[w]
+        if worlds_in:
+          if worlds_in[w] == 0:  # (solver_c solved it)
+            continue
+      t_start = _clock()
+      t0 = t_start
+      nefc = _uni_int(wp.min(nefc_in[w], NJ), wp.static(NJ.bit_length()))
+      ne = _uni_int(wp.min(ne_in[w], NJ), wp.static(NJ.bit_length()))
+      nf = _uni_int(wp.min(nf_in[w], NJ), wp.static(NJ.bit_length()))
+      tol = opt_tolerance[w % opt_tolerance.shape[0]]
+      ls_tol = opt_ls_tolerance[w % opt_ls_tolerance.shape[0]]
+      i0 = lane
+      i1 = lane + 32
+      # runtime loop bounds (= NV, NH): constant trip counts get fully unrolled, and the unrolled
+      # elimination loop alone spills on sm_89
+      nv = M_elemid.shape[0]
+      nh = wp.min(nv, NH)
 
-    for i in range(lane, NV, 32):
-      q = qacc_warmstart_in[w, i]
-      if wp.static(run_qacc_smooth):
-        use_smooth = bool(nefc == 0)
-        if wp.static(not warmstart):
-          use_smooth = True
-        if use_smooth:
-          q = qacc_smooth_in[w, i]
-      sV(1, V_QACC + i, q)
-      sV(1, V_QSM + i, qfrc_smooth_in[w, i])
-    _syncwarp()
-    for i in range(lane, NV, 32):
-      s = float(0.0)
-      for j in range(nv):
-        s += mget(Mg, w, trim(i, j)) * sV(0, V_QACC + j, 0.0)
-      sV(1, V_MA + i, s)
-
-    # the world's contacts with compact Jacobians; crow bit t: row lane + 32 t is one of their rows
-    ncw = int(0)
-    crow = int(0)
-    if wp.static(COMPACT):
-      bad = int(0)
-      for t in range(wp.static(RT)):
-        r = lane + 32 * t
-        first = int(0)
-        cid = int(0)
-        if r < nefc:
-          ty = efc_type_in[w, r]
-          if ty == T_PYR or ty == T_FRL:
-            crow = crow | (1 << t)
-            cid = efc_id_in[w, r]
-            if contact_efc_address_in[cid, 0] == r:
-              first = 1
-              if cmask_in[cid] == wp.uint64(0):
-                bad = 1
-        bal = _ballot(first)
-        idx = ncw + _rank_below(bal, lane)
-        if first != 0 and idx < NCMAX:
-          sCi(1, idx, cid)
-        ncw += _popc(bal)
-      ncw = _uni_int(ncw, wp.static(NJ.bit_length()))
-      if _uni(int(_warp_any(bad) != 0 or ncw > NCMAX)) != 0:
-        ncw = 0
-        crow = 0
-      _syncwarp()
-      if wp.static(COMPACT_JV):
-        contact_jv(lane, ncw, nefc, V_QACC, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in, cmask_in)
-        _syncwarp()
-
-    if wp.static(HAND):
-      ncw = _uni_int(hcount_in[w], 8)
-      if wp.static(HLEAN):
-        ncw = wp.min(ncw, hncs)  # the contacts beyond have efc.J rows
-        for r in range(lane, NJ, 32):
-          sMap(1, r, -1)
-        _syncwarp()
-        for c in range(lane, ncw, 32):
-          meta = hmeta_in[w, c]
-          for i in range(int(meta[1])):
-            sMap(1, int(meta[0]) + i, c)
-        _syncwarp()
-        hand_jv(lane, w, ncw, V_QACC, hmeta_in, hmask_in, hJ_in)
-      elif ncw > hncs:
-        ncw = 0  # (overflow: the row path)
-    if wp.static(CJTF):
-      # the world's contacts (conid by first row) in shared memory; ncw = 0: the row path for all rows
-      bad = int(0)
-      for t in range(wp.static(RT)):
-        r = lane + 32 * t
-        first = int(0)
-        cid = int(0)
-        if r < nefc:
-          ty = rowint(efc_type_in, w, r)
-          if ty == T_PYR or ty == T_FRL:
-            cid = rowint(efc_id_in, w, r)
-            if contact_efc_address_in[cid, 0] == r:
-              first = 1
-              if cmask_in[cid] == wp.uint64(0):
-                bad = 1
-        bal = _ballot(first)
-        idx = ncw + _rank_below(bal, lane)
-        if first != 0 and idx < NCMAX:
-          sCi(1, idx, cid)
-        ncw += _popc(bal)
-      ncw = _uni_int(ncw, wp.static(NJ.bit_length()))
-      if _uni(int(_warp_any(bad) != 0 or ncw > NCMAX)) != 0:
-        ncw = 0
-      _syncwarp()
-
-    rx = rowf()  # J qacc - aref
-    rs = rowi()  # state; -1: not yet set
-    for t in range(wp.static(RT)):
-      r = lane + 32 * t
-      rs = sset(rs, t, lane, -1)
-      if r < nefc:
-        if wp.static(COMPACT_JV) and (crow >> t) & 1:
-          rx = xset(rx, t, lane, sR(0, NJ + r, 0.0) - rowval(efc_aref_in, w, r))
-        elif wp.static(HLEAN) and sMap(0, r, 0) >= 0:
-          rx = xset(rx, t, lane, sR(0, O_JV + r, 0.0) - rowval(efc_aref_in, w, r))
+      # M (packed) in shared memory, C = 0, and the inverse trace that scales the termination tests
+      tr = float(0.0)
+      for e in range(lane, NTRI, 32):
+        i = int((wp.sqrt(float(8 * e + 1)) - 1.0) * 0.5)
+        j = e - i * (i + 1) // 2
+        adr = M_elemid[i, j]
+        v = float(0.0)
+        if adr >= 0:
+          v = M_in[w, adr]
+        if wp.static(_GLOBAL_M):
+          cg(1, Mg, w, e, v)
         else:
-          adr = row_adr(efc_J_rowadr_in, w, r)
-          rx = xset(
-            rx,
-            t,
-            lane,
-            row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_QACC) - rowval(efc_aref_in, w, r),
-          )
-    _syncwarp()
+          sM(1, e, v)
+        cset(Cg, w, e, 0.0)
+        if i == j:
+          tr += v
+      scale = 1.0 / wp.max(types.MJ_MINVAL, _warp_sum(tr))
+      if wp.static(_PAD_SHARED > 0):
+        if lane == 99:
+          sb(3, 0, scale)
 
-    t0 = mark(prof_out, w, lane, 0, t0)
-    niter = int(0)
-    first = int(1)
-    id0 = float(1.0)  # reciprocal factor diagonals on the owner lanes (dof k on lane k % 32)
-    id1 = float(1.0)
-    improvement = float(0.0)
-    alpha = float(1.0)
-    for it in range(opt_iterations + 1):
-      # forces and states at the current point, J' f, and whether the quadratic set changed
       for i in range(lane, NV, 32):
-        sV(1, V_JTF + i, 0.0)
+        q = qacc_warmstart_in[w, i]
+        if wp.static(run_qacc_smooth):
+          use_smooth = bool(nefc == 0)
+          if wp.static(not warmstart):
+            use_smooth = True
+          if use_smooth:
+            q = qacc_smooth_in[w, i]
+        sV(1, V_QACC + i, q)
+        sV(1, V_QSM + i, qfrc_smooth_in[w, i])
       _syncwarp()
-      rdel = rowi()  # +1 entered / -1 left the quadratic set
-      rf = rowf()  # forces
-      chg = int(0)
+      for i in range(lane, NV, 32):
+        s = float(0.0)
+        for j in range(nv):
+          s += mget(Mg, w, trim(i, j)) * sV(0, V_QACC + j, 0.0)
+        sV(1, V_MA + i, s)
+
+      # the world's contacts with compact Jacobians; crow bit t: row lane + 32 t is one of their rows
+      ncw = int(0)
+      crow = int(0)
+      if wp.static(COMPACT):
+        bad = int(0)
+        for t in range(wp.static(RT)):
+          r = lane + 32 * t
+          first = int(0)
+          cid = int(0)
+          if r < nefc:
+            ty = efc_type_in[w, r]
+            if ty == T_PYR or ty == T_FRL:
+              crow = crow | (1 << t)
+              cid = efc_id_in[w, r]
+              if contact_efc_address_in[cid, 0] == r:
+                first = 1
+                if cmask_in[cid] == wp.uint64(0):
+                  bad = 1
+          bal = _ballot(first)
+          idx = ncw + _rank_below(bal, lane)
+          if first != 0 and idx < NCMAX:
+            sCi(1, idx, cid)
+          ncw += _popc(bal)
+        ncw = _uni_int(ncw, wp.static(NJ.bit_length()))
+        if _uni(int(_warp_any(bad) != 0 or ncw > NCMAX)) != 0:
+          ncw = 0
+          crow = 0
+        _syncwarp()
+        if wp.static(COMPACT_JV):
+          contact_jv(lane, ncw, nefc, V_QACC, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in, cmask_in)
+          _syncwarp()
+
+      if wp.static(HAND):
+        ncw = _uni_int(hcount_in[w], 8)
+        if wp.static(HLEAN):
+          ncw = wp.min(ncw, hncs)  # the contacts beyond have efc.J rows
+          for r in range(lane, NJ, 32):
+            sMap(1, r, -1)
+          _syncwarp()
+          for c in range(lane, ncw, 32):
+            meta = hmeta_in[w, c]
+            for i in range(int(meta[1])):
+              sMap(1, int(meta[0]) + i, c)
+          _syncwarp()
+          hand_jv(lane, w, ncw, V_QACC, hmeta_in, hmask_in, hJ_in)
+        elif ncw > hncs:
+          ncw = 0  # (overflow: the row path)
+      if wp.static(CJTF):
+        # the world's contacts (conid by first row) in shared memory; ncw = 0: the row path for all rows
+        bad = int(0)
+        for t in range(wp.static(RT)):
+          r = lane + 32 * t
+          first = int(0)
+          cid = int(0)
+          if r < nefc:
+            ty = rowint(efc_type_in, w, r)
+            if ty == T_PYR or ty == T_FRL:
+              cid = rowint(efc_id_in, w, r)
+              if contact_efc_address_in[cid, 0] == r:
+                first = 1
+                if cmask_in[cid] == wp.uint64(0):
+                  bad = 1
+          bal = _ballot(first)
+          idx = ncw + _rank_below(bal, lane)
+          if first != 0 and idx < NCMAX:
+            sCi(1, idx, cid)
+          ncw += _popc(bal)
+        ncw = _uni_int(ncw, wp.static(NJ.bit_length()))
+        if _uni(int(_warp_any(bad) != 0 or ncw > NCMAX)) != 0:
+          ncw = 0
+        _syncwarp()
+
+      rx = rowf()  # J qacc - aref
+      rs = rowi()  # state; -1: not yet set
       for t in range(wp.static(RT)):
         r = lane + 32 * t
+        rs = sset(rs, t, lane, -1)
         if r < nefc:
-          kind = row_kind(r, ne, nf)
-          pc = row_piece(xget(rx, t, lane), rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), kind)
-          state = int(pc[0])
-          if state == _QUADRATIC and sget(rs, t, lane) != _QUADRATIC:
-            rdel[t] = 1
-            chg = 1
-          elif state != _QUADRATIC and sget(rs, t, lane) == _QUADRATIC:
-            rdel[t] = -1
-            chg = 1
-          rs = sset(rs, t, lane, state)
-          force = -pc[1]
-          rf[t] = force
-          if wp.static(CJTF or HAND):
-            sR(1, O_JV + r, force)
-          if (crow >> t) & 1:
-            sR(1, NJ + r, force)
-          elif wp.static("scatter" not in STUB and not _JTF_SEQ):
-            if force != 0.0:
-              # staggered start: rows share leading columns (e.g. a floating base)
-              nnz = row_nnz(efc_J_rownnz_in, w, r)
-              adr = row_adr(efc_J_rowadr_in, w, r)
-              for _rj in range(wp.static(REP_JTF)):
-                k = lane % wp.max(nnz, 1)
-                for _kq in range(nnz):
-                  sV(
-                    2,
-                    V_JTF + row_col(adr, efc_J_colind_in, w, k),
-                    row_val(adr, efc_J_in, w, r, k) * force * wp.static(1.0 / REP_JTF),
-                  )
-                  k += 1
-                  if k == nnz:
-                    k = 0
-      if wp.static(_JTF_SEQ and "scatter" not in STUB):
-        for t in range(wp.static(RT)):
-          if 32 * t < nefc:
-            r_own = lane + 32 * t
-            skip = int(0)
-            if wp.static(HLEAN):
-              if r_own < nefc:
-                skip = int(sMap(0, r_own, 0) >= 0)
-            elif wp.static(CJTF or HAND):
-              if ncw > 0 and r_own < nefc:
-                ty = rowint(efc_type_in, w, r_own)
-                skip = int(ty == T_PYR or ty == T_FRL)
-            bits = _ballot(int(r_own < nefc and rf[t] != 0.0 and ((crow >> t) & 1) == 0 and skip == 0))
-            while bits != wp.uint32(0):
-              src = _ffs(bits)
-              bits = _clear_low32(bits)
-              f = _shfl_f(rf[t], src)
-              r = src + 32 * t
-              nnz = row_nnz(efc_J_rownnz_in, w, r)
-              adr = row_adr(efc_J_rowadr_in, w, r)
-              for k in range(lane, nnz, 32):
-                jc = V_JTF + row_col(adr, efc_J_colind_in, w, k)
-                sV(1, jc, sV(0, jc, 0.0) + row_val(adr, efc_J_in, w, r, k) * f)
-              _syncwarp()
-      if wp.static(HAND):
-        if ncw > 0:
-          # contact J' f gathered per dof (lane i: dofs i, i + 32) over the supports: lane c of a block of
-          # 32 contacts forms contact c's frame forces, shuffled to all lanes with its support mask
-          _syncwarp()
-          acc0 = float(0.0)
-          acc1 = float(0.0)
-          for c0 in range(0, ncw, 32):
-            hc = c0 + lane
-            glo = wp.uint32(0)
-            ghi = wp.uint32(0)
-            g0 = float(0.0)
-            g1 = float(0.0)
-            g2 = float(0.0)
-            if hc < ncw:
-              meta = hmeta_in[w, hc]
-              hr0 = int(meta[0])
-              hnr = int(meta[1])
-              f0 = sR(0, O_JV + hr0, 0.0)
-              f1 = float(0.0)
-              f2 = float(0.0)
-              f3 = float(0.0)
-              if hnr > 1:
-                f1 = sR(0, O_JV + hr0 + 1, 0.0)
-              if hnr > 2:
-                f2 = sR(0, O_JV + hr0 + 2, 0.0)
-              if hnr > 3:
-                f3 = sR(0, O_JV + hr0 + 3, 0.0)
-              g0 = f0 + f1 + f2 + f3
-              g1 = meta[2] * (f0 - f1)
-              g2 = meta[3] * (f2 - f3)
-              hm = hmask_in[w, hc]
-              glo = _lo32(hm)
-              ghi = _hi32(hm)
-            nblk = wp.min(32, ncw - c0)
-            for i in range(nblk):
-              lo = _shfl_u(glo, i)
-              hf0 = _shfl_f(g0, i)
-              hf1 = _shfl_f(g1, i)
-              hf2 = _shfl_f(g2, i)
-              if (lo >> wp.uint32(lane)) & wp.uint32(1):
-                kk = _rank_below(lo, lane)
-                jb = (c0 + i) * 3 * HK + kk
-                acc0 += hf0 * ldhj(hJ_in, w, jb) + hf1 * ldhj(hJ_in, w, jb + HK) + hf2 * ldhj(hJ_in, w, jb + 2 * HK)
-            if wp.static(NV > 32):
-              hb = _ballot(int(ghi != wp.uint32(0)))
-              while hb != wp.uint32(0):
-                i = _ffs(hb)
-                hb = _clear_low32(hb)
-                lo = _shfl_u(glo, i)
-                hi = _shfl_u(ghi, i)
-                hf0 = _shfl_f(g0, i)
-                hf1 = _shfl_f(g1, i)
-                hf2 = _shfl_f(g2, i)
-                if (hi >> wp.uint32(lane)) & wp.uint32(1):
-                  kk = _popc(lo) + _rank_below(hi, lane)
-                  jb = (c0 + i) * 3 * HK + kk
-                  acc1 += hf0 * ldhj(hJ_in, w, jb) + hf1 * ldhj(hJ_in, w, jb + HK) + hf2 * ldhj(hJ_in, w, jb + 2 * HK)
-          if lane < NV:
-            sV(1, V_JTF + lane, sV(0, V_JTF + lane, 0.0) + acc0)
-          if lane + 32 < NV:
-            sV(1, V_JTF + lane + 32, sV(0, V_JTF + lane + 32, 0.0) + acc1)
-          _syncwarp()
-      if wp.static(CJTF):
-        if ncw > 0:
-          _syncwarp()
-          for cc in range(ncw):
-            cid = sCi(0, cc, 0)
-            r0 = contact_efc_address_in[cid, 0]
-            nr = wp.min(4, nefc - r0)
-            f0 = sR(0, O_JV + r0, 0.0)
-            ft0 = f0
-            ft1 = float(0.0)
-            ft2 = float(0.0)
-            if contact_dim_in[cid] > 1:
-              f1 = float(0.0)
-              f2 = float(0.0)
-              f3 = float(0.0)
-              if nr > 1:
-                f1 = sR(0, O_JV + r0 + 1, 0.0)
-              if nr > 2:
-                f2 = sR(0, O_JV + r0 + 2, 0.0)
-              if nr > 3:
-                f3 = sR(0, O_JV + r0 + 3, 0.0)
-              ft0 = f0 + f1 + f2 + f3
-              ft1 = contact_friction_in[cid, 0] * (f0 - f1)
-              ft2 = contact_friction_in[cid, 1] * (f2 - f3)
-            nsup = _popc64(cmask_in[cid])
-            for k in range(lane, nsup, 32):
-              jc = V_JTF + cdof_in[cid, k]
-              g = ft0 * cJ_in[cid, 0, k] + ft1 * cJ_in[cid, 1, k] + ft2 * cJ_in[cid, 2, k]
-              sV(1, jc, sV(0, jc, 0.0) + g)
-            _syncwarp()
-      changed = _warp_any(chg)
-      _syncwarp()
-      if wp.static(COMPACT):
-        if ncw > 0:
-          # contact forces per frame direction, then J' f gathered per dof over the supports
-          for cc in range(lane, ncw, 32):
-            info = contact_rows(cc, nefc, contact_efc_address_in, contact_dim_in, contact_friction_in)
-            cid = int(info[0])
-            r0 = int(info[1])
-            nr = int(info[2])
-            f0 = sR(0, NJ + r0, 0.0)
-            f1 = float(0.0)
-            f2 = float(0.0)
-            f3 = float(0.0)
-            if nr > 1:
-              f1 = sR(0, NJ + r0 + 1, 0.0)
-            if nr > 2:
-              f2 = sR(0, NJ + r0 + 2, 0.0)
-            if nr > 3:
-              f3 = sR(0, NJ + r0 + 3, 0.0)
-            ft1 = float(0.0)
-            ft2 = float(0.0)
-            if info[3] > 1.0:
-              ft1 = contact_friction_in[cid, 0] * (f0 - f1)
-              ft2 = contact_friction_in[cid, 1] * (f2 - f3)
-            sR(1, 2 * NJ + 3 * cc, f0 + f1 + f2 + f3)
-            sR(1, 2 * NJ + 3 * cc + 1, ft1)
-            sR(1, 2 * NJ + 3 * cc + 2, ft2)
-          _syncwarp()
-          for i in range(lane, NV, 32):
-            jtf_c = float(0.0)
-            for cc in range(ncw):
-              cid = sCi(0, cc, 0)
-              k = _bit_rank(cmask_in[cid], i)
-              if k >= 0:
-                jtf_c += sR(0, 2 * NJ + 3 * cc, 0.0) * cJ_in[cid, 0, k]
-                ft1 = sR(0, 2 * NJ + 3 * cc + 1, 0.0)
-                ft2 = sR(0, 2 * NJ + 3 * cc + 2, 0.0)
-                if ft1 != 0.0 or ft2 != 0.0:
-                  jtf_c += ft1 * cJ_in[cid, 1, k] + ft2 * cJ_in[cid, 2, k]
-            sV(1, V_JTF + i, sV(0, V_JTF + i, 0.0) + jtf_c)
-          _syncwarp()
-
-      # gradient = Ma - qfrc_smooth - J' f
-      gd = float(0.0)
-      for i in range(lane, NV, 32):
-        g = sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0) - sV(0, V_JTF + i, 0.0)
-        sV(1, V_GRAD + i, g)
-        gd += g * g
-      grad_dot = _warp_sum(gd)
-
-      if opt_iterations == 0:
-        break
-      if first == 0:
-        niter += 1
-        if _uni(int(alpha == 0.0)) != 0:
-          break
-        if _uni(int(improvement > 0.0 and scale * improvement < tol)) != 0:
-          break
-        if _uni(int(scale * wp.sqrt(grad_dot) < tol)) != 0:
-          break
-        if niter >= opt_iterations:
-          break
-
-      t0 = mark(prof_out, w, lane, 1, t0)
-      x0 = float(0.0)
-      x1 = float(0.0)
-      if _uni(int(changed != 0 or first != 0)) != 0:
-        if wp.static(PROF):
-          if lane == 0:
-            prof_out[w, _P_FACTORS] = prof_out[w, _P_FACTORS] + wp.int64(1)
-        # C += the rows that entered (+) / left (-) the quadratic set, staged in chunks of CH as
-        # dense rows scaled by sqrt(D) in the (free) factor buffer; lane l owns the 4 x 4 tiles
-        # l + 32 b of the lower triangle and accumulates them in registers during the assembly.
-        if wp.static("assembly" not in STUB and HASM):
-          # contact rows: curvature changes (+-D) to O_D, the contacts with one get J' dC J on their
-          # support's lower triangle; they leave the dense staging below
-          for t in range(wp.static(RT)):
-            r = lane + 32 * t
-            if r < nefc:
-              if sMap(0, r, 0) >= 0:
-                sR(1, O_D + r, float(rdel[t]) * rowval(efc_D_in, w, r))
-                rdel[t] = 0
-          _syncwarp()
-          for hc0 in range(0, ncw, 32):
-            hc = hc0 + lane
-            hch = int(0)
-            if hc < ncw:
-              meta = hmeta_in[w, hc]
-              for i in range(int(meta[1])):
-                if sR(0, O_D + int(meta[0]) + i, 0.0) != 0.0:
-                  hch = 1
-            hbits = _ballot(hch)
-            while hbits != wp.uint32(0):
-              ci = hc0 + _ffs(hbits)
-              hbits = _clear_low32(hbits)
-              meta = hmeta_in[w, ci]
-              r0 = int(meta[0])
-              nr = int(meta[1])
-              d0 = sR(0, O_D + r0, 0.0)
-              d1 = float(0.0)
-              d2 = float(0.0)
-              d3 = float(0.0)
-              if nr > 1:
-                d1 = sR(0, O_D + r0 + 1, 0.0)
-              if nr > 2:
-                d2 = sR(0, O_D + r0 + 2, 0.0)
-              if nr > 3:
-                d3 = sR(0, O_D + r0 + 3, 0.0)
-              k0 = d0 + d1 + d2 + d3
-              k1 = meta[2] * (d0 - d1)
-              k2 = meta[2] * meta[2] * (d0 + d1)
-              k3 = meta[3] * (d2 - d3)
-              k4 = meta[3] * meta[3] * (d2 + d3)
-              mk = hmask_in[w, ci]
-              nsup = _popc64(mk)
-              jb = 3 * ci * HK
-              for pq in range(lane, nsup * (nsup + 1) // 2, 32):
-                pa = int((wp.sqrt(float(8 * pq + 1)) - 1.0) * 0.5)
-                if (pa + 1) * (pa + 2) // 2 <= pq:
-                  pa += 1
-                pb = pq - pa * (pa + 1) // 2
-                jnb = ldhj(hJ_in, w, jb + pb)
-                j1b = ldhj(hJ_in, w, jb + HK + pb)
-                j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
-                hv = (
-                  ldhj(hJ_in, w, jb + pa) * (k0 * jnb + k1 * j1b + k3 * j2b)
-                  + ldhj(hJ_in, w, jb + HK + pa) * (k1 * jnb + k2 * j1b)
-                  + ldhj(hJ_in, w, jb + 2 * HK + pa) * (k3 * jnb + k4 * j2b)
-                )
-                he = tri(_nth_bit64(mk, pa), _nth_bit64(mk, pb))
-                cset(Cg, w, he, cget(Cg, w, he) + hv)
-              _syncwarp()
-        if wp.static(HFULL):
-          for t in range(wp.static(RT)):
-            if lane + 32 * t < nefc:
-              if sMap(0, lane + 32 * t, 0) >= 0:
-                rdel[t] = 0
-        if wp.static("assembly" not in STUB):
-          acc = veca()
-          for t in range(wp.static(RT)):
-            if 32 * t < nefc:
-              mask = _ballot(rdel[t])
-              nq = _uni_int(_popc(mask), 6)
-              for c0 in range(0, nq, CH):
-                nc = wp.min(CH, nq - c0)
-                _syncwarp()
-                for e in range(lane, nc * NVP, 32):
-                  sL(1, e, 0.0)
-                _syncwarp()
-                if rdel[t] != 0:
-                  slot = _rank_below(mask, lane) - c0
-                  if slot >= 0 and slot < nc:
-                    r = lane + 32 * t
-                    sb(1, slot, float(rdel[t]))
-                    adr = row_adr(efc_J_rowadr_in, w, r)
-                    sD = wp.sqrt(rowval(efc_D_in, w, r))
-                    hcs = int(-1)
-                    if wp.static(HLEAN):
-                      hcs = sMap(0, r, 0)
-                    if hcs >= 0:
-                      meta = hmeta_in[w, hcs]
-                      di = r - int(meta[0])
-                      hmu = meta[2]
-                      if di >= 2:
-                        hmu = meta[3]
-                      if di % 2 == 1:
-                        hmu = -hmu
-                      jb0 = 3 * hcs * HK
-                      jba = jb0 + (1 + di // 2) * HK
-                      mk = hmask_in[w, hcs]
-                      for k in range(_popc64(mk)):
-                        sL(1, slot * NVP + _low_bit(mk), sD * (ldhj(hJ_in, w, jb0 + k) + hmu * ldhj(hJ_in, w, jba + k)))
-                        mk = _clear_low(mk)
-                    else:
-                      for _rs in range(wp.static(REP_STAGE)):
-                        for k in range(row_nnz(efc_J_rownnz_in, w, r)):
-                          sL(1, slot * NVP + row_col(adr, efc_J_colind_in, w, k), sD * row_val(adr, efc_J_in, w, r, k))
-                _syncwarp()
-                for b in range(wp.static(TPL)):
-                  tile = lane + 32 * b
-                  if tile < NTILE:
-                    ti = int((wp.sqrt(float(8 * tile + 1)) - 1.0) * 0.5)
-                    oi = 4 * ti
-                    oj = 4 * (tile - ti * (ti + 1) // 2)
-                    for qr in range(nc):
-                      sg = sb(0, qr, 0.0)
-                      a0 = sg * sL(0, qr * NVP + oi, 0.0)
-                      a1 = sg * sL(0, qr * NVP + oi + 1, 0.0)
-                      a2 = sg * sL(0, qr * NVP + oi + 2, 0.0)
-                      a3 = sg * sL(0, qr * NVP + oi + 3, 0.0)
-                      for jj in range(4):
-                        bj = sL(0, qr * NVP + oj + jj, 0.0)
-                        acc[16 * b + jj] = acc[16 * b + jj] + a0 * bj
-                        acc[16 * b + 4 + jj] = acc[16 * b + 4 + jj] + a1 * bj
-                        acc[16 * b + 8 + jj] = acc[16 * b + 8 + jj] + a2 * bj
-                        acc[16 * b + 12 + jj] = acc[16 * b + 12 + jj] + a3 * bj
-          for b in range(wp.static(TPL)):
-            tile = lane + 32 * b
-            if tile < NTILE:
-              ti = int((wp.sqrt(float(8 * tile + 1)) - 1.0) * 0.5)
-              oi = 4 * ti
-              oj = 4 * (tile - ti * (ti + 1) // 2)
-              for ii in range(4):
-                for jj in range(4):
-                  i = oi + ii
-                  j = oj + jj
-                  if i < NV and j <= i:
-                    cset(Cg, w, tri(i, j), cget(Cg, w, tri(i, j)) + acc[16 * b + 4 * ii + jj])
-          _syncwarp()
-        for _rep_fac in range(wp.static(REP_FACTOR)):  # (ablation: H rebuilt with the factor)
-          # H = M + C into the factor buffer
-          for e in range(lane, NTRI, 32):
-            sL(1, e, mget(Mg, w, e) + cget(Cg, w, e))
-          _syncwarp()
-          if wp.static(HFULL):
-            # the quadratic contact rows: per contact the 5 pyramid coefficients (lane c), then per group of
-            # contacts with the same support J' C J on the support's lower triangle, summed in registers
-            for hc0 in range(0, ncw, 32):
-              hc = hc0 + lane
-              k0 = float(0.0)
-              k1 = float(0.0)
-              k2 = float(0.0)
-              k3 = float(0.0)
-              k4 = float(0.0)
-              hm = wp.uint64(0)
-              if hc < ncw:
-                meta = hmeta_in[w, hc]
-                r0 = int(meta[0])
-                nr = int(meta[1])
-                dd0 = float(0.0)
-                dd1 = float(0.0)
-                dd2 = float(0.0)
-                dd3 = float(0.0)
-                if sS(0, r0, 0) == _QUADRATIC:
-                  dd0 = rowval(efc_D_in, w, r0)
-                if nr > 1:
-                  if sS(0, r0 + 1, 0) == _QUADRATIC:
-                    dd1 = rowval(efc_D_in, w, r0 + 1)
-                if nr > 2:
-                  if sS(0, r0 + 2, 0) == _QUADRATIC:
-                    dd2 = rowval(efc_D_in, w, r0 + 2)
-                if nr > 3:
-                  if sS(0, r0 + 3, 0) == _QUADRATIC:
-                    dd3 = rowval(efc_D_in, w, r0 + 3)
-                k0 = dd0 + dd1 + dd2 + dd3
-                k1 = meta[2] * (dd0 - dd1)
-                k2 = meta[2] * meta[2] * (dd0 + dd1)
-                k3 = meta[3] * (dd2 - dd3)
-                k4 = meta[3] * meta[3] * (dd2 + dd3)
-                hm = hmask_in[w, hc]
-              hact = int(k0 != 0.0)
-              hkey = hm
-              if hact == 0:
-                hkey = ~wp.uint64(0) - wp.uint64(lane)  # (inactive lanes: groups of their own)
-              grp = _match_any64(hkey)
-              lead = _ballot(int(hact != 0 and _ffs(grp) == lane))
-              while lead != wp.uint32(0):
-                hgl = _ffs(lead)
-                lead = _clear_low32(lead)
-                gm = _shfl_u(grp, hgl)
-                mk = _mk64(_shfl_u(_lo32(hm), hgl), _shfl_u(_hi32(hm), hgl))
-                nsup = _popc64(mk)
-                npairs = nsup * (nsup + 1) // 2
-                hv = vecp()
-                hpa = vecpi()
-                hpb = vecpi()
-                for jj in range(wp.static(HPAIRS)):
-                  pq = lane + 32 * jj
-                  pa = int((wp.sqrt(float(8 * pq + 1)) - 1.0) * 0.5)
-                  if (pa + 1) * (pa + 2) // 2 <= pq:
-                    pa += 1
-                  hpa[jj] = pa
-                  hpb[jj] = pq - pa * (pa + 1) // 2
-                while gm != wp.uint32(0):
-                  ci = _ffs(gm)
-                  gm = _clear_low32(gm)
-                  q0 = _shfl_f(k0, ci)
-                  q1 = _shfl_f(k1, ci)
-                  q2 = _shfl_f(k2, ci)
-                  q3 = _shfl_f(k3, ci)
-                  q4 = _shfl_f(k4, ci)
-                  jb = 3 * (hc0 + ci) * HK
-                  for jj in range(wp.static(HPAIRS)):
-                    if lane + 32 * jj < npairs:
-                      pa = hpa[jj]
-                      pb = hpb[jj]
-                      jnb = ldhj(hJ_in, w, jb + pb)
-                      j1b = ldhj(hJ_in, w, jb + HK + pb)
-                      j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
-                      hv[jj] = hv[jj] + (
-                        ldhj(hJ_in, w, jb + pa) * (q0 * jnb + q1 * j1b + q3 * j2b)
-                        + ldhj(hJ_in, w, jb + HK + pa) * (q1 * jnb + q2 * j1b)
-                        + ldhj(hJ_in, w, jb + 2 * HK + pa) * (q3 * jnb + q4 * j2b)
-                      )
-                for jj in range(wp.static(HPAIRS)):
-                  if lane + 32 * jj < npairs:
-                    he = tri(_nth_bit64(mk, hpa[jj]), _nth_bit64(mk, hpb[jj]))
-                    sL(1, he, sL(0, he, 0.0) + hv[jj])
-                _syncwarp()
-
-          t0 = mark(prof_out, w, lane, 2, t0)
-          # Cholesky (in place, packed lower triangle) with the forward substitution L y = grad fused
-          # in. Lane r keeps row r < NH in a register window (win[m] = A[r][k + m] at step k, shifted
-          # so indices stay static); step k broadcasts column k of L and y_k through a double-buffered
-          # shared buffer read as float4. The tail rows NH.. are replicated on all lanes.
-          fs = factor_solve(lane, nh)
-          x0 = fs[0]
-          x1 = fs[1]
-          id0 = fs[2]
-          id1 = fs[3]
-        t0 = mark(prof_out, w, lane, 3, t0)
-      else:
-        # unchanged quadratic set: reuse the factor
-        if wp.static("reuse" not in STUB):
-          if i0 < NV:
-            x0 = sV(0, V_GRAD + i0, 0.0)
-          if i1 < NV:
-            x1 = sV(0, V_GRAD + i1, 0.0)
-          for k in range(nv):
-            xk = float(0.0)
-            if k < 32:
-              xk = _shfl_f(x0 * id0, k)
-            else:
-              xk = _shfl_f(x1 * id1, k - 32)
-            if i0 > k and i0 < NV:
-              x0 -= sL(0, tri(i0, k), 0.0) * xk
-            if i1 > k and i1 < NV:
-              x1 -= sL(0, tri(i1, k), 0.0) * xk
-            if i0 == k:
-              x0 = xk
-            if i1 == k:
-              x1 = xk
-          for kk in range(nv):
-            kb = nv - 1 - kk
-            xk = float(0.0)
-            if kb < 32:
-              xk = _shfl_f(x0 * id0, kb)
-            else:
-              xk = _shfl_f(x1 * id1, kb - 32)
-            if i0 < kb:
-              x0 -= sL(0, tri(kb, i0), 0.0) * xk
-            if i1 < kb:
-              x1 -= sL(0, tri(kb, i1), 0.0) * xk
-            if i0 == kb:
-              x0 = xk
-            if i1 == kb:
-              x1 = xk
-      dec = float(0.0)
-      sn = float(0.0)
-      if i0 < NV:
-        sV(1, V_P + i0, -x0)
-        dec += sV(0, V_GRAD + i0, 0.0) * x0
-        sn += x0 * x0
-      if i1 < NV:
-        sV(1, V_P + i1, -x1)
-        dec += sV(0, V_GRAD + i1, 0.0) * x1
-        sn += x1 * x1
-      decrement = _warp_sum(dec)
-      snorm = wp.sqrt(_warp_sum(sn))
-      if first == 0:
-        if _uni(int(scale * 0.5 * decrement < tol)) != 0:
-          break
-      first = 0
+          if wp.static(COMPACT_JV) and (crow >> t) & 1:
+            rx = xset(rx, t, lane, sR(0, NJ + r, 0.0) - rowval(efc_aref_in, w, r))
+          elif wp.static(HLEAN) and sMap(0, r, 0) >= 0:
+            rx = xset(rx, t, lane, sR(0, O_JV + r, 0.0) - rowval(efc_aref_in, w, r))
+          else:
+            adr = row_adr(efc_J_rowadr_in, w, r)
+            rx = xset(
+              rx,
+              t,
+              lane,
+              row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_QACC) - rowval(efc_aref_in, w, r),
+            )
       _syncwarp()
 
-      t0 = mark(prof_out, w, lane, 4, t0)
-      # line search setup: M p, J p, and the rows for the rolled evaluation loops
-      rj = rowf()
-      for _rep_ss in range(wp.static(REP_LSSETUP)):
-        lg1 = float(0.0)
-        lg2 = float(0.0)
+      t0 = mark(prof_out, w, lane, 0, t0)
+      niter = int(0)
+      first = int(1)
+      id0 = float(1.0)  # reciprocal factor diagonals on the owner lanes (dof k on lane k % 32)
+      id1 = float(1.0)
+      improvement = float(0.0)
+      alpha = float(1.0)
+      for it in range(opt_iterations + 1):
+        # forces and states at the current point, J' f, and whether the quadratic set changed
         for i in range(lane, NV, 32):
-          mp = float(0.0)
-          for j in range(nv):
-            mp += mget(Mg, w, trim(i, j)) * sV(0, V_P + j, 0.0)
-          sV(1, V_MP + i, mp)
-          p = sV(0, V_P + i, 0.0)
-          lg1 += p * (sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0))
-          lg2 += 0.5 * p * mp
-        if wp.static(COMPACT_JV):
-          contact_jv(lane, ncw, nefc, V_P, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in, cmask_in)
-          _syncwarp()
-        if wp.static(HLEAN):
-          hand_jv(lane, w, ncw, V_P, hmeta_in, hmask_in, hJ_in)
+          sV(1, V_JTF + i, 0.0)
+        _syncwarp()
+        rdel = rowi()  # +1 entered / -1 left the quadratic set
+        rf = rowf()  # forces
+        chg = int(0)
         for t in range(wp.static(RT)):
           r = lane + 32 * t
           if r < nefc:
-            jv = float(0.0)
-            if wp.static(COMPACT_JV) and (crow >> t) & 1:
-              jv = sR(0, NJ + r, 0.0)
-            elif wp.static(HLEAN) and sMap(0, r, 0) >= 0:
-              jv = sR(0, O_JV + r, 0.0)
-            else:
-              adr = row_adr(efc_J_rowadr_in, w, r)
-              for _rv in range(wp.static(REP_JV)):
-                jv += row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_P)
-              jv = jv * wp.static(1.0 / REP_JV)
-            rj[t] = jv
-            if r < ne:  # equality rows: always quadratic, part of the Gauss term
-              jvD = jv * rowval(efc_D_in, w, r)
-              lg1 += jvD * xget(rx, t, lane)
-              lg2 += 0.5 * jv * jvD
-            elif wp.static(not _LS_EXACT):  # (the exact search keeps its rows in registers)
-              if wp.static(not RSH_LS):
-                sR(1, r, xget(rx, t, lane))
-              sR(1, O_JV + r, jv)
-              sR(1, O_D + r, rowval(efc_D_in, w, r))
-      gtol = wp.max(tol * ls_tol * snorm / scale, 1.0e-6)
-      _syncwarp()
+            kind = row_kind(r, ne, nf)
+            pc = row_piece(xget(rx, t, lane), rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), kind)
+            state = int(pc[0])
+            if state == _QUADRATIC and sget(rs, t, lane) != _QUADRATIC:
+              rdel[t] = 1
+              chg = 1
+            elif state != _QUADRATIC and sget(rs, t, lane) == _QUADRATIC:
+              rdel[t] = -1
+              chg = 1
+            rs = sset(rs, t, lane, state)
+            force = -pc[1]
+            rf[t] = force
+            if wp.static(CJTF or HAND):
+              sR(1, O_JV + r, force)
+            if (crow >> t) & 1:
+              sR(1, NJ + r, force)
+            elif wp.static("scatter" not in STUB and not _JTF_SEQ):
+              if force != 0.0:
+                # staggered start: rows share leading columns (e.g. a floating base)
+                nnz = row_nnz(efc_J_rownnz_in, w, r)
+                adr = row_adr(efc_J_rowadr_in, w, r)
+                for _rj in range(wp.static(REP_JTF)):
+                  k = lane % wp.max(nnz, 1)
+                  for _kq in range(nnz):
+                    sV(
+                      2,
+                      V_JTF + row_col(adr, efc_J_colind_in, w, k),
+                      row_val(adr, efc_J_in, w, r, k) * force * wp.static(1.0 / REP_JTF),
+                    )
+                    k += 1
+                    if k == nnz:
+                      k = 0
+        if wp.static(_JTF_SEQ and "scatter" not in STUB):
+          for t in range(wp.static(RT)):
+            if 32 * t < nefc:
+              r_own = lane + 32 * t
+              skip = int(0)
+              if wp.static(HLEAN):
+                if r_own < nefc:
+                  skip = int(sMap(0, r_own, 0) >= 0)
+              elif wp.static(CJTF or HAND):
+                if ncw > 0 and r_own < nefc:
+                  ty = rowint(efc_type_in, w, r_own)
+                  skip = int(ty == T_PYR or ty == T_FRL)
+              bits = _ballot(int(r_own < nefc and rf[t] != 0.0 and ((crow >> t) & 1) == 0 and skip == 0))
+              while bits != wp.uint32(0):
+                src = _ffs(bits)
+                bits = _clear_low32(bits)
+                f = _shfl_f(rf[t], src)
+                r = src + 32 * t
+                nnz = row_nnz(efc_J_rownnz_in, w, r)
+                adr = row_adr(efc_J_rowadr_in, w, r)
+                for k in range(lane, nnz, 32):
+                  jc = V_JTF + row_col(adr, efc_J_colind_in, w, k)
+                  sV(1, jc, sV(0, jc, 0.0) + row_val(adr, efc_J_in, w, r, k) * f)
+                _syncwarp()
+        if wp.static(HAND):
+          if ncw > 0:
+            # contact J' f gathered per dof (lane i: dofs i, i + 32) over the supports: lane c of a block of
+            # 32 contacts forms contact c's frame forces, shuffled to all lanes with its support mask
+            _syncwarp()
+            acc0 = float(0.0)
+            acc1 = float(0.0)
+            for c0 in range(0, ncw, 32):
+              hc = c0 + lane
+              glo = wp.uint32(0)
+              ghi = wp.uint32(0)
+              g0 = float(0.0)
+              g1 = float(0.0)
+              g2 = float(0.0)
+              if hc < ncw:
+                meta = hmeta_in[w, hc]
+                hr0 = int(meta[0])
+                hnr = int(meta[1])
+                f0 = sR(0, O_JV + hr0, 0.0)
+                f1 = float(0.0)
+                f2 = float(0.0)
+                f3 = float(0.0)
+                if hnr > 1:
+                  f1 = sR(0, O_JV + hr0 + 1, 0.0)
+                if hnr > 2:
+                  f2 = sR(0, O_JV + hr0 + 2, 0.0)
+                if hnr > 3:
+                  f3 = sR(0, O_JV + hr0 + 3, 0.0)
+                g0 = f0 + f1 + f2 + f3
+                g1 = meta[2] * (f0 - f1)
+                g2 = meta[3] * (f2 - f3)
+                hm = hmask_in[w, hc]
+                glo = _lo32(hm)
+                ghi = _hi32(hm)
+              nblk = wp.min(32, ncw - c0)
+              for i in range(nblk):
+                lo = _shfl_u(glo, i)
+                hf0 = _shfl_f(g0, i)
+                hf1 = _shfl_f(g1, i)
+                hf2 = _shfl_f(g2, i)
+                if (lo >> wp.uint32(lane)) & wp.uint32(1):
+                  kk = _rank_below(lo, lane)
+                  jb = (c0 + i) * 3 * HK + kk
+                  acc0 += hf0 * ldhj(hJ_in, w, jb) + hf1 * ldhj(hJ_in, w, jb + HK) + hf2 * ldhj(hJ_in, w, jb + 2 * HK)
+              if wp.static(NV > 32):
+                hb = _ballot(int(ghi != wp.uint32(0)))
+                while hb != wp.uint32(0):
+                  i = _ffs(hb)
+                  hb = _clear_low32(hb)
+                  lo = _shfl_u(glo, i)
+                  hi = _shfl_u(ghi, i)
+                  hf0 = _shfl_f(g0, i)
+                  hf1 = _shfl_f(g1, i)
+                  hf2 = _shfl_f(g2, i)
+                  if (hi >> wp.uint32(lane)) & wp.uint32(1):
+                    kk = _popc(lo) + _rank_below(hi, lane)
+                    jb = (c0 + i) * 3 * HK + kk
+                    acc1 += hf0 * ldhj(hJ_in, w, jb) + hf1 * ldhj(hJ_in, w, jb + HK) + hf2 * ldhj(hJ_in, w, jb + 2 * HK)
+            if lane < NV:
+              sV(1, V_JTF + lane, sV(0, V_JTF + lane, 0.0) + acc0)
+            if lane + 32 < NV:
+              sV(1, V_JTF + lane + 32, sV(0, V_JTF + lane + 32, 0.0) + acc1)
+            _syncwarp()
+        if wp.static(CJTF):
+          if ncw > 0:
+            _syncwarp()
+            for cc in range(ncw):
+              cid = sCi(0, cc, 0)
+              r0 = contact_efc_address_in[cid, 0]
+              nr = wp.min(4, nefc - r0)
+              f0 = sR(0, O_JV + r0, 0.0)
+              ft0 = f0
+              ft1 = float(0.0)
+              ft2 = float(0.0)
+              if contact_dim_in[cid] > 1:
+                f1 = float(0.0)
+                f2 = float(0.0)
+                f3 = float(0.0)
+                if nr > 1:
+                  f1 = sR(0, O_JV + r0 + 1, 0.0)
+                if nr > 2:
+                  f2 = sR(0, O_JV + r0 + 2, 0.0)
+                if nr > 3:
+                  f3 = sR(0, O_JV + r0 + 3, 0.0)
+                ft0 = f0 + f1 + f2 + f3
+                ft1 = contact_friction_in[cid, 0] * (f0 - f1)
+                ft2 = contact_friction_in[cid, 1] * (f2 - f3)
+              nsup = _popc64(cmask_in[cid])
+              for k in range(lane, nsup, 32):
+                jc = V_JTF + cdof_in[cid, k]
+                g = ft0 * cJ_in[cid, 0, k] + ft1 * cJ_in[cid, 1, k] + ft2 * cJ_in[cid, 2, k]
+                sV(1, jc, sV(0, jc, 0.0) + g)
+              _syncwarp()
+        changed = _warp_any(chg)
+        _syncwarp()
+        if wp.static(COMPACT):
+          if ncw > 0:
+            # contact forces per frame direction, then J' f gathered per dof over the supports
+            for cc in range(lane, ncw, 32):
+              info = contact_rows(cc, nefc, contact_efc_address_in, contact_dim_in, contact_friction_in)
+              cid = int(info[0])
+              r0 = int(info[1])
+              nr = int(info[2])
+              f0 = sR(0, NJ + r0, 0.0)
+              f1 = float(0.0)
+              f2 = float(0.0)
+              f3 = float(0.0)
+              if nr > 1:
+                f1 = sR(0, NJ + r0 + 1, 0.0)
+              if nr > 2:
+                f2 = sR(0, NJ + r0 + 2, 0.0)
+              if nr > 3:
+                f3 = sR(0, NJ + r0 + 3, 0.0)
+              ft1 = float(0.0)
+              ft2 = float(0.0)
+              if info[3] > 1.0:
+                ft1 = contact_friction_in[cid, 0] * (f0 - f1)
+                ft2 = contact_friction_in[cid, 1] * (f2 - f3)
+              sR(1, 2 * NJ + 3 * cc, f0 + f1 + f2 + f3)
+              sR(1, 2 * NJ + 3 * cc + 1, ft1)
+              sR(1, 2 * NJ + 3 * cc + 2, ft2)
+            _syncwarp()
+            for i in range(lane, NV, 32):
+              jtf_c = float(0.0)
+              for cc in range(ncw):
+                cid = sCi(0, cc, 0)
+                k = _bit_rank(cmask_in[cid], i)
+                if k >= 0:
+                  jtf_c += sR(0, 2 * NJ + 3 * cc, 0.0) * cJ_in[cid, 0, k]
+                  ft1 = sR(0, 2 * NJ + 3 * cc + 1, 0.0)
+                  ft2 = sR(0, 2 * NJ + 3 * cc + 2, 0.0)
+                  if ft1 != 0.0 or ft2 != 0.0:
+                    jtf_c += ft1 * cJ_in[cid, 1, k] + ft2 * cJ_in[cid, 2, k]
+              sV(1, V_JTF + i, sV(0, V_JTF + i, 0.0) + jtf_c)
+            _syncwarp()
 
-      t0 = mark(prof_out, w, lane, 5, t0)
-      # MuJoCo Warp's line search (_linesearch_iterative_kernel, pyramidal cones), with the block
-      # reductions as warp sums over the rows
-      alpha_ls = float(0.0)
-      impr_ls = float(0.0)
-      for _rep_ls in range(wp.static(REP_LS)):
-        fl_w = _fl_view(efc_frictionloss_in, w)
-        lp0 = wp.vec3(0.0)
-        for r in range(ne + lane, nefc, 32):
-          lp0 += ev_zero(r, ne, nf, sR(0, O_D + r, 0.0), fl_w, ls_jaref(r), sR(0, O_JV + r, 0.0))
-        qg = wp.vec3(0.0, _warp_sum(lg1), _warp_sum(lg2))
-        p0s = _warp_sum3(lp0)
-        p0 = wp.vec3(qg[0], qg[1], 2.0 * qg[2]) + p0s
-        p0_delta = wp.vec3(0.0, p0[1], p0[2])
-        q1_abs = wp.sqrt(2.0 * wp.max(p0s[0], 0.0) * wp.max(p0s[2], 0.0)) + wp.abs(qg[1])
-        gtol_accept = wp.max(gtol, NOISE_EPS * q1_abs)
-        ls_converged = _uni(int(wp.abs(p0[1]) < NOISE_EPS * q1_abs)) != 0
-        lo_alpha_in = -smath.safe_div(p0[1], p0[2])
-        lo_in = wp.vec3(0.0)
-        if not ls_converged:
-          l1 = wp.vec3(0.0)
-          for r in range(ne + lane, nefc, 32):
-            l1 += ev_one(r, lo_alpha_in, ne, nf, sR(0, O_D + r, 0.0), fl_w, ls_jaref(r), sR(0, O_JV + r, 0.0))
-          lo_in = ev_quad(qg, lo_alpha_in) + _warp_sum3(l1)
-          if _uni(int(wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0)) != 0:
-            ls_converged = True
-            alpha_ls = lo_alpha_in
-            impr_ls = -lo_in[0]
-        if not ls_converged:
-          lo_less = lo_in[1] < p0[1]
-          blo = wp.where(lo_less, lo_in, p0_delta)
-          blo_alpha = wp.where(lo_less, lo_alpha_in, 0.0)
-          bhi = wp.where(lo_less, p0_delta, lo_in)
-          bhi_alpha = wp.where(lo_less, 0.0, lo_alpha_in)
-          for _ls in range(opt_ls_iterations):
-            lo_next_alpha = blo_alpha - smath.safe_div(blo[1], blo[2])
-            hi_next_alpha = bhi_alpha - smath.safe_div(bhi[1], bhi[2])
-            mid_alpha = 0.5 * (blo_alpha + bhi_alpha)
-            a_lo = wp.vec3(0.0)
-            a_hi = wp.vec3(0.0)
-            a_mid = wp.vec3(0.0)
-            for r in range(ne + lane, nefc, 32):
-              r_lo, r_hi, r_mid = ev_three(
-                r,
-                lo_next_alpha,
-                hi_next_alpha,
-                mid_alpha,
-                ne,
-                nf,
-                sR(0, O_D + r, 0.0),
-                fl_w,
-                ls_jaref(r),
-                sR(0, O_JV + r, 0.0),
-              )
-              a_lo += r_lo
-              a_hi += r_hi
-              a_mid += r_mid
-            g_lo, g_hi, g_mid = ev_quad3(qg, lo_next_alpha, hi_next_alpha, mid_alpha)
-            sums = _warp_sum333(a_lo, a_hi, a_mid)
-            lo_next = g_lo + sums[0]
-            hi_next = g_hi + sums[1]
-            mid = g_mid + sums[2]
-            conv_lo = wp.abs(lo_next[1]) < gtol_accept and lo_next[0] < 0.0
-            conv_hi = wp.abs(hi_next[1]) < gtol_accept and hi_next[0] < 0.0
-            conv_mid = wp.abs(mid[1]) < gtol_accept and mid[0] < 0.0
-            converged = _uni(int(conv_lo or conv_hi or conv_mid)) != 0
-            swap_lo = False
-            swap_hi = False
-            if converged:
-              conv_pt = wp.vec3(types.MJ_MAXVAL, 0.0, 0.0)
-              conv_alpha = float(0.0)
-              if conv_lo and lo_next[0] < conv_pt[0]:
-                conv_pt = lo_next
-                conv_alpha = lo_next_alpha
-              if conv_hi and hi_next[0] < conv_pt[0]:
-                conv_pt = hi_next
-                conv_alpha = hi_next_alpha
-              if conv_mid and mid[0] < conv_pt[0]:
-                conv_pt = mid
-                conv_alpha = mid_alpha
-              blo = conv_pt
-              blo_alpha = conv_alpha
-              bhi = conv_pt
-              bhi_alpha = conv_alpha
-            else:
-              s1 = in_bracket(blo, lo_next)
-              blo = wp.where(s1, lo_next, blo)
-              blo_alpha = wp.where(s1, lo_next_alpha, blo_alpha)
-              s2 = in_bracket(blo, mid)
-              blo = wp.where(s2, mid, blo)
-              blo_alpha = wp.where(s2, mid_alpha, blo_alpha)
-              s3 = in_bracket(blo, hi_next)
-              blo = wp.where(s3, hi_next, blo)
-              blo_alpha = wp.where(s3, hi_next_alpha, blo_alpha)
-              swap_lo = s1 or s2 or s3
-              h1 = in_bracket(bhi, hi_next) or (bhi[1] < 0.0 and hi_next[1] > 0.0)
-              bhi = wp.where(h1, hi_next, bhi)
-              bhi_alpha = wp.where(h1, hi_next_alpha, bhi_alpha)
-              h2 = in_bracket(bhi, mid)
-              bhi = wp.where(h2, mid, bhi)
-              bhi_alpha = wp.where(h2, mid_alpha, bhi_alpha)
-              h3 = in_bracket(bhi, lo_next)
-              bhi = wp.where(h3, lo_next, bhi)
-              bhi_alpha = wp.where(h3, lo_next_alpha, bhi_alpha)
-              swap_hi = h1 or h2 or h3
-            ls_done = (
-              converged
-              or (not swap_lo and not swap_hi)
-              or (blo[0] < 0.0 and blo[1] < 0.0 and blo[1] > -gtol)
-              or (bhi[0] < 0.0 and bhi[1] > 0.0 and bhi[1] < gtol)
-            )
-            improved = blo[0] < 0.0 or bhi[0] < 0.0
-            lo_better = blo[0] < bhi[0]
-            alpha_ls = wp.where(improved, wp.where(lo_better, blo_alpha, bhi_alpha), alpha_ls)
-            impr_ls = wp.where(improved, -wp.where(lo_better, blo[0], bhi[0]), impr_ls)
-            if _uni(int(ls_done)) != 0:
-              break
+        # gradient = Ma - qfrc_smooth - J' f
+        gd = float(0.0)
+        for i in range(lane, NV, 32):
+          g = sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0) - sV(0, V_JTF + i, 0.0)
+          sV(1, V_GRAD + i, g)
+          gd += g * g
+        grad_dot = _warp_sum(gd)
 
-      for _rep_lx in range(wp.static(REP_LS_EXACT)):
-        # NablaEngine's exact line search: 1-D Newton with bisection fallback on the bracket, stopping when a
-        # Newton step kept every row on its piece (then it is the exact minimizer)
-        qa1 = _warp_sum(lg1)  # cost(alpha) - cost(0) = qa1 alpha + qa2 alpha^2 + rows (r >= ne)
-        qa2 = _warp_sum(lg2)
+        if opt_iterations == 0:
+          break
+        if first == 0:
+          niter += 1
+          if _uni(int(alpha == 0.0)) != 0:
+            break
+          if _uni(int(improvement > 0.0 and scale * improvement < tol)) != 0:
+            break
+          if _uni(int(scale * wp.sqrt(grad_dot) < tol)) != 0:
+            break
+          if niter >= opt_iterations:
+            break
+
+        t0 = mark(prof_out, w, lane, 1, t0)
+        x0 = float(0.0)
+        x1 = float(0.0)
+        if _uni(int(changed != 0 or first != 0)) != 0:
+          if wp.static(PROF):
+            if lane == 0:
+              prof_out[w, _P_FACTORS] = prof_out[w, _P_FACTORS] + wp.int64(1)
+          # C += the rows that entered (+) / left (-) the quadratic set, staged in chunks of CH as
+          # dense rows scaled by sqrt(D) in the (free) factor buffer; lane l owns the 4 x 4 tiles
+          # l + 32 b of the lower triangle and accumulates them in registers during the assembly.
+          if wp.static("assembly" not in STUB and HASM):
+            # contact rows: curvature changes (+-D) to O_D, the contacts with one get J' dC J on their
+            # support's lower triangle; they leave the dense staging below
+            for t in range(wp.static(RT)):
+              r = lane + 32 * t
+              if r < nefc:
+                if sMap(0, r, 0) >= 0:
+                  sR(1, O_D + r, float(rdel[t]) * rowval(efc_D_in, w, r))
+                  rdel[t] = 0
+            _syncwarp()
+            for hc0 in range(0, ncw, 32):
+              hc = hc0 + lane
+              hch = int(0)
+              if hc < ncw:
+                meta = hmeta_in[w, hc]
+                for i in range(int(meta[1])):
+                  if sR(0, O_D + int(meta[0]) + i, 0.0) != 0.0:
+                    hch = 1
+              hbits = _ballot(hch)
+              while hbits != wp.uint32(0):
+                ci = hc0 + _ffs(hbits)
+                hbits = _clear_low32(hbits)
+                meta = hmeta_in[w, ci]
+                r0 = int(meta[0])
+                nr = int(meta[1])
+                d0 = sR(0, O_D + r0, 0.0)
+                d1 = float(0.0)
+                d2 = float(0.0)
+                d3 = float(0.0)
+                if nr > 1:
+                  d1 = sR(0, O_D + r0 + 1, 0.0)
+                if nr > 2:
+                  d2 = sR(0, O_D + r0 + 2, 0.0)
+                if nr > 3:
+                  d3 = sR(0, O_D + r0 + 3, 0.0)
+                k0 = d0 + d1 + d2 + d3
+                k1 = meta[2] * (d0 - d1)
+                k2 = meta[2] * meta[2] * (d0 + d1)
+                k3 = meta[3] * (d2 - d3)
+                k4 = meta[3] * meta[3] * (d2 + d3)
+                mk = hmask_in[w, ci]
+                nsup = _popc64(mk)
+                jb = 3 * ci * HK
+                for pq in range(lane, nsup * (nsup + 1) // 2, 32):
+                  pa = int((wp.sqrt(float(8 * pq + 1)) - 1.0) * 0.5)
+                  if (pa + 1) * (pa + 2) // 2 <= pq:
+                    pa += 1
+                  pb = pq - pa * (pa + 1) // 2
+                  jnb = ldhj(hJ_in, w, jb + pb)
+                  j1b = ldhj(hJ_in, w, jb + HK + pb)
+                  j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
+                  hv = (
+                    ldhj(hJ_in, w, jb + pa) * (k0 * jnb + k1 * j1b + k3 * j2b)
+                    + ldhj(hJ_in, w, jb + HK + pa) * (k1 * jnb + k2 * j1b)
+                    + ldhj(hJ_in, w, jb + 2 * HK + pa) * (k3 * jnb + k4 * j2b)
+                  )
+                  he = tri(_nth_bit64(mk, pa), _nth_bit64(mk, pb))
+                  cset(Cg, w, he, cget(Cg, w, he) + hv)
+                _syncwarp()
+          if wp.static(HFULL):
+            for t in range(wp.static(RT)):
+              if lane + 32 * t < nefc:
+                if sMap(0, lane + 32 * t, 0) >= 0:
+                  rdel[t] = 0
+          if wp.static("assembly" not in STUB):
+            acc = veca()
+            for t in range(wp.static(RT)):
+              if 32 * t < nefc:
+                mask = _ballot(rdel[t])
+                nq = _uni_int(_popc(mask), 6)
+                for c0 in range(0, nq, CH):
+                  nc = wp.min(CH, nq - c0)
+                  _syncwarp()
+                  for e in range(lane, nc * NVP, 32):
+                    sL(1, e, 0.0)
+                  _syncwarp()
+                  if rdel[t] != 0:
+                    slot = _rank_below(mask, lane) - c0
+                    if slot >= 0 and slot < nc:
+                      r = lane + 32 * t
+                      sb(1, slot, float(rdel[t]))
+                      adr = row_adr(efc_J_rowadr_in, w, r)
+                      sD = wp.sqrt(rowval(efc_D_in, w, r))
+                      hcs = int(-1)
+                      if wp.static(HLEAN):
+                        hcs = sMap(0, r, 0)
+                      if hcs >= 0:
+                        meta = hmeta_in[w, hcs]
+                        di = r - int(meta[0])
+                        hmu = meta[2]
+                        if di >= 2:
+                          hmu = meta[3]
+                        if di % 2 == 1:
+                          hmu = -hmu
+                        jb0 = 3 * hcs * HK
+                        jba = jb0 + (1 + di // 2) * HK
+                        mk = hmask_in[w, hcs]
+                        for k in range(_popc64(mk)):
+                          sL(1, slot * NVP + _low_bit(mk), sD * (ldhj(hJ_in, w, jb0 + k) + hmu * ldhj(hJ_in, w, jba + k)))
+                          mk = _clear_low(mk)
+                      else:
+                        for _rs in range(wp.static(REP_STAGE)):
+                          for k in range(row_nnz(efc_J_rownnz_in, w, r)):
+                            sL(1, slot * NVP + row_col(adr, efc_J_colind_in, w, k), sD * row_val(adr, efc_J_in, w, r, k))
+                  _syncwarp()
+                  for b in range(wp.static(TPL)):
+                    tile = lane + 32 * b
+                    if tile < NTILE:
+                      ti = int((wp.sqrt(float(8 * tile + 1)) - 1.0) * 0.5)
+                      oi = 4 * ti
+                      oj = 4 * (tile - ti * (ti + 1) // 2)
+                      for qr in range(nc):
+                        sg = sb(0, qr, 0.0)
+                        a0 = sg * sL(0, qr * NVP + oi, 0.0)
+                        a1 = sg * sL(0, qr * NVP + oi + 1, 0.0)
+                        a2 = sg * sL(0, qr * NVP + oi + 2, 0.0)
+                        a3 = sg * sL(0, qr * NVP + oi + 3, 0.0)
+                        for jj in range(4):
+                          bj = sL(0, qr * NVP + oj + jj, 0.0)
+                          acc[16 * b + jj] = acc[16 * b + jj] + a0 * bj
+                          acc[16 * b + 4 + jj] = acc[16 * b + 4 + jj] + a1 * bj
+                          acc[16 * b + 8 + jj] = acc[16 * b + 8 + jj] + a2 * bj
+                          acc[16 * b + 12 + jj] = acc[16 * b + 12 + jj] + a3 * bj
+            for b in range(wp.static(TPL)):
+              tile = lane + 32 * b
+              if tile < NTILE:
+                ti = int((wp.sqrt(float(8 * tile + 1)) - 1.0) * 0.5)
+                oi = 4 * ti
+                oj = 4 * (tile - ti * (ti + 1) // 2)
+                for ii in range(4):
+                  for jj in range(4):
+                    i = oi + ii
+                    j = oj + jj
+                    if i < NV and j <= i:
+                      cset(Cg, w, tri(i, j), cget(Cg, w, tri(i, j)) + acc[16 * b + 4 * ii + jj])
+            _syncwarp()
+          for _rep_fac in range(wp.static(REP_FACTOR)):  # (ablation: H rebuilt with the factor)
+            # H = M + C into the factor buffer
+            for e in range(lane, NTRI, 32):
+              sL(1, e, mget(Mg, w, e) + cget(Cg, w, e))
+            _syncwarp()
+            if wp.static(HFULL):
+              # the quadratic contact rows: per contact the 5 pyramid coefficients (lane c), then per group of
+              # contacts with the same support J' C J on the support's lower triangle, summed in registers
+              for hc0 in range(0, ncw, 32):
+                hc = hc0 + lane
+                k0 = float(0.0)
+                k1 = float(0.0)
+                k2 = float(0.0)
+                k3 = float(0.0)
+                k4 = float(0.0)
+                hm = wp.uint64(0)
+                if hc < ncw:
+                  meta = hmeta_in[w, hc]
+                  r0 = int(meta[0])
+                  nr = int(meta[1])
+                  dd0 = float(0.0)
+                  dd1 = float(0.0)
+                  dd2 = float(0.0)
+                  dd3 = float(0.0)
+                  if sS(0, r0, 0) == _QUADRATIC:
+                    dd0 = rowval(efc_D_in, w, r0)
+                  if nr > 1:
+                    if sS(0, r0 + 1, 0) == _QUADRATIC:
+                      dd1 = rowval(efc_D_in, w, r0 + 1)
+                  if nr > 2:
+                    if sS(0, r0 + 2, 0) == _QUADRATIC:
+                      dd2 = rowval(efc_D_in, w, r0 + 2)
+                  if nr > 3:
+                    if sS(0, r0 + 3, 0) == _QUADRATIC:
+                      dd3 = rowval(efc_D_in, w, r0 + 3)
+                  k0 = dd0 + dd1 + dd2 + dd3
+                  k1 = meta[2] * (dd0 - dd1)
+                  k2 = meta[2] * meta[2] * (dd0 + dd1)
+                  k3 = meta[3] * (dd2 - dd3)
+                  k4 = meta[3] * meta[3] * (dd2 + dd3)
+                  hm = hmask_in[w, hc]
+                hact = int(k0 != 0.0)
+                hkey = hm
+                if hact == 0:
+                  hkey = ~wp.uint64(0) - wp.uint64(lane)  # (inactive lanes: groups of their own)
+                grp = _match_any64(hkey)
+                lead = _ballot(int(hact != 0 and _ffs(grp) == lane))
+                while lead != wp.uint32(0):
+                  hgl = _ffs(lead)
+                  lead = _clear_low32(lead)
+                  gm = _shfl_u(grp, hgl)
+                  mk = _mk64(_shfl_u(_lo32(hm), hgl), _shfl_u(_hi32(hm), hgl))
+                  nsup = _popc64(mk)
+                  npairs = nsup * (nsup + 1) // 2
+                  hv = vecp()
+                  hpa = vecpi()
+                  hpb = vecpi()
+                  for jj in range(wp.static(HPAIRS)):
+                    pq = lane + 32 * jj
+                    pa = int((wp.sqrt(float(8 * pq + 1)) - 1.0) * 0.5)
+                    if (pa + 1) * (pa + 2) // 2 <= pq:
+                      pa += 1
+                    hpa[jj] = pa
+                    hpb[jj] = pq - pa * (pa + 1) // 2
+                  while gm != wp.uint32(0):
+                    ci = _ffs(gm)
+                    gm = _clear_low32(gm)
+                    q0 = _shfl_f(k0, ci)
+                    q1 = _shfl_f(k1, ci)
+                    q2 = _shfl_f(k2, ci)
+                    q3 = _shfl_f(k3, ci)
+                    q4 = _shfl_f(k4, ci)
+                    jb = 3 * (hc0 + ci) * HK
+                    for jj in range(wp.static(HPAIRS)):
+                      if lane + 32 * jj < npairs:
+                        pa = hpa[jj]
+                        pb = hpb[jj]
+                        jnb = ldhj(hJ_in, w, jb + pb)
+                        j1b = ldhj(hJ_in, w, jb + HK + pb)
+                        j2b = ldhj(hJ_in, w, jb + 2 * HK + pb)
+                        hv[jj] = hv[jj] + (
+                          ldhj(hJ_in, w, jb + pa) * (q0 * jnb + q1 * j1b + q3 * j2b)
+                          + ldhj(hJ_in, w, jb + HK + pa) * (q1 * jnb + q2 * j1b)
+                          + ldhj(hJ_in, w, jb + 2 * HK + pa) * (q3 * jnb + q4 * j2b)
+                        )
+                  for jj in range(wp.static(HPAIRS)):
+                    if lane + 32 * jj < npairs:
+                      he = tri(_nth_bit64(mk, hpa[jj]), _nth_bit64(mk, hpb[jj]))
+                      sL(1, he, sL(0, he, 0.0) + hv[jj])
+                  _syncwarp()
+
+            t0 = mark(prof_out, w, lane, 2, t0)
+            # Cholesky (in place, packed lower triangle) with the forward substitution L y = grad fused
+            # in. Lane r keeps row r < NH in a register window (win[m] = A[r][k + m] at step k, shifted
+            # so indices stay static); step k broadcasts column k of L and y_k through a double-buffered
+            # shared buffer read as float4. The tail rows NH.. are replicated on all lanes.
+            fs = factor_solve(lane, nh)
+            x0 = fs[0]
+            x1 = fs[1]
+            id0 = fs[2]
+            id1 = fs[3]
+          t0 = mark(prof_out, w, lane, 3, t0)
+        else:
+          # unchanged quadratic set: reuse the factor
+          if wp.static("reuse" not in STUB):
+            if i0 < NV:
+              x0 = sV(0, V_GRAD + i0, 0.0)
+            if i1 < NV:
+              x1 = sV(0, V_GRAD + i1, 0.0)
+            for k in range(nv):
+              xk = float(0.0)
+              if k < 32:
+                xk = _shfl_f(x0 * id0, k)
+              else:
+                xk = _shfl_f(x1 * id1, k - 32)
+              if i0 > k and i0 < NV:
+                x0 -= sL(0, tri(i0, k), 0.0) * xk
+              if i1 > k and i1 < NV:
+                x1 -= sL(0, tri(i1, k), 0.0) * xk
+              if i0 == k:
+                x0 = xk
+              if i1 == k:
+                x1 = xk
+            for kk in range(nv):
+              kb = nv - 1 - kk
+              xk = float(0.0)
+              if kb < 32:
+                xk = _shfl_f(x0 * id0, kb)
+              else:
+                xk = _shfl_f(x1 * id1, kb - 32)
+              if i0 < kb:
+                x0 -= sL(0, tri(kb, i0), 0.0) * xk
+              if i1 < kb:
+                x1 -= sL(0, tri(kb, i1), 0.0) * xk
+              if i0 == kb:
+                x0 = xk
+              if i1 == kb:
+                x1 = xk
+        dec = float(0.0)
+        sn = float(0.0)
+        if i0 < NV:
+          sV(1, V_P + i0, -x0)
+          dec += sV(0, V_GRAD + i0, 0.0) * x0
+          sn += x0 * x0
+        if i1 < NV:
+          sV(1, V_P + i1, -x1)
+          dec += sV(0, V_GRAD + i1, 0.0) * x1
+          sn += x1 * x1
+        decrement = _warp_sum(dec)
+        snorm = wp.sqrt(_warp_sum(sn))
+        if first == 0:
+          if _uni(int(scale * 0.5 * decrement < tol)) != 0:
+            break
+        first = 0
+        _syncwarp()
+
+        t0 = mark(prof_out, w, lane, 4, t0)
+        # line search setup: M p, J p, and the rows for the rolled evaluation loops
+        rj = rowf()
+        for _rep_ss in range(wp.static(REP_LSSETUP)):
+          lg1 = float(0.0)
+          lg2 = float(0.0)
+          for i in range(lane, NV, 32):
+            mp = float(0.0)
+            for j in range(nv):
+              mp += mget(Mg, w, trim(i, j)) * sV(0, V_P + j, 0.0)
+            sV(1, V_MP + i, mp)
+            p = sV(0, V_P + i, 0.0)
+            lg1 += p * (sV(0, V_MA + i, 0.0) - sV(0, V_QSM + i, 0.0))
+            lg2 += 0.5 * p * mp
+          if wp.static(COMPACT_JV):
+            contact_jv(lane, ncw, nefc, V_P, contact_efc_address_in, contact_dim_in, contact_friction_in, cJ_in, cmask_in)
+            _syncwarp()
+          if wp.static(HLEAN):
+            hand_jv(lane, w, ncw, V_P, hmeta_in, hmask_in, hJ_in)
+          for t in range(wp.static(RT)):
+            r = lane + 32 * t
+            if r < nefc:
+              jv = float(0.0)
+              if wp.static(COMPACT_JV) and (crow >> t) & 1:
+                jv = sR(0, NJ + r, 0.0)
+              elif wp.static(HLEAN) and sMap(0, r, 0) >= 0:
+                jv = sR(0, O_JV + r, 0.0)
+              else:
+                adr = row_adr(efc_J_rowadr_in, w, r)
+                for _rv in range(wp.static(REP_JV)):
+                  jv += row_dot(adr, row_nnz(efc_J_rownnz_in, w, r), efc_J_colind_in, efc_J_in, w, r, V_P)
+                jv = jv * wp.static(1.0 / REP_JV)
+              rj[t] = jv
+              if r < ne:  # equality rows: always quadratic, part of the Gauss term
+                jvD = jv * rowval(efc_D_in, w, r)
+                lg1 += jvD * xget(rx, t, lane)
+                lg2 += 0.5 * jv * jvD
+              elif wp.static(not _LS_EXACT):  # (the exact search keeps its rows in registers)
+                if wp.static(not RSH_LS):
+                  sR(1, r, xget(rx, t, lane))
+                sR(1, O_JV + r, jv)
+                sR(1, O_D + r, rowval(efc_D_in, w, r))
+        gtol = wp.max(tol * ls_tol * snorm / scale, 1.0e-6)
+        _syncwarp()
+
+        t0 = mark(prof_out, w, lane, 5, t0)
+        # MuJoCo Warp's line search (_linesearch_iterative_kernel, pyramidal cones), with the block
+        # reductions as warp sums over the rows
         alpha_ls = float(0.0)
-        lo = float(0.0)
-        hi = float(1.0e30)
-        d0 = float(0.0)
-        zprev = int(0)
-        newton = int(0)
-        for k in range(_LS_EXACT_MAX + 1):
-          fd = float(0.0)
-          fdd = float(0.0)
-          z = int(0)
-          for t in range(wp.static(RT)):
-            r = lane + 32 * t
-            if r >= ne and r < nefc:
-              jv = rj[t]
-              lpc = ls_piece(
-                xget(rx, t, lane) + alpha_ls * jv,
-                rowval(efc_D_in, w, r),
-                rowval(efc_frictionloss_in, w, r),
-                row_kind(r, ne, nf),
+        impr_ls = float(0.0)
+        for _rep_ls in range(wp.static(REP_LS)):
+          fl_w = _fl_view(efc_frictionloss_in, w)
+          lp0 = wp.vec3(0.0)
+          for r in range(ne + lane, nefc, 32):
+            lp0 += ev_zero(r, ne, nf, sR(0, O_D + r, 0.0), fl_w, ls_jaref(r), sR(0, O_JV + r, 0.0))
+          qg = wp.vec3(0.0, _warp_sum(lg1), _warp_sum(lg2))
+          p0s = _warp_sum3(lp0)
+          p0 = wp.vec3(qg[0], qg[1], 2.0 * qg[2]) + p0s
+          p0_delta = wp.vec3(0.0, p0[1], p0[2])
+          q1_abs = wp.sqrt(2.0 * wp.max(p0s[0], 0.0) * wp.max(p0s[2], 0.0)) + wp.abs(qg[1])
+          gtol_accept = wp.max(gtol, NOISE_EPS * q1_abs)
+          ls_converged = _uni(int(wp.abs(p0[1]) < NOISE_EPS * q1_abs)) != 0
+          lo_alpha_in = -smath.safe_div(p0[1], p0[2])
+          lo_in = wp.vec3(0.0)
+          if not ls_converged:
+            l1 = wp.vec3(0.0)
+            for r in range(ne + lane, nefc, 32):
+              l1 += ev_one(r, lo_alpha_in, ne, nf, sR(0, O_D + r, 0.0), fl_w, ls_jaref(r), sR(0, O_JV + r, 0.0))
+            lo_in = ev_quad(qg, lo_alpha_in) + _warp_sum3(l1)
+            if _uni(int(wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0)) != 0:
+              ls_converged = True
+              alpha_ls = lo_alpha_in
+              impr_ls = -lo_in[0]
+          if not ls_converged:
+            lo_less = lo_in[1] < p0[1]
+            blo = wp.where(lo_less, lo_in, p0_delta)
+            blo_alpha = wp.where(lo_less, lo_alpha_in, 0.0)
+            bhi = wp.where(lo_less, p0_delta, lo_in)
+            bhi_alpha = wp.where(lo_less, 0.0, lo_alpha_in)
+            for _ls in range(opt_ls_iterations):
+              lo_next_alpha = blo_alpha - smath.safe_div(blo[1], blo[2])
+              hi_next_alpha = bhi_alpha - smath.safe_div(bhi[1], bhi[2])
+              mid_alpha = 0.5 * (blo_alpha + bhi_alpha)
+              a_lo = wp.vec3(0.0)
+              a_hi = wp.vec3(0.0)
+              a_mid = wp.vec3(0.0)
+              for r in range(ne + lane, nefc, 32):
+                r_lo, r_hi, r_mid = ev_three(
+                  r,
+                  lo_next_alpha,
+                  hi_next_alpha,
+                  mid_alpha,
+                  ne,
+                  nf,
+                  sR(0, O_D + r, 0.0),
+                  fl_w,
+                  ls_jaref(r),
+                  sR(0, O_JV + r, 0.0),
+                )
+                a_lo += r_lo
+                a_hi += r_hi
+                a_mid += r_mid
+              g_lo, g_hi, g_mid = ev_quad3(qg, lo_next_alpha, hi_next_alpha, mid_alpha)
+              sums = _warp_sum333(a_lo, a_hi, a_mid)
+              lo_next = g_lo + sums[0]
+              hi_next = g_hi + sums[1]
+              mid = g_mid + sums[2]
+              conv_lo = wp.abs(lo_next[1]) < gtol_accept and lo_next[0] < 0.0
+              conv_hi = wp.abs(hi_next[1]) < gtol_accept and hi_next[0] < 0.0
+              conv_mid = wp.abs(mid[1]) < gtol_accept and mid[0] < 0.0
+              converged = _uni(int(conv_lo or conv_hi or conv_mid)) != 0
+              swap_lo = False
+              swap_hi = False
+              if converged:
+                conv_pt = wp.vec3(types.MJ_MAXVAL, 0.0, 0.0)
+                conv_alpha = float(0.0)
+                if conv_lo and lo_next[0] < conv_pt[0]:
+                  conv_pt = lo_next
+                  conv_alpha = lo_next_alpha
+                if conv_hi and hi_next[0] < conv_pt[0]:
+                  conv_pt = hi_next
+                  conv_alpha = hi_next_alpha
+                if conv_mid and mid[0] < conv_pt[0]:
+                  conv_pt = mid
+                  conv_alpha = mid_alpha
+                blo = conv_pt
+                blo_alpha = conv_alpha
+                bhi = conv_pt
+                bhi_alpha = conv_alpha
+              else:
+                s1 = in_bracket(blo, lo_next)
+                blo = wp.where(s1, lo_next, blo)
+                blo_alpha = wp.where(s1, lo_next_alpha, blo_alpha)
+                s2 = in_bracket(blo, mid)
+                blo = wp.where(s2, mid, blo)
+                blo_alpha = wp.where(s2, mid_alpha, blo_alpha)
+                s3 = in_bracket(blo, hi_next)
+                blo = wp.where(s3, hi_next, blo)
+                blo_alpha = wp.where(s3, hi_next_alpha, blo_alpha)
+                swap_lo = s1 or s2 or s3
+                h1 = in_bracket(bhi, hi_next) or (bhi[1] < 0.0 and hi_next[1] > 0.0)
+                bhi = wp.where(h1, hi_next, bhi)
+                bhi_alpha = wp.where(h1, hi_next_alpha, bhi_alpha)
+                h2 = in_bracket(bhi, mid)
+                bhi = wp.where(h2, mid, bhi)
+                bhi_alpha = wp.where(h2, mid_alpha, bhi_alpha)
+                h3 = in_bracket(bhi, lo_next)
+                bhi = wp.where(h3, lo_next, bhi)
+                bhi_alpha = wp.where(h3, lo_next_alpha, bhi_alpha)
+                swap_hi = h1 or h2 or h3
+              ls_done = (
+                converged
+                or (not swap_lo and not swap_hi)
+                or (blo[0] < 0.0 and blo[1] < 0.0 and blo[1] > -gtol)
+                or (bhi[0] < 0.0 and bhi[1] > 0.0 and bhi[1] < gtol)
               )
-              z = z | (int(lpc[0]) << (2 * t))
-              fd += lpc[1] * jv
-              fdd += lpc[2] * jv * jv
-          if _warp_all(int(newton != 0 and z == zprev)) != 0:
-            break
-          if k == _LS_EXACT_MAX:
-            break
-          lsum = _warp_sum3(wp.vec3(fd, fdd, 0.0))
-          fd = lsum[0] + qa1 + 2.0 * qa2 * alpha_ls
-          fdd = lsum[1] + 2.0 * qa2
-          if k == 0:
-            d0 = fd
-            if d0 >= 0.0:
+              improved = blo[0] < 0.0 or bhi[0] < 0.0
+              lo_better = blo[0] < bhi[0]
+              alpha_ls = wp.where(improved, wp.where(lo_better, blo_alpha, bhi_alpha), alpha_ls)
+              impr_ls = wp.where(improved, -wp.where(lo_better, blo[0], bhi[0]), impr_ls)
+              if _uni(int(ls_done)) != 0:
+                break
+
+        for _rep_lx in range(wp.static(REP_LS_EXACT)):
+          # NablaEngine's exact line search: 1-D Newton with bisection fallback on the bracket, stopping when a
+          # Newton step kept every row on its piece (then it is the exact minimizer)
+          qa1 = _warp_sum(lg1)  # cost(alpha) - cost(0) = qa1 alpha + qa2 alpha^2 + rows (r >= ne)
+          qa2 = _warp_sum(lg2)
+          alpha_ls = float(0.0)
+          lo = float(0.0)
+          hi = float(1.0e30)
+          d0 = float(0.0)
+          zprev = int(0)
+          newton = int(0)
+          for k in range(_LS_EXACT_MAX + 1):
+            fd = float(0.0)
+            fdd = float(0.0)
+            z = int(0)
+            for t in range(wp.static(RT)):
+              r = lane + 32 * t
+              if r >= ne and r < nefc:
+                jv = rj[t]
+                lpc = ls_piece(
+                  xget(rx, t, lane) + alpha_ls * jv,
+                  rowval(efc_D_in, w, r),
+                  rowval(efc_frictionloss_in, w, r),
+                  row_kind(r, ne, nf),
+                )
+                z = z | (int(lpc[0]) << (2 * t))
+                fd += lpc[1] * jv
+                fdd += lpc[2] * jv * jv
+            if _warp_all(int(newton != 0 and z == zprev)) != 0:
               break
-          if wp.abs(fd) <= 1.0e-7 * wp.abs(d0):
-            break
-          if fd < 0.0:
-            lo = alpha_ls
-          else:
-            hi = alpha_ls
-          nx = alpha_ls - fd / wp.max(fdd, types.MJ_MINVAL)
-          newton = int(nx > lo and nx < hi)
-          if newton == 0:
-            if hi < 1.0e29:
-              nx = 0.5 * (lo + hi)
+            if k == _LS_EXACT_MAX:
+              break
+            lsum = _warp_sum3(wp.vec3(fd, fdd, 0.0))
+            fd = lsum[0] + qa1 + 2.0 * qa2 * alpha_ls
+            fdd = lsum[1] + 2.0 * qa2
+            if k == 0:
+              d0 = fd
+              if d0 >= 0.0:
+                break
+            if wp.abs(fd) <= 1.0e-7 * wp.abs(d0):
+              break
+            if fd < 0.0:
+              lo = alpha_ls
             else:
-              nx = 2.0 * wp.max(alpha_ls, 1.0e-6)
-          zprev = z
-          alpha_ls = nx
-        # the cost decrease of the step (MuJoCo Warp's improvement)
-        dc = float(0.0)
-        if alpha_ls > 0.0:
-          for t in range(wp.static(RT)):
-            r = lane + 32 * t
-            if r >= ne and r < nefc:
-              Dr = rowval(efc_D_in, w, r)
-              fr = rowval(efc_frictionloss_in, w, r)
-              kr = row_kind(r, ne, nf)
-              dc += ls_cost(xget(rx, t, lane) + alpha_ls * rj[t], Dr, fr, kr) - ls_cost(xget(rx, t, lane), Dr, fr, kr)
-          impr_ls = -(_warp_sum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls)
+              hi = alpha_ls
+            nx = alpha_ls - fd / wp.max(fdd, types.MJ_MINVAL)
+            newton = int(nx > lo and nx < hi)
+            if newton == 0:
+              if hi < 1.0e29:
+                nx = 0.5 * (lo + hi)
+              else:
+                nx = 2.0 * wp.max(alpha_ls, 1.0e-6)
+            zprev = z
+            alpha_ls = nx
+          # the cost decrease of the step (MuJoCo Warp's improvement)
+          dc = float(0.0)
+          if alpha_ls > 0.0:
+            for t in range(wp.static(RT)):
+              r = lane + 32 * t
+              if r >= ne and r < nefc:
+                Dr = rowval(efc_D_in, w, r)
+                fr = rowval(efc_frictionloss_in, w, r)
+                kr = row_kind(r, ne, nf)
+                dc += ls_cost(xget(rx, t, lane) + alpha_ls * rj[t], Dr, fr, kr) - ls_cost(xget(rx, t, lane), Dr, fr, kr)
+            impr_ls = -(_warp_sum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls)
 
-      t0 = mark(prof_out, w, lane, 6, t0)
-      improvement = impr_ls
-      alpha = alpha_ls
-      if improvement <= 0.0:
-        alpha = 0.0
-        improvement = 0.0
+        t0 = mark(prof_out, w, lane, 6, t0)
+        improvement = impr_ls
+        alpha = alpha_ls
+        if improvement <= 0.0:
+          alpha = 0.0
+          improvement = 0.0
+        for i in range(lane, NV, 32):
+          sV(1, V_QACC + i, sV(0, V_QACC + i, 0.0) + alpha * sV(0, V_P + i, 0.0))
+          sV(1, V_MA + i, sV(0, V_MA + i, 0.0) + alpha * sV(0, V_MP + i, 0.0))
+        for t in range(wp.static(RT)):
+          rx = xset(rx, t, lane, xget(rx, t, lane) + alpha * rj[t])
+        _syncwarp()
+        t0 = mark(prof_out, w, lane, 7, t0)
+
+      # outputs
       for i in range(lane, NV, 32):
-        sV(1, V_QACC + i, sV(0, V_QACC + i, 0.0) + alpha * sV(0, V_P + i, 0.0))
-        sV(1, V_MA + i, sV(0, V_MA + i, 0.0) + alpha * sV(0, V_MP + i, 0.0))
+        qacc_out[w, i] = sV(0, V_QACC + i, 0.0)
+        efc_Ma_out[w, i] = sV(0, V_MA + i, 0.0)
+        qfrc_constraint_out[w, i] = sV(0, V_JTF + i, 0.0)
       for t in range(wp.static(RT)):
-        rx = xset(rx, t, lane, xget(rx, t, lane) + alpha * rj[t])
-      _syncwarp()
-      t0 = mark(prof_out, w, lane, 7, t0)
+        r = lane + 32 * t
+        if r < nefc:
+          pc = row_piece(xget(rx, t, lane), rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), row_kind(r, ne, nf))
+          efc_state_out[w, r] = int(pc[0])
+          efc_force_out[w, r] = -pc[1]
+      if lane == 0:
+        solver_niter_out[w] = niter
+        if wp.static(PROF):
+          prof_out[w, _P_TOTAL] = _clock() - t_start
+          prof_out[w, _P_NEFC] = wp.int64(nefc)
+          prof_out[w, _P_NITER] = wp.int64(niter)
 
-    # outputs
-    for i in range(lane, NV, 32):
-      qacc_out[w, i] = sV(0, V_QACC + i, 0.0)
-      efc_Ma_out[w, i] = sV(0, V_MA + i, 0.0)
-      qfrc_constraint_out[w, i] = sV(0, V_JTF + i, 0.0)
-    for t in range(wp.static(RT)):
-      r = lane + 32 * t
-      if r < nefc:
-        pc = row_piece(xget(rx, t, lane), rowval(efc_D_in, w, r), rowval(efc_frictionloss_in, w, r), row_kind(r, ne, nf))
-        efc_state_out[w, r] = int(pc[0])
-        efc_force_out[w, r] = -pc[1]
-    if lane == 0:
-      solver_niter_out[w] = niter
-      if wp.static(PROF):
-        prof_out[w, _P_TOTAL] = _clock() - t_start
-        prof_out[w, _P_NEFC] = wp.int64(nefc)
-        prof_out[w, _P_NITER] = wp.int64(niter)
-
-    if wp.static(IMPL_TAIL):
-      impl_tail_fn(
-        w,
-        lane,
-        nh,
-        Mg,
-        M_elemid,
-        opt_timestep,
-        jnt_type,
-        jnt_qposadr,
-        jnt_dofadr,
-        jnt_actuatorid,
-        dof_jntid,
-        dof_damping,
-        dof_dampingpoly,
-        actuator_trntype,
-        actuator_trnid,
-        actuator_damping,
-        actuator_dampingpoly,
-        actuator_gear,
-        moment_rownnz_in,
-        moment_rowadr_in,
-        moment_colind_in,
-        actuator_moment_in,
-        impl_vel_in,
-        qvel_in,
-        qpos_in,
-        qvel_next_out,
-        qpos_next_out,
-      )
+      if wp.static(IMPL_TAIL):
+        impl_tail_fn(
+          w,
+          lane,
+          nh,
+          Mg,
+          M_elemid,
+          opt_timestep,
+          jnt_type,
+          jnt_qposadr,
+          jnt_dofadr,
+          jnt_actuatorid,
+          dof_jntid,
+          dof_damping,
+          dof_dampingpoly,
+          actuator_trntype,
+          actuator_trnid,
+          actuator_damping,
+          actuator_dampingpoly,
+          actuator_gear,
+          moment_rownnz_in,
+          moment_rowadr_in,
+          moment_colind_in,
+          actuator_moment_in,
+          impl_vel_in,
+          qvel_in,
+          qpos_in,
+          qvel_next_out,
+          qpos_next_out,
+        )
 
   return kernel
 
@@ -2289,6 +2299,7 @@ def solve_fused(
   worlds: wp.array | None = None,
   order: bool = True,
   max_blocks: int = 0,
+  persist: tuple | None = None,
 ):
   """Newton solve, one warp per world for the whole solve (see module docstring)."""
   if not supported(m, d):
@@ -2336,10 +2347,11 @@ def solve_fused(
     tail,
     impl_act,
     impl_damper,
+    persist[2] if persist else 0,
   )
   wp.launch_tiled(
     kernel,
-    dim=nworld,
+    dim=persist[2] if persist else nworld,
     inputs=[
       m.opt.tolerance,
       m.opt.ls_tolerance,
@@ -2389,7 +2401,17 @@ def solve_fused(
       d.qacc_warmstart,
       d.qacc_smooth,
     ],
-    outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, prof, order, worlds],
+    outputs=[
+      d.qacc,
+      d.efc.Ma,
+      d.efc.force,
+      d.efc.state,
+      d.qfrc_constraint,
+      d.solver_niter,
+      prof,
+      persist[0] if persist else order,
+      persist[1] if persist else worlds,
+    ],
     block_dim=32,
     max_blocks=max_blocks,
   )
