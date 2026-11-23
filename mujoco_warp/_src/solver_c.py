@@ -60,6 +60,15 @@ _LINEARPOS = int(types.ConstraintState.LINEARPOS.value)
 
 _C = os.environ.get("MJW_SOLVER_C", "1") == "1"
 NR_MAX = int(os.environ.get("MJW_C_NR", "128"))  # rows in shared memory
+_ORDER_STALE = os.environ.get("MJW_C_ORDER_STALE", "1") == "1"  # experiment: the previous substep's order
+
+
+@wp.kernel
+def _iota(out: wp.array[int]):
+  i = wp.tid()
+  out[i] = i
+
+
 _FBPRE = os.environ.get("MJW_C_FBPRE", "0") == "1"  # experiment: the too-many-rows worlds on a side stream
 
 
@@ -1244,7 +1253,17 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   # heaviest worlds first when they take several waves (solver_fused._order)
   waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
-  order = solver_fused._order(d, m) if _ORDER and waves > _ORDER_WAVES else None
+  order = None
+  stale = _ORDER and waves > _ORDER_WAVES and _ORDER_STALE and d.nefc.device.is_cuda and _NATIVE and m.nv <= 40
+  if stale:  # (the order from the previous substep's rows and iterations, computed off the critical path below)
+    key3 = (id(d.qacc), "ord")
+    if key3 not in _FALLBACK or _FALLBACK[key3][0] is not d.qacc:
+      buf = wp.empty(d.nworld, dtype=int, device=d.qacc.device)
+      wp.launch(_iota, dim=d.nworld, outputs=[buf])
+      _FALLBACK[key3] = (d.qacc, buf)
+    order = _FALLBACK[key3][1]
+  elif _ORDER and waves > _ORDER_WAVES:
+    order = solver_fused._order(d, m)
   if _NATIVE and m.nv <= 40:  # (the factorization's tail block in registers; 6-bit dofs in the row map)
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
@@ -1305,6 +1324,16 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       if warm:  # (the native solve wrote every world's warmstart: the side worlds' qacc changed)
         wp.copy(d.qacc_warmstart, d.qacc)
     wp.capture_if(any_fallback, on_true=_fallback)
+    if stale:  # (the next substep's order on a side stream, after the conditional (a capture cannot pause with unjoined work), joined at the step's end: forward._advance)
+      from mujoco_warp._src import smooth  # noqa: PLC0415
+
+      main = wp.get_stream(d.qacc.device)
+      side_o = smooth._side_stream(d.qacc.device, 4)
+      side_o.wait_stream(main)
+      with wp.ScopedStream(side_o):
+        nxt = solver_fused._order(d, m)
+        wp.copy(order, nxt)
+      d._side_order = side_o
     return
   kernel = _solve_c(m.nv, njmax, nr, hk, constraint.HAND_NCS, warmstart, not smooth.skip_qacc_smooth(m, d), prof is not None)
   wp.launch_tiled(

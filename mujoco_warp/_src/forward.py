@@ -1318,7 +1318,9 @@ def _advance_activation(m: Model, d: Data):
 # experiment: warmstart copy on the time stream up to this many worlds per SM (beyond, it competes with implicitfast)
 _SIDE_ZERO = __import__("os").environ.get("MJW_SIDE_ZERO", "1") == "1"  # experiment
 _SIDE_WARM = float(__import__("os").environ.get("MJW_SIDE_WARM", "16"))
-_WEXT = float(__import__("os").environ.get("MJW_CN_WEXT", "0"))  # experiment: warmstart qacc + b (qacc - previous): 0.75 step -0.8%
+_WEXT = float(
+  __import__("os").environ.get("MJW_CN_WEXT", "0")
+)  # experiment: warmstart qacc + b (qacc - previous): 0.75 step -0.8%
 
 
 @wp.kernel
@@ -1575,6 +1577,10 @@ def _advance(m: Model, d: Data, qacc: Optional[wp.array], qvel: Optional[wp.arra
   # advance history buffers before time advance
   history.insert_ctrl_history(m, d)
 
+  side_o = getattr(d, "_side_order", None)  # (solver_c: the next substep's solve order)
+  d._side_order = None
+  if side_o is not None:
+    wp.get_stream(d.qvel.device).wait_stream(side_o)
   side = getattr(d, "_side_time", None)  # (already running on a side stream since make_constraint: join it)
   d._side_time = None
   if side is not None:
