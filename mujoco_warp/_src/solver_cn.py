@@ -2534,7 +2534,7 @@ def _solve_cn(
     FLRK=int(os.environ.get("MJW_CN_FLR", "1") == "1"),
     QSR=int(os.environ.get("MJW_CN_QSR", "1") == "1"),
     MV3=int(os.environ.get("MJW_CN_MV3", "0")),  # (1: full unroll, k > 1: unroll k)
-    ROT=int(os.environ.get("MJW_CN_ROT", "1") == "1" and not qj0),
+    ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0),  # (+0.5%)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
