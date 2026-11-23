@@ -2283,7 +2283,12 @@ def _impl_tail(m: types.Model, d: types.Data) -> bool:
 
 
 def solve_fused(
-  m: types.Model, d: types.Data, prof: wp.array | None = None, worlds: wp.array | None = None, order: bool = True
+  m: types.Model,
+  d: types.Data,
+  prof: wp.array | None = None,
+  worlds: wp.array | None = None,
+  order: bool = True,
+  max_blocks: int = 0,
 ):
   """Newton solve, one warp per world for the whole solve (see module docstring)."""
   if not supported(m, d):
@@ -2386,6 +2391,7 @@ def solve_fused(
     ],
     outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter, prof, order, worlds],
     block_dim=32,
+    max_blocks=max_blocks,
   )
 
 

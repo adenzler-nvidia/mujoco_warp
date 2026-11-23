@@ -362,7 +362,7 @@ const int ne = UNI_INT(min(ne_in.data[w], NJ), NJBITS);
 const int nf = UNI_INT(min(nf_in.data[w], NJ), NJBITS);
 const int ncw = UNI_INT(min(hcount_in.data[w], 127), 7);
 #if PREFB  // (solver_c: the worlds with more rows than NR are solved on a side stream)
-if (nefc > NR) {{
+if (nefc > NR || ncw > hncs) {{  // (solver_c._fb_mark's predicate)
   if (lane == 0) fallback_out.data[w] = 0;
   return;
 }}
@@ -382,7 +382,7 @@ float* Mrow = ROW(float, Mg, w);
 const float* QSM = ROW(const float, qfrc_smooth_in, w);
 #if SDD
 #pragma unroll 1
-for (int r = lane; r < nefc; r += 32) sDd[r] = ROW(const float, efc_D_in, w)[r];
+for (int r = lane; r < min(nefc, NR); r += 32) sDd[r] = ROW(const float, efc_D_in, w)[r];  // (fallback worlds: NR)
 __syncwarp();
 const float* D = sDd;
 #else

@@ -73,9 +73,45 @@ _FBPRE = os.environ.get("MJW_C_FBPRE", "0") == "1"  # experiment: the too-many-r
 
 
 @wp.kernel
-def _fb_mark(nefc_in: wp.array[int], nr: int, prefb_out: wp.array[int]):
+def _fb_mark(nefc_in: wp.array[int], nr: int, hcount_in: wp.array[int], hncs: int, prefb_out: wp.array[int]):
   w = wp.tid()
-  prefb_out[w] = wp.where(nefc_in[w] > nr, 1, 0)
+  prefb_out[w] = wp.where(nefc_in[w] > nr or wp.min(hcount_in[w], 127) > hncs, 1, 0)
+
+
+_FBSIDE = os.environ.get("MJW_C_FBSIDE", "1") == "1"
+_FB_MB = os.environ.get("MJW_C_FB_MB", "1") == "1"  # experiment: no fallback conditional (see FBSIDE above)
+
+
+_FB_SAFE = {}
+
+
+def _fb_static_safe(m: types.Model) -> bool:
+  key = id(m.jnt_type)
+  if key not in _FB_SAFE:
+    if wp.get_device(m.jnt_type.device).is_capturing:
+      return False  # (no host reads while capturing: the conditional path)
+    _FB_SAFE[key] = _fb_static_safe_eval(m)
+  return _FB_SAFE[key]
+
+
+def _fb_static_safe_eval(m: types.Model) -> bool:
+  """Whether every row the native solve can see is a contact record or a +-1 single-entry row (joint limits, dof
+  friction): then only too many rows or slots send a world to the fallback, and both are known before the solve."""
+  import numpy as np  # noqa: PLC0415
+
+  jt = m.jnt_type.numpy() if hasattr(m.jnt_type, "numpy") else np.asarray(m.jnt_type)
+  lim = m.jnt_limited.numpy() if hasattr(m.jnt_limited, "numpy") else np.asarray(m.jnt_limited)
+  ball_lim = bool(np.any((jt == int(types.JointType.BALL)) & (lim != 0)))
+  ten_rows = m.ntendon > 0 and (bool(np.any(m.tendon_limited.numpy() != 0)) or bool(np.any(m.tendon_frictionloss.numpy() != 0)))
+  condim = set(np.unique(m.geom_condim.numpy()).tolist()) | (set(np.unique(m.pair_dim.numpy()).tolist()) if m.npair else set())
+  return (
+    m.neq == 0
+    and not ball_lim
+    and not ten_rows
+    and condim <= {1, 3}
+    and m.opt.cone == types.ConeType.PYRAMIDAL
+    and not (m.opt.disableflags & types.DisableBit.CONTACT and False)
+  )
 
 
 _MAXREG = int(os.environ.get("MJW_C_MAXREG", "0"))
@@ -1269,7 +1305,10 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
 
     # worlds with more rows than the native solve holds: solved concurrently on a side stream (the native solve
     # skips them) instead of after it under a conditional node (a full barrier)
-    pre = _FBPRE and nr < njmax
+    # FBSIDE: the worlds the native solve can't take, known before it (more rows than NR or slots), solved on a
+    # side stream by grid-stride launches that cost little when there are none: no conditional node (a full barrier)
+    fbside = _FBSIDE and _fb_static_safe(m)
+    pre = (_FBPRE and nr < njmax) or fbside
     side = None
     if pre:
       from mujoco_warp._src import smooth  # noqa: PLC0415
@@ -1283,12 +1322,13 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       side = smooth._side_stream(d.qacc.device, 3)
       side.wait_stream(main)
       with wp.ScopedStream(side):
-        wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr], outputs=[prefb])
+        wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr, hand[0], constraint.hand_slots(d)], outputs=[prefb])
+        mb = 2 * d.qacc.device.sm_count if (fbside and _FB_MB) else 0
         if leanrec_pre:
           from mujoco_warp._src import contact_cn  # noqa: PLC0415
 
-          contact_cn.fallback_rows(m, d, prefb)
-        solver_fused.solve_fused(m, d, worlds=prefb, order=False)
+          contact_cn.fallback_rows(m, d, prefb, max_blocks=mb)
+        solver_fused.solve_fused(m, d, worlds=prefb, order=False, max_blocks=mb)
 
     solver_cn.launch(
       m,
@@ -1323,7 +1363,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       wp.get_stream(d.qacc.device).wait_stream(side)
       if warm:  # (the native solve wrote every world's warmstart: the side worlds' qacc changed)
         wp.copy(d.qacc_warmstart, d.qacc)
-    if os.environ.get("MJW_C_NOCOND") != "1":  # (probe: the conditional's cost; unsafe with fallback worlds)
+    if not fbside and os.environ.get("MJW_C_NOCOND") != "1":  # (NOCOND: probe, unsafe with fallback worlds)
       wp.capture_if(any_fallback, on_true=_fallback)
     if stale:  # (the next substep's order on a side stream, after the conditional (a capture cannot pause with unjoined work), joined at the step's end: forward._advance)
       from mujoco_warp._src import smooth  # noqa: PLC0415

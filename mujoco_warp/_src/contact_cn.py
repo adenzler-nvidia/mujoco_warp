@@ -112,7 +112,7 @@ def _rec_ext(hmeta: wp.array2d[wp.vec4], w: int, c: int) -> wp.vec2i: ...
 def _popc64(x: wp.uint64) -> int: ...
 
 
-def fallback_rows(m: types.Model, d: types.Data, fallback: wp.array):
+def fallback_rows(m: types.Model, d: types.Data, fallback: wp.array, max_blocks: int = 0):
   """For the worlds in fallback: the record rows' fields a LEANREC contact_cn left out (solver_c's fallback branch)."""
   from mujoco_warp._src import constraint  # noqa: PLC0415
 
@@ -129,6 +129,7 @@ def fallback_rows(m: types.Model, d: types.Data, fallback: wp.array):
       hand[2],
     ],
     outputs=[d.efc.type, d.efc.id, d.efc.frictionloss, d.efc.J_rowadr, d.efc.J_rownnz],
+    max_blocks=max_blocks,
   )
 
 
