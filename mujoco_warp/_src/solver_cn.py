@@ -139,6 +139,8 @@ _SRC = r"""
 #define MV3 {MV3}
 #define ROT {ROT}
 #define DUMMYW {DUMMYW}
+#define PWARP {PWARP}
+#define PW_STRIDE {PW_STRIDE}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -255,6 +257,36 @@ static_assert(KCAP * KCAP + KCAP <= 72, "capacitance scratch");
 #define CT_PYRAMIDAL {CT_PYRAMIDAL}
 #define CT_FRICTIONLESS {CT_FRICTIONLESS}
 
+#if PWARP  // (MJW_CN_PWARP: PWARP warps per block, each its own world, from a queue; per-warp slices of dynamic shared
+           // memory: one 1 KB block reservation per PWARP worlds instead of per world)
+static_assert(GJALIAS && !MGLOBAL && !SPARSEM && !SPAD && !JTF4 && !(CPAIR == 0 && !HSET), "PWARP: the default layout");
+#define A16(x) (((x) + 15) / 16 * 16)
+#define PO_L A16(4 * NTRI)
+#define PO_V (PO_L + A16(4 * NTRI))
+#define PO_JAR (PO_V + A16(4 * NVSLOT * NV))
+#define PO_JV (PO_JAR + A16(4 * NR))
+#define PO_D (PO_JV + A16(4 * NR))
+#define PO_MAP (PO_D + (SDD ? A16(4 * NR) : 0))
+#define PO_ZP (PO_MAP + A16(NR))
+#define PO_GD (PO_ZP + A16(((NR + 63) / 64) * 32))
+#define PO_END (PO_GD + A16(HK))
+static_assert(PO_END <= PW_STRIDE, "PW_STRIDE");
+extern __shared__ __align__(16) unsigned char pw_dsm[];
+unsigned char* const pw_b = pw_dsm + (threadIdx.x >> 5) * PW_STRIDE;
+float* const sM = (float*)pw_b;
+float* const sL = (float*)(pw_b + PO_L);
+float* const sV = (float*)(pw_b + PO_V);
+float* const sJar = (float*)(pw_b + PO_JAR);
+float* const sJv = (float*)(pw_b + PO_JV);
+#if SDD
+float* const sDd = (float*)(pw_b + PO_D);
+#endif
+signed char* const sMap = (signed char*)(pw_b + PO_MAP);
+unsigned char* const sZp = pw_b + PO_ZP;
+unsigned char* const sGd = pw_b + PO_GD;
+#define sGJ sJv
+#define sbx sJv
+#else
 #if MGLOBAL
 #define sM Mrow
 #else
@@ -293,11 +325,12 @@ __shared__ float sDd[NR];
 __shared__ signed char sMap[NR];
 // row states, two rows per byte (rows r, r + 32 of one lane: only the owner lane writes them)
 __shared__ unsigned char sZp[((NR + 63) / 64) * 32];
+__shared__ unsigned char sGd[HK];
+#endif  // (PWARP)
 #define ZIDX(r) (((r) & 31) + 32 * ((r) >> 6))
 #define ZSH(r) (4 * (((r) >> 5) & 1))
 #define ZGET(r) ((int)((sZp[ZIDX(r)] >> ZSH(r)) & 15) - 1)
 #define ZSET(r, v) (sZp[ZIDX(r)] = (unsigned char)((sZp[ZIDX(r)] & ~(15 << ZSH(r))) | (((v) + 1) << ZSH(r))))
-__shared__ unsigned char sGd[HK];
 #if JTF4
 __shared__ float sW[PW * 9];  // (JTF4: the patches' force and torques about each side's reference)
 #endif
@@ -352,6 +385,17 @@ auto uni_int = [](int x, int bits) {{
   for (int b = 0; b < bits; b++) u |= (int)(__any_sync(FULL, (x >> b) & 1) != 0) << b;
   return u;
 }};
+#if PWARP
+#define PW_EXIT continue
+for (;;) {{
+int pw_q = 0;
+if (lane == 0) pw_q = atomicAdd(&pw_ctr.data[0], 1);
+pw_q = __shfl_sync(FULL, pw_q, 0);
+if (pw_q >= nefc_in.shape[0]) break;
+#define wid pw_q
+#else
+#define PW_EXIT return
+#endif
 int w = wid;
 if (order_in.data) w = order_in.data[wid];
 #if SPAD
@@ -364,7 +408,7 @@ const int ncw = UNI_INT(min(hcount_in.data[w], 127), 7);
 #if PREFB  // (solver_c: the worlds with more rows than NR are solved on a side stream)
 if (nefc > NR || ncw > hncs) {{  // (solver_c._fb_mark's predicate)
   if (lane == 0) fallback_out.data[w] = 0;
-  return;
+  PW_EXIT;
 }}
 #endif
 const float tol = opt_tolerance.data[w % opt_tolerance.shape[0]];
@@ -535,7 +579,7 @@ if (!bad) {{
 }}
 if (__any_sync(FULL, bad)) {{
   if (lane == 0) {{ fallback_out.data[w] = 1; any_fallback_out.data[0] = 1; }}
-  return;
+  PW_EXIT;
 }}
 if (lane == 0) fallback_out.data[w] = 0;
 
@@ -2401,6 +2445,14 @@ if (lane == 0) {{
   prof_out.data[(size_t)w * prof_out.shape[1] + 11] = niter;
 }}
 #endif
+#if PWARP
+}}  // (the world queue)
+#undef wid
+if (lane == 0 && atomicAdd(&pw_ctr.data[1], 1) == (int)(gridDim.x * (blockDim.x >> 5)) - 1) {{  // (the last warp out)
+  pw_ctr.data[0] = 0;
+  pw_ctr.data[1] = 0;
+}}
+#endif
 """
 
 
@@ -2451,6 +2503,8 @@ def _solve_cn(
   qj0: bool = False,
   dofs: bool = False,
   prefb: bool = False,
+  pwarp: int = 0,
+  pw_stride: int = 0,
   layout: tuple = (),
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
@@ -2541,6 +2595,8 @@ def _solve_cn(
     MV3=int(os.environ.get("MJW_CN_MV3", "7")),  # (1: full unroll, k > 1: unroll k)
     ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0),  # (+0.5%)
     DUMMYW=int(_DUMMYW),
+    PWARP=pwarp,
+    PW_STRIDE=pw_stride,
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
@@ -2686,6 +2742,7 @@ def _solve_cn(
     hgeo_in: wp.array2d[float],
     hjq_in: wp.array2d[float],
     qprev_io: wp.array2d[float],
+    pw_ctr: wp.array[int],
   ): ...
 
   @wp.kernel(
@@ -2790,6 +2847,7 @@ def _solve_cn(
     hgeo_in: wp.array2d[float],
     hjq_in: wp.array2d[float],
     qprev_io: wp.array2d[float],
+    pw_ctr: wp.array[int],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -2888,6 +2946,7 @@ def _solve_cn(
       hgeo_in,
       hjq_in,
       qprev_io,
+      pw_ctr,
     )
 
   return kernel
@@ -2991,7 +3050,15 @@ def launch(
     hjq is not None,
     dofs,
     pre,
+    *_pw_config(m, d, nr, hk, sparsem),
   )
+  pwarp = cn_fac[-2]
+  pw_ctr = None
+  if pwarp:
+    key = (id(d.qacc), "pwq")
+    if key not in _PW_BUF or _PW_BUF[key][0] is not d.qacc:
+      _PW_BUF[key] = (d.qacc, wp.zeros(2, dtype=int, device=d.qacc.device))
+    pw_ctr = _PW_BUF[key][1]
   kernel = _solve_cn(*cn_fac)
   cn_args = [
     m.opt.tolerance,
@@ -3065,12 +3132,49 @@ def launch(
     hgeo,
     hjq,
     qprev,
+    pw_ctr,
   ]
   if _BAKE_SOLVE:  # (array layouts as compile-time constants)
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
     kernel = _solve_cn(*cn_fac, kin_cn.layout_of(kernel, cn_args))
+  if pwarp:  # (one block of pwarp warps per SM, dynamic shared memory for their slices)
+    dev = d.qacc.device
+    nbytes = pwarp * cn_fac[-1]
+    hooks = kernel.module.load(dev, block_dim=32 * pwarp).get_kernel_hooks(kernel)  # (the launch's block size)
+    if hooks.forward_smem_bytes != nbytes:
+      from warp._src.context import runtime  # noqa: PLC0415
+
+      if not runtime.core.wp_cuda_configure_kernel_shared_memory(hooks.forward, nbytes):
+        raise RuntimeError(f"solver_cn: {nbytes} bytes of dynamic shared memory")
+      hooks.forward_smem_bytes = nbytes
+    wp.launch_tiled(kernel, dim=dev.sm_count * _PW_BLOCKS, inputs=cn_args, block_dim=32 * pwarp)
+    return
   wp.launch_tiled(kernel, dim=d.nworld, inputs=cn_args, block_dim=64 if _DUMMYW else 32)
+
+
+_PWARP = int(os.environ.get("MJW_CN_PWARP", "0"))  # experiment: warps (worlds) per persistent block; -1: as many as fit
+_PW_BLOCKS = int(os.environ.get("MJW_CN_PW_BLOCKS", "1"))  # (persistent blocks per SM)
+_PW_BUF = {}
+
+
+def _pw_config(m: types.Model, d: types.Data, nr: int, hk: int, sparsem: bool) -> tuple[int, int]:
+  """(warps per block, bytes per warp) of the persistent solve, or (0, 0)."""
+  if _PWARP == 0 or sparsem or _MGLOBAL or _DUMMYW or os.environ.get("MJW_CN_SPAD", "0") != "0":
+    return 0, 0
+  a16 = lambda x: (x + 15) // 16 * 16  # noqa: E731
+  nv = m.nv
+  ntri = nv * (nv + 1) // 2
+  nvslot = 4 if os.environ.get("MJW_CN_GALIAS", "1") == "1" else 5
+  sdd = os.environ.get("MJW_CN_SDD", "1") == "1"
+  stride = 2 * a16(4 * ntri) + a16(4 * nvslot * nv) + 2 * a16(4 * nr) + (a16(4 * nr) if sdd else 0)
+  stride += a16(nr) + a16((nr + 63) // 64 * 32) + a16(hk)
+  dev = d.qacc.device
+  cap = int(getattr(dev, "max_shared_memory_per_block", 0) or 101376)
+  regs = _MAXREG if _MAXREG > 0 else 128
+  fit = min(cap // (stride * _PW_BLOCKS), 65536 // (32 * regs * _PW_BLOCKS), 32)
+  pw = fit if _PWARP < 0 else min(_PWARP, fit)
+  return (pw, stride) if pw > 0 else (0, 0)
 
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
