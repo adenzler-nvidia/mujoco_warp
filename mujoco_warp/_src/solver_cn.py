@@ -2533,7 +2533,7 @@ def _solve_cn(
     GALIAS=int(os.environ.get("MJW_CN_GALIAS", "1") == "1"),
     FLRK=int(os.environ.get("MJW_CN_FLR", "1") == "1"),
     QSR=int(os.environ.get("MJW_CN_QSR", "1") == "1"),
-    MV3=int(os.environ.get("MJW_CN_MV3", "0")),  # (1: full unroll, k > 1: unroll k)
+    MV3=int(os.environ.get("MJW_CN_MV3", "7")),  # (1: full unroll, k > 1: unroll k)
     ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0),  # (+0.5%)
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
@@ -3075,7 +3075,7 @@ _BAKE_SOLVE = os.environ.get("MJW_CN_BAKE_SOLVE", "0") == "1"  # experiment: the
 _FSHFL = os.environ.get("MJW_CN_FSHFL", "0") == "1"  # experiment: factorization multiplier by shuffle (solve; slower)
 _FSHRINK = os.environ.get("MJW_CN_FSHRINK", "0") == "1"  # experiment: unrolled columns, shrinking window (solve; +16%)
 _FPAIR = os.environ.get("MJW_CN_FPAIR", "0") == "1"  # experiment: the solve's factorization two columns per step
-_FSEG = int(os.environ.get("MJW_CN_FSEG", "4"))  # experiment: the solve's columns in segments with a static window bound
+_FSEG = int(os.environ.get("MJW_CN_FSEG", "8"))  # experiment: the solve's columns in segments with a static window bound
 _FSHRINK_IMPL = os.environ.get("MJW_CN_FSHRINK_IMPL", "1") == "1"  # experiment: the same in implicitfast
 _FSHFL_IMPL = os.environ.get("MJW_CN_FSHFL_IMPL", "0") == "1"  # experiment: the same in implicitfast (slower)
 _SPARSEM = os.environ.get("MJW_CN_SPARSEM", "0") == "1"  # experiment: M in its sparse order (14 blocks per SM, but slower)
