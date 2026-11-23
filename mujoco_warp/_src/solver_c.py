@@ -1347,7 +1347,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
           lst, cnt = _FALLBACK[key4][1], _FALLBACK[key4][2]
           cnt.zero_()
           wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr, hand[0], constraint.hand_slots(d)], outputs=[prefb, lst, cnt])
-          nb = 2 * d.qacc.device.sm_count
+          nb = _FB_NB if _FB_NB > 0 else 2 * d.qacc.device.sm_count
           if leanrec_pre:
             from mujoco_warp._src import contact_cn  # noqa: PLC0415
 
