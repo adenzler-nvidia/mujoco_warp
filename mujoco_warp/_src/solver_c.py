@@ -1323,7 +1323,8 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       wp.get_stream(d.qacc.device).wait_stream(side)
       if warm:  # (the native solve wrote every world's warmstart: the side worlds' qacc changed)
         wp.copy(d.qacc_warmstart, d.qacc)
-    wp.capture_if(any_fallback, on_true=_fallback)
+    if os.environ.get("MJW_C_NOCOND") != "1":  # (probe: the conditional's cost; unsafe with fallback worlds)
+      wp.capture_if(any_fallback, on_true=_fallback)
     if stale:  # (the next substep's order on a side stream, after the conditional (a capture cannot pause with unjoined work), joined at the step's end: forward._advance)
       from mujoco_warp._src import smooth  # noqa: PLC0415
 

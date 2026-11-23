@@ -30,6 +30,7 @@ from mujoco_warp._src.warp_util import cache_kernel
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
+_DUMMYW = os.environ.get("MJW_CN_DUMMYW") == "1"
 
 
 _DOFS = os.environ.get("MJW_CN_DOFS", "1") == "1"  # experiment: dof bytes per slot, written by the solve's init
@@ -137,6 +138,7 @@ _SRC = r"""
 #define QSR {QSR}
 #define MV3 {MV3}
 #define ROT {ROT}
+#define DUMMYW {DUMMYW}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -339,6 +341,9 @@ auto cost = [](float x, float D, float f, int kind) {{
 
 #if CPAIR == 1
 static __constant__ unsigned short cPair[NPAIR] = {{{PAIRS}}};
+#endif
+#if DUMMYW  // (probe MJW_CN_DUMMYW: 64-thread blocks, the second warp idle: the occupancy a two-warp solve starts from)
+if (threadIdx.x >= 32) return;
 #endif
 const int lane = threadIdx.x & 31;
 long long t0 = clock64(), t_start = t0;
@@ -2535,6 +2540,7 @@ def _solve_cn(
     QSR=int(os.environ.get("MJW_CN_QSR", "1") == "1"),
     MV3=int(os.environ.get("MJW_CN_MV3", "7")),  # (1: full unroll, k > 1: unroll k)
     ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0),  # (+0.5%)
+    DUMMYW=int(_DUMMYW),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
@@ -3064,7 +3070,7 @@ def launch(
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
     kernel = _solve_cn(*cn_fac, kin_cn.layout_of(kernel, cn_args))
-  wp.launch_tiled(kernel, dim=d.nworld, inputs=cn_args, block_dim=32)
+  wp.launch_tiled(kernel, dim=d.nworld, inputs=cn_args, block_dim=64 if _DUMMYW else 32)
 
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
