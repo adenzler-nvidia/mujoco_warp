@@ -2587,7 +2587,7 @@ def _solve_cn(
     BPF=int(os.environ.get("MJW_CN_BPF", "0") == "1"),  # (step +1.5%)
     CAPU=int(os.environ.get("MJW_CN_CAPU", "1")),
     MUNR=int(os.environ.get("MJW_CN_MUNR", "0")),  # (neutral)
-    SDD=int(os.environ.get("MJW_CN_SDD", "1") == "1"),  # (with GALIAS: 12 worlds per SM at NR 128)
+    SDD=int(_sdd_on(pwarp)),  # (with GALIAS: 12 worlds per SM at NR 128)
     PREFB=int(prefb),
     GALIAS=int(os.environ.get("MJW_CN_GALIAS", "1") == "1"),
     FLRK=int(os.environ.get("MJW_CN_FLR", "1") == "1"),
@@ -3153,27 +3153,37 @@ def launch(
   wp.launch_tiled(kernel, dim=d.nworld, inputs=cn_args, block_dim=64 if _DUMMYW else 32)
 
 
-_PWARP = int(os.environ.get("MJW_CN_PWARP", "0"))  # experiment: warps (worlds) per persistent block; -1: as many as fit
+# experiment: warps (worlds) per persistent block, -1: as many as fit; default: on for sm_120 (Blackwell: solve -7%,
+# step -5%), off below (L40S: the extra warps slow each other on the shared-memory pipe, +3%)
+_PWARP = int(os.environ["MJW_CN_PWARP"]) if "MJW_CN_PWARP" in os.environ else None
+
+
+def _sdd_on(pwarp: int) -> bool:
+  """The rows' D in shared memory: default on, off with persistent warps (one more world per SM instead)."""
+  env = os.environ.get("MJW_CN_SDD")
+  return env == "1" if env is not None else not pwarp
+
+
 _PW_BLOCKS = int(os.environ.get("MJW_CN_PW_BLOCKS", "1"))  # (persistent blocks per SM)
 _PW_BUF = {}
 
 
 def _pw_config(m: types.Model, d: types.Data, nr: int, hk: int, sparsem: bool) -> tuple[int, int]:
   """(warps per block, bytes per warp) of the persistent solve, or (0, 0)."""
-  if _PWARP == 0 or sparsem or _MGLOBAL or _DUMMYW or os.environ.get("MJW_CN_SPAD", "0") != "0":
+  pwarp_env = _PWARP if _PWARP is not None else (-1 if d.qacc.device.arch >= 120 else 0)
+  if pwarp_env == 0 or sparsem or _MGLOBAL or _DUMMYW or os.environ.get("MJW_CN_SPAD", "0") != "0":
     return 0, 0
   a16 = lambda x: (x + 15) // 16 * 16  # noqa: E731
   nv = m.nv
   ntri = nv * (nv + 1) // 2
   nvslot = 4 if os.environ.get("MJW_CN_GALIAS", "1") == "1" else 5
-  sdd = os.environ.get("MJW_CN_SDD", "1") == "1"
-  stride = 2 * a16(4 * ntri) + a16(4 * nvslot * nv) + 2 * a16(4 * nr) + (a16(4 * nr) if sdd else 0)
+  stride = 2 * a16(4 * ntri) + a16(4 * nvslot * nv) + 2 * a16(4 * nr) + (a16(4 * nr) if _sdd_on(1) else 0)
   stride += a16(nr) + a16((nr + 63) // 64 * 32) + a16(hk)
   dev = d.qacc.device
   cap = int(getattr(dev, "max_shared_memory_per_block", 0) or 101376)
   regs = _MAXREG if _MAXREG > 0 else 128
   fit = min(cap // (stride * _PW_BLOCKS), 65536 // (32 * regs * _PW_BLOCKS), 32)
-  pw = fit if _PWARP < 0 else min(_PWARP, fit)
+  pw = fit if pwarp_env < 0 else min(pwarp_env, fit)
   return (pw, stride) if pw > 0 else (0, 0)
 
 
