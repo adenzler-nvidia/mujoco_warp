@@ -91,9 +91,8 @@ def _fb_mark(
 
 _FBSIDE = os.environ.get("MJW_C_FBSIDE", "1") == "1"
 _FB_MB = os.environ.get("MJW_C_FB_MB", "1") == "1"
-_FB_LIST = (
-  os.environ.get("MJW_C_FB_LIST", "1") == "1"
-)  # (persistent fallback kernels over a compact list)  # experiment: no fallback conditional (see FBSIDE above)
+_FB_LIST = os.environ.get("MJW_C_FB_LIST", "1") == "1"  # (persistent fallback kernels over a compact list)
+_FB_NB = int(os.environ.get("MJW_C_FB_NB", "32"))  # (their blocks)
 
 
 _FB_SAFE = {}
