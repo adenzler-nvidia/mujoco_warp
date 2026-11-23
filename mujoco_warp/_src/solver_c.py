@@ -89,7 +89,7 @@ def _fb_mark(
     list_out[wp.atomic_add(count_out, 0, 1)] = w
 
 
-_ORDER_SIDE = os.environ.get("MJW_C_ORDER_SIDE", "1") == "1"  # experiment: the world order off the critical path
+_ORDER_SIDE = os.environ.get("MJW_C_ORDER_SIDE", "0") == "1"  # experiment: the world order off the critical path
 
 
 def _pre_order_on(m: types.Model, d: types.Data) -> bool:
