@@ -136,6 +136,7 @@ _SRC = r"""
 #define FLRK {FLRK}
 #define QSR {QSR}
 #define MV3 {MV3}
+#define ROT {ROT}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
 #if TBLK
@@ -814,8 +815,14 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
   __syncwarp();
 }};
 
+#if ROT  // (MJW_CN_ROT: the loop entered at the line search's M p and J p with p = qacc: one copy of each pass)
+for (int i = lane; i < NV; i += 32) sV[V_P + i] = sV[V_QACC + i];
+__syncwarp();
+#else
 matvec(V_QACC, V_MA);
-#if QJ0  // (the record contacts' J qacc_warmstart from contact rows: no pass over the records here)
+#endif
+#if ROT
+#elif QJ0  // (the record contacts' J qacc_warmstart from contact rows: no pass over the records here)
 for (int c = lane; c < ncw; c += 32) {{
   const float4 m = META(c);
   const float4 q = *reinterpret_cast<const float4*>(HJQ + 4 * c);
@@ -833,11 +840,13 @@ __syncwarp();
 rows_jv(V_QACC);
 #endif
 const float* AREF = ROW(const float, efc_aref_in, w);
+#if !ROT
 for (int r = lane; r < nefc; r += 32) {{
   sJar[r] = sJv[r] - AREF[r];
   ZSET(r, -1);
 }}
 __syncwarp();
+#endif
 
 MARK(0);
 #if HSET
@@ -878,8 +887,14 @@ int niter = 0, first = 1;
 unsigned h0q = 0u;  // (CAP: bit t, row lane + 32 t quadratic in the factored H)
 float id0 = 1.f, id1 = 1.f;
 float improvement = 0.f, alpha = 1.f;
+#if ROT
+int initp = 1;
+#endif
 #pragma unroll 1  // (a compile-time iteration count, e.g. Warp's graph specialization, must not unroll the solve)
-for (int it = 0; it <= opt_iterations; it++) {{
+for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
+#if ROT
+ if (!initp) {{
+#endif
   if (PREF & 2) prefetch_records();  // (for J' f, during the zones)
   // zones and forces at the current point (forces to sJv), J' f, whether a zone changed
   int chg = 0, nchg = 0;
@@ -2121,6 +2136,9 @@ for (int it = 0; it <= opt_iterations; it++) {{
   if (UNI(!first && scale * 0.5f * decrement < tol)) {{ WHY(5); break; }}
   first = 0;
   __syncwarp();
+#if ROT
+ }}
+#endif
 
   // line search setup: M p, J p, the quadratic terms along p
 #if PROF
@@ -2134,6 +2152,18 @@ for (int it = 0; it <= opt_iterations; it++) {{
 #endif
   rows_jv(V_P);
   PCLK(26, tj0);
+#if ROT
+  if (initp) {{  // (the entry pass: Ma = M qacc, Jar = J qacc - aref)
+    for (int i = lane; i < NV; i += 32) sV[V_MA + i] = sV[V_MP + i];
+    for (int r = lane; r < nefc; r += 32) {{
+      sJar[r] = sJv[r] - AREF[r];
+      ZSET(r, -1);
+    }}
+    __syncwarp();
+    initp = 0;
+    continue;
+  }}
+#endif
   float lg1 = 0.f, lg2 = 0.f;
   for (int i = lane; i < NV; i += 32) {{
     float p = sV[V_P + i];
@@ -2504,6 +2534,7 @@ def _solve_cn(
     FLRK=int(os.environ.get("MJW_CN_FLR", "1") == "1"),
     QSR=int(os.environ.get("MJW_CN_QSR", "1") == "1"),
     MV3=int(os.environ.get("MJW_CN_MV3", "0")),  # (1: full unroll, k > 1: unroll k)
+    ROT=int(os.environ.get("MJW_CN_ROT", "1") == "1" and not qj0),
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
     XINV=int(os.environ.get("MJW_CN_XINV", "0") == "1" and 32 < nv <= 36),
