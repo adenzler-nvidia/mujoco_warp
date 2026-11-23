@@ -89,6 +89,77 @@ def _fb_mark(
     list_out[wp.atomic_add(count_out, 0, 1)] = w
 
 
+_ORDER_SIDE = os.environ.get("MJW_C_ORDER_SIDE", "1") == "1"  # experiment: the world order off the critical path
+
+
+def _pre_order_on(m: types.Model, d: types.Data) -> bool:
+  waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
+  return (
+    _ORDER_SIDE
+    and _ORDER
+    and waves > _ORDER_WAVES
+    and _NATIVE
+    and m.nv <= 40
+    and d.nefc.device.is_cuda
+    and solver_fused._ORDER_MB
+    and m.opt.solver == types.SolverType.NEWTON
+    and supported(m, d)
+  )
+
+
+@wp.kernel
+def _order_ccount(
+  nacon_in: wp.array[int],
+  type_in: wp.array[int],
+  dist_in: wp.array[float],
+  includemargin_in: wp.array[float],
+  dim_in: wp.array[int],
+  worldid_in: wp.array[int],
+  nefc_io: wp.array[int],
+):
+  c = wp.tid()
+  if c >= nacon_in[0]:
+    return
+  if (type_in[c] & int(types.ContactType.CONSTRAINT)) == 0 or not (dist_in[c] - includemargin_in[c] < 0.0):
+    return
+  dm = dim_in[c]
+  wp.atomic_add(nefc_io, worldid_in[c], wp.where(dm == 1, 1, 2 * (dm - 1)))
+
+
+def pre_order_begin(m: types.Model, d: types.Data) -> bool:
+  """After the kinematics (nefc: the limit rows): snapshot nefc on a side stream before the contact rows add to it."""
+  if not _pre_order_on(m, d):
+    return False
+  from mujoco_warp._src import smooth  # noqa: PLC0415
+
+  key = (id(d.qacc), "pord")
+  if key not in _FALLBACK or _FALLBACK[key][0] is not d.qacc:
+    _FALLBACK[key] = (d.qacc, wp.empty(d.nworld, dtype=int, device=d.qacc.device))
+  est = _FALLBACK[key][1]
+  main = wp.get_stream(d.qacc.device)
+  side = smooth._side_stream(d.qacc.device, 5)
+  side.wait_stream(main)
+  with wp.ScopedStream(side):
+    wp.copy(est, d.nefc)
+  d._pre_order_est = (est, side)
+  return True
+
+
+def pre_order_end(m: types.Model, d: types.Data):
+  """After the narrowphase: the rows each contact will take added to the snapshot, then the order, on the side stream;
+  the contact rows wait for the snapshot only (solve_c joins the order)."""
+  est, side = d._pre_order_est
+  d._pre_order_est = None
+  main = wp.get_stream(d.qacc.device)
+  main.wait_stream(side)  # (the snapshot precedes the rows' increments)
+  side.wait_stream(main)  # (the contacts)
+  with wp.ScopedStream(side):
+    c = d.contact
+    wp.launch(_order_ccount, dim=d.naconmax, inputs=[d.nacon, c.type, c.dist, c.includemargin, c.dim, c.worldid], outputs=[est])
+    order = solver_fused._order(d, m, nefc=est)
+  d._pre_order = (order, side)
+
+
 _FBSIDE = os.environ.get("MJW_C_FBSIDE", "1") == "1"
 _FB_MB = os.environ.get("MJW_C_FB_MB", "1") == "1"
 _FB_LIST = os.environ.get("MJW_C_FB_LIST", "1") == "1"  # (persistent fallback kernels over a compact list)
@@ -1303,6 +1374,8 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   # heaviest worlds first when they take several waves (solver_fused._order)
   waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
   order = None
+  pre_o = getattr(d, "_pre_order", None)
+  d._pre_order = None
   stale = _ORDER and waves > _ORDER_WAVES and _ORDER_STALE and d.nefc.device.is_cuda and _NATIVE and m.nv <= 40
   if stale:  # (the order from the previous substep's rows and iterations, computed off the critical path below)
     key3 = (id(d.qacc), "ord")
@@ -1311,6 +1384,9 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       wp.launch(_iota, dim=d.nworld, outputs=[buf])
       _FALLBACK[key3] = (d.qacc, buf)
     order = _FALLBACK[key3][1]
+  elif pre_o is not None:  # (computed next to the contact rows: join it)
+    order, side_po = pre_o
+    wp.get_stream(d.qacc.device).wait_stream(side_po)
   elif _ORDER and waves > _ORDER_WAVES:
     order = solver_fused._order(d, m)
   if _NATIVE and m.nv <= 40:  # (the factorization's tail block in registers; 6-bit dofs in the row map)

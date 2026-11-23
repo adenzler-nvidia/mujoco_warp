@@ -2222,7 +2222,7 @@ def _order_mb2(key_in: wp.array[int], hist: wp.array[int], done: wp.array[int], 
 _ORDER_MB_BUF = {}
 
 
-def _order(d: types.Data, m: types.Model | None = None) -> wp.array:
+def _order(d: types.Data, m: types.Model | None = None, nefc: wp.array | None = None) -> wp.array:
   """Worlds in buckets of decreasing nefc: the longest solves start first."""
   n = d.nworld
   if _ORDER_MB and _ORDER_KEY and _ORDER_VAR == 0 and m is not None and d.nefc.device.is_cuda and n < (1 << 24):
@@ -2239,7 +2239,13 @@ def _order(d: types.Data, m: types.Model | None = None) -> wp.array:
     order = wp.empty(n, dtype=int)
     width = max(1, (d.njmax * (int(m.opt.iterations) + 1) + _ORDER_MB_NB - 1) // _ORDER_MB_NB)
     nb = (n + 255) // 256 * 256
-    wp.launch(_order_mb1, dim=nb, inputs=[d.njmax, width, d.nefc, d.solver_niter, hist], outputs=[keys], block_dim=256)
+    wp.launch(
+      _order_mb1,
+      dim=nb,
+      inputs=[d.njmax, width, d.nefc if nefc is None else nefc, d.solver_niter, hist],
+      outputs=[keys],
+      block_dim=256,
+    )
     wp.launch(_order_mb2, dim=nb, inputs=[keys, hist, done], outputs=[order], block_dim=256)
     return order
   if _ORDER1 and d.nefc.device.is_cuda:  # (one block: shared-memory histogram, no global atomics or memset)
