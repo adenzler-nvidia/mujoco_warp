@@ -3020,6 +3020,8 @@ def fwd_position(m: Model, d: Data, factorize: bool = True, skip_transmission: b
       collision_driver.collision(m, d, awake_prev=awake_prev)
     else:
       d._bp_zero = constraint.counts_buffers(m, d)  # (the per-world broadphase zeroes make_constraint's counters)
+      from mujoco_warp._src import solver_c  # noqa: PLC0415
+
       pre_o = solver_c.pre_order_begin(m, d)  # (the solve's world order next to the contact rows, ORDER_SIDE)
       try:
         collision_driver.collision(m, d)

@@ -93,6 +93,8 @@ _ORDER_SIDE = os.environ.get("MJW_C_ORDER_SIDE", "1") == "1"  # experiment: the 
 
 
 def _pre_order_on(m: types.Model, d: types.Data) -> bool:
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
   waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
   return (
     _ORDER_SIDE
@@ -149,6 +151,8 @@ def pre_order_end(m: types.Model, d: types.Data):
   """After the narrowphase: the rows each contact will take added to the snapshot, then the order, on the side stream;
   the contact rows wait for the snapshot only (solve_c joins the order)."""
   est, side = d._pre_order_est
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
   d._pre_order_est = None
   main = wp.get_stream(d.qacc.device)
   main.wait_stream(side)  # (the snapshot precedes the rows' increments)
