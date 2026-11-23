@@ -968,10 +968,12 @@ _SIDE = {}
 
 
 def _side_stream(device, i: int = 0):
-  if (device.ordinal, i) not in _SIDE:
+  # (one set per main stream: work stepped concurrently on several streams keeps independent side streams)
+  key = (device.ordinal, i, wp.get_stream(device).cuda_stream)
+  if key not in _SIDE:
     prio = int(__import__("os").environ.get(f"MJW_SIDE_PRIO{i}", "0"))  # experiment: lower is higher priority
-    _SIDE[(device.ordinal, i)] = wp.Stream(device, priority=prio)
-  return _SIDE[(device.ordinal, i)]
+    _SIDE[key] = wp.Stream(device, priority=prio)
+  return _SIDE[key]
 
 
 _IDIAG = {}
