@@ -140,6 +140,7 @@ _SRC = r"""
 #define ROT {ROT}
 #define DUMMYW {DUMMYW}
 #define LSC {LSC}
+#define CONVX {CONVX}
 #define PWARP {PWARP}
 #define NRS {NRS}
 #define PW_STRIDE {PW_STRIDE}
@@ -949,6 +950,15 @@ const float QS0 = i0 < NV ? QSM[i0] : 0.f, QS1 = i1 < NV ? QSM[i1] : 0.f;
 #define QS1 QSM[i1]
 #endif
 int niter = 0, first = 1;
+#if PROF  // (slot 23: why the loop ended, 1 alpha 0, 2 improvement, 3 gradient, 4 cap, 5 decrement, 6 exact step)
+#define WHY(c) do {{ if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + 23] = (c); }} while (0)
+#else
+#define WHY(c) do {{}} while (0)
+#endif
+#if CONVX  // (MJW_CN_CONVX: after a full Newton step that kept every zone the gradient is 0 up to rounding: stop
+           // without the zones, J'f and gradient pass that would confirm it)
+int convx = 0;
+#endif
 #if LSC  // (MJW_CN_LSC: the line search's last evaluation is the next iteration's zones and forces)
 int zvalid = 0, c_chg = 0, c_nchg = 0;
 unsigned c_qf = 0u;
@@ -963,6 +973,20 @@ int initp = 1;
 for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #if ROT
  if (!initp) {{
+#endif
+#if CONVX
+  if (UNI(convx)) {{
+    niter++;
+    WHY(6);
+    for (int i = lane; i < NV; i += 32) {{
+      sV[V_GRAD + i] = 0.f;  // (for the outputs: J'f = Ma - qfrc_smooth)
+#if !GALIAS
+      sV[V_JTF + i] = sV[V_MA + i] - QSM[i];
+#endif
+    }}
+    __syncwarp();
+    break;
+  }}
 #endif
   if (PREF & 2) prefetch_records();  // (for J' f, during the zones)
   // zones and forces at the current point (forces to sJv), J' f, whether a zone changed
@@ -2276,6 +2300,9 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   int zs[RT];
   float fz[RT];
   int k0 = 0;
+#if CONVX
+  int ls_acc1 = 0;
+#endif
   if ((LSC & 1) && UNI(-decrement < 0.f)) {{
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
@@ -2309,7 +2336,12 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #endif
       }}
     }}
-    if (__all_sync(FULL, newton && z == zprev)) break;
+    if (__all_sync(FULL, newton && z == zprev)) {{
+#if CONVX
+      ls_acc1 = k == k0 && k0 == 1;  // (alpha 1 kept every row on its piece: the zone set's exact minimizer)
+#endif
+      break;
+    }}
     if (k == LS_MAX) break;
     fd = wsum(fd) + qa1 + 2.f * qa2 * alpha_ls;
     fdd = wsum(fdd) + 2.f * qa2;
@@ -2352,6 +2384,9 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     int r = lane + 32 * t;
     if (r < nefc) JARW(r, rx[t] + alpha * rj[t]);
   }}
+#if CONVX
+  convx = ls_acc1 && alpha == 1.f;
+#endif
 #if LSC & 2
   if (UNI(alpha > 0.f && alpha == alpha_ls && (k0 == 1 || alpha_ls != 0.f))) {{  // (the last evaluation was at alpha)
     c_chg = 0;
@@ -2677,7 +2712,10 @@ def _solve_cn(
     MV3=int(os.environ.get("MJW_CN_MV3", "7")),  # (1: full unroll, k > 1: unroll k)
     ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0),  # (+0.5%)
     DUMMYW=int(_DUMMYW),
-    LSC=int(os.environ.get("MJW_CN_LSC", "1")),  # (bit 0: start at alpha 1, bit 1: carry the zones: +2-4%)
+    LSC=int(os.environ.get("MJW_CN_LSC", "1")),
+    CONVX=int(
+      os.environ.get("MJW_CN_CONVX", "1") == "1" and os.environ.get("MJW_CN_LSC", "1") != "0"
+    ),  # (bit 0: start at alpha 1, bit 1: carry the zones: +2-4%)
     PWARP=pwarp,
     NRS=nrs if nrs else nr,
     PW_STRIDE=pw_stride,
