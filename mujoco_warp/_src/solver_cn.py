@@ -140,6 +140,7 @@ _SRC = r"""
 #define ROT {ROT}
 #define DUMMYW {DUMMYW}
 #define PWARP {PWARP}
+#define NRS {NRS}
 #define PW_STRIDE {PW_STRIDE}
 #define NVH (NV < 32 ? NV : 32)
 // (lanes past the head (y unchanged above the block) and the block's own lanes (set) need no L row)
@@ -264,9 +265,9 @@ static_assert(GJALIAS && !MGLOBAL && !SPARSEM && !SPAD && !JTF4 && !(CPAIR == 0 
 #define PO_L A16(4 * NTRI)
 #define PO_V (PO_L + A16(4 * NTRI))
 #define PO_JAR (PO_V + A16(4 * NVSLOT * NV))
-#define PO_JV (PO_JAR + A16(4 * NR))
-#define PO_D (PO_JV + A16(4 * NR))
-#define PO_MAP (PO_D + (SDD ? A16(4 * NR) : 0))
+#define PO_JV (PO_JAR + A16(4 * NRS))
+#define PO_D (PO_JV + A16(4 * NRS))
+#define PO_MAP (PO_D + (SDD ? A16(4 * NRS) : 0))
 #define PO_ZP (PO_MAP + A16(NR))
 #define PO_GD (PO_ZP + A16(((NR + 63) / 64) * 32))
 #define PO_END (PO_GD + A16(HK))
@@ -302,10 +303,10 @@ volatile __shared__ float spad[SPAD];  // experiment (MJW_CN_SPAD): occupancy se
 #endif
 #if GJALIAS  // (the assembly's staging and the factorization's broadcast live in sJv: dead from the gradient to the
              // line search's J p, MJW_CN_GJALIAS)
-__shared__ float sV[NVSLOT * NV], sJar[NR];
-__shared__ __align__(16) float sJv[NR];
+__shared__ float sV[NVSLOT * NV], sJar[NRS];
+__shared__ __align__(16) float sJv[NRS];
 #else
-__shared__ float sV[NVSLOT * NV], sJar[NR], sJv[NR];
+__shared__ float sV[NVSLOT * NV], sJar[NRS], sJv[NRS];
 #endif
 // the assembly's staging (sGJ) and the factorization's column broadcast (sbx) never live together
 #define NGJ ((HSET ? 3 : 6) * HK)
@@ -320,7 +321,7 @@ __shared__ __align__(16) float sGJbx[(NGJ > 2 * (HS + 32)) ? (NGJ > 128 ? NGJ : 
 #endif
 // sMap: the contact slot (>= 0), or a single-entry row: -1 - dof (entry +1), -65 - dof (entry -1)
 #if SDD  // (MJW_CN_SDD: the rows' D in shared memory: +512 B)
-__shared__ float sDd[NR];
+__shared__ float sDd[NRS];
 #endif
 __shared__ signed char sMap[NR];
 // row states, two rows per byte (rows r, r + 32 of one lane: only the owner lane writes them)
@@ -424,13 +425,27 @@ auto kind = [&](int r) {{ return r < ne ? 0 : (r < ne + nf ? 1 : 2); }};
 float* Mrow = ROW(float, Mg, w);
 #endif
 const float* QSM = ROW(const float, qfrc_smooth_in, w);
+const float* Dg = ROW(const float, efc_D_in, w);
 #if SDD
 #pragma unroll 1
-for (int r = lane; r < min(nefc, NR); r += 32) sDd[r] = ROW(const float, efc_D_in, w)[r];  // (fallback worlds: NR)
+for (int r = lane; r < min(nefc, NRS); r += 32) sDd[r] = Dg[r];  // (rows past NRS: Dg)
 __syncwarp();
-const float* D = sDd;
+#define DR(r) ((r) < NRS ? sDd[(r) < NRS ? (r) : 0] : Dg[r])
 #else
-const float* D = ROW(const float, efc_D_in, w);
+#define DR(r) Dg[r]
+#endif
+#if NRS < NR  // (MJW_CN_NRS: rows past NRS, the rare heavy worlds', in global scratch: shared memory for NRS rows)
+float* const gJv = ROW(float, rowx_io, w);
+float* const gJar = gJv + (NR - NRS);
+#define JVR(r) ((r) < NRS ? sJv[(r) < NRS ? (r) : 0] : gJv[(r) >= NRS ? (r) - NRS : 0])
+#define JARR(r) ((r) < NRS ? sJar[(r) < NRS ? (r) : 0] : gJar[(r) >= NRS ? (r) - NRS : 0])
+#define JVW(r, v) do {{ const int _r = (r); const float _v = (v); if (_r < NRS) sJv[_r] = _v; else gJv[_r - NRS] = _v; }} while (0)
+#define JARW(r, v) do {{ const int _r = (r); const float _v = (v); if (_r < NRS) sJar[_r] = _v; else gJar[_r - NRS] = _v; }} while (0)
+#else
+#define JVR(r) sJv[r]
+#define JARR(r) sJar[r]
+#define JVW(r, v) (sJv[r] = (v))
+#define JARW(r, v) (sJar[r] = (v))
 #endif
 const float* FL = ROW(const float, efc_frictionloss_in, w);
 // the slot records (strided: constraint.contact_hand packs meta and mask)
@@ -772,10 +787,10 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
       int r0 = (int)m.x, nr = (int)m.y;
       u1 *= m.z;
       u2 *= m.w;
-      sJv[r0] = un + u1;
-      if (nr > 1) sJv[r0 + 1] = un - u1;
-      if (nr > 2) sJv[r0 + 2] = un + u2;
-      if (nr > 3) sJv[r0 + 3] = un - u2;
+      JVW(r0, un + u1);
+      if (nr > 1) JVW(r0 + 1, un - u1);
+      if (nr > 2) JVW(r0 + 2, un + u2);
+      if (nr > 3) JVW(r0 + 3, un - u2);
     }}
   }}
 #elif JV4 && HK % 4 == 0
@@ -826,10 +841,10 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
     int r0 = (int)m.x, nr = (int)m.y;
     u1 *= m.z;
     u2 *= m.w;
-    sJv[r0] = un + u1;
-    if (nr > 1) sJv[r0 + 1] = un - u1;
-    if (nr > 2) sJv[r0 + 2] = un + u2;
-    if (nr > 3) sJv[r0 + 3] = un - u2;
+    JVW(r0, un + u1);
+    if (nr > 1) JVW(r0 + 1, un - u1);
+    if (nr > 2) JVW(r0 + 2, un + u2);
+    if (nr > 3) JVW(r0 + 3, un - u2);
   }}
 #else
   for (int c = lane; c < ncw; c += 32) {{
@@ -853,14 +868,14 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
     int r0 = (int)m.x, nr = (int)m.y;
     u1 *= m.z;
     u2 *= m.w;
-    sJv[r0] = un + u1;
-    if (nr > 1) sJv[r0 + 1] = un - u1;
-    if (nr > 2) sJv[r0 + 2] = un + u2;
-    if (nr > 3) sJv[r0 + 3] = un - u2;
+    JVW(r0, un + u1);
+    if (nr > 1) JVW(r0 + 1, un - u1);
+    if (nr > 2) JVW(r0 + 2, un + u2);
+    if (nr > 3) JVW(r0 + 3, un - u2);
   }}
 #endif
   for (int r = lane; r < nefc; r += 32)
-    if (sMap[r] < 0) sJv[r] = sCoef(r) * sV[off + sDof(r)];
+    if (sMap[r] < 0) JVW(r, sCoef(r) * sV[off + sDof(r)]);
   __syncwarp();
 }};
 
@@ -877,13 +892,13 @@ for (int c = lane; c < ncw; c += 32) {{
   const float4 q = *reinterpret_cast<const float4*>(HJQ + 4 * c);
   const int r0 = (int)m.x, nr = (int)m.y;
   const float un = q.x, u1 = q.y * m.z, u2 = q.z * m.w;
-  sJv[r0] = un + u1;
-  if (nr > 1) sJv[r0 + 1] = un - u1;
-  if (nr > 2) sJv[r0 + 2] = un + u2;
-  if (nr > 3) sJv[r0 + 3] = un - u2;
+  JVW(r0, un + u1);
+  if (nr > 1) JVW(r0 + 1, un - u1);
+  if (nr > 2) JVW(r0 + 2, un + u2);
+  if (nr > 3) JVW(r0 + 3, un - u2);
 }}
 for (int r = lane; r < nefc; r += 32)
-  if (sMap[r] < 0) sJv[r] = sCoef(r) * sV[V_QACC + sDof(r)];
+  if (sMap[r] < 0) JVW(r, sCoef(r) * sV[V_QACC + sDof(r)]);
 __syncwarp();
 #else
 rows_jv(V_QACC);
@@ -891,7 +906,7 @@ rows_jv(V_QACC);
 const float* AREF = ROW(const float, efc_aref_in, w);
 #if !ROT
 for (int r = lane; r < nefc; r += 32) {{
-  sJar[r] = sJv[r] - AREF[r];
+  JARW(r, JVR(r) - AREF[r]);
   ZSET(r, -1);
 }}
 __syncwarp();
@@ -951,11 +966,11 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   for (int r = lane; r < nefc; r += 32) {{
     float ds, dd;
     const int kr = kind(r);
-    int z = piece(sJar[r], D[r], FLR(r, kr), kr, ds, dd);
+    int z = piece(JARR(r), DR(r), FLR(r, kr), kr, ds, dd);
     if (z != ZGET(r)) {{ chg = 1; nchg++; }}
     if ((z == S_QUAD) != (ZGET(r) == S_QUAD)) qf |= 1u << (r >> 5);
     ZSET(r, z);
-    sJv[r] = -ds;
+    JVW(r, -ds);
   }}
   const int changed = __any_sync(FULL, chg);
   for (int i = lane; i < NV; i += 32) sV[V_JTF + i] = 0.f;
@@ -963,12 +978,12 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   // single-entry rows (few active: one at a time on lane 0)
   for (int t = 0; t < RT && 32 * t < nefc; t++) {{
     int r = lane + 32 * t;
-    unsigned bits = __ballot_sync(FULL, r < nefc && sMap[r] < 0 && sJv[r] != 0.f);
+    unsigned bits = __ballot_sync(FULL, r < nefc && sMap[r] < 0 && JVR(r) != 0.f);
     if (lane == 0)
       while (bits) {{
         int rr = __ffs(bits) - 1 + 32 * t;
         bits &= bits - 1;
-        sV[V_JTF + sDof(rr)] += sCoef(rr) * sJv[rr];
+        sV[V_JTF + sDof(rr)] += sCoef(rr) * JVR(rr);
       }}
   }}
   __syncwarp();
@@ -986,7 +1001,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   for (int c = lane; c < ncw; c += 32) {{
     const float4 m = META(c);
     const int r0 = (int)m.x, nr = (int)m.y;
-    const float f0 = sJv[r0], f1 = nr > 1 ? sJv[r0 + 1] : 0.f, f2 = nr > 2 ? sJv[r0 + 2] : 0.f, f3 = nr > 3 ? sJv[r0 + 3] : 0.f;
+    const float f0 = JVR(r0), f1 = nr > 1 ? JVR(r0 + 1) : 0.f, f2 = nr > 2 ? JVR(r0 + 2) : 0.f, f3 = nr > 3 ? JVR(r0 + 3) : 0.f;
     const float h0 = f0 + f1 + f2 + f3, h1 = m.z * (f0 - f1), h2 = m.w * (f2 - f3);
     unsigned long long mk = MASK(c);
     const float4* J4 = reinterpret_cast<const float4*>(HJ + 3 * c * HK);
@@ -1025,7 +1040,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     if (con) {{
       const float4 m = META(hc);
       const int r0 = (int)m.x, nr = (int)m.y;
-      const float f0 = sJv[r0], f1 = nr > 1 ? sJv[r0 + 1] : 0.f, f2 = nr > 2 ? sJv[r0 + 2] : 0.f, f3 = nr > 3 ? sJv[r0 + 3] : 0.f;
+      const float f0 = JVR(r0), f1 = nr > 1 ? JVR(r0 + 1) : 0.f, f2 = nr > 2 ? JVR(r0 + 2) : 0.f, f3 = nr > 3 ? JVR(r0 + 3) : 0.f;
       const float g0 = f0 + f1 + f2 + f3, g1 = m.z * (f0 - f1), g2 = m.w * (f2 - f3);
       hm = MASK(hc);
       const float4* G = reinterpret_cast<const float4*>(HGEO + hc * 20);
@@ -1100,7 +1115,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     if (hc < ncw) {{
       const float4 m = META(hc);
       const int r0 = (int)m.x, nr = (int)m.y;
-      const float f0 = sJv[r0], f1 = nr > 1 ? sJv[r0 + 1] : 0.f, f2 = nr > 2 ? sJv[r0 + 2] : 0.f, f3 = nr > 3 ? sJv[r0 + 3] : 0.f;
+      const float f0 = JVR(r0), f1 = nr > 1 ? JVR(r0 + 1) : 0.f, f2 = nr > 2 ? JVR(r0 + 2) : 0.f, f3 = nr > 3 ? JVR(r0 + 3) : 0.f;
       const float g0 = f0 + f1 + f2 + f3, g1 = m.z * (f0 - f1), g2 = m.w * (f2 - f3);
       const unsigned long long hm = MASK(hc);
       glo = (unsigned)hm;
@@ -1151,7 +1166,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     if (hc < ncw) {{
       float4 m = META(hc);
       int r0 = (int)m.x, nr = (int)m.y;
-      float f0 = sJv[r0], f1 = nr > 1 ? sJv[r0 + 1] : 0.f, f2 = nr > 2 ? sJv[r0 + 2] : 0.f, f3 = nr > 3 ? sJv[r0 + 3] : 0.f;
+      float f0 = JVR(r0), f1 = nr > 1 ? JVR(r0 + 1) : 0.f, f2 = nr > 2 ? JVR(r0 + 2) : 0.f, f3 = nr > 3 ? JVR(r0 + 3) : 0.f;
       g0 = f0 + f1 + f2 + f3;
       g1 = m.z * (f0 - f1);
       g2 = m.w * (f2 - f3);
@@ -1279,7 +1294,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
           for (int t = 0; t < RT; t++)
             if (r < 0 && qb[t]) {{ r = __ffs(qb[t]) - 1 + 32 * t; qb[t] &= qb[t] - 1; }}
           sg[j] = ZGET(r) == S_QUAD ? 1.f : -1.f;
-          const float sd = sqrtf(D[r]);
+          const float sd = sqrtf(DR(r));
           const int mp = sMap[r];
           if (mp < 0) {{
             const int dof = sDof(r);
@@ -1570,7 +1585,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
             for (int t = 0; t < RT; t++)
               if (r < 0 && rb[t]) {{ r = __ffs(rb[t]) - 1 + 32 * t; rb[t] &= rb[t] - 1; }}
           }}
-          const float sd = sqrtf(D[r]);
+          const float sd = sqrtf(DR(r));
           const int mp = sMap[r];
           if (mp < 0) {{
             const int dof = sDof(r);
@@ -1656,7 +1671,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
           bits &= bits - 1;
           float cf = sCoef(rr);
           int de = TRI(sDof(rr), sDof(rr));
-          sL[de] += D[rr] * cf * cf;
+          sL[de] += DR(rr) * cf * cf;
         }}
     }}
     __syncwarp();
@@ -1668,10 +1683,10 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       if (hc < ncw) {{
         float4 m = META(hc);
         int r0 = (int)m.x, nr = (int)m.y;
-        float d0 = ZGET(r0) == S_QUAD ? D[r0] : 0.f;
-        float d1 = nr > 1 && ZGET(r0 + 1) == S_QUAD ? D[r0 + 1] : 0.f;
-        float d2 = nr > 2 && ZGET(r0 + 2) == S_QUAD ? D[r0 + 2] : 0.f;
-        float d3 = nr > 3 && ZGET(r0 + 3) == S_QUAD ? D[r0 + 3] : 0.f;
+        float d0 = ZGET(r0) == S_QUAD ? DR(r0) : 0.f;
+        float d1 = nr > 1 && ZGET(r0 + 1) == S_QUAD ? DR(r0 + 1) : 0.f;
+        float d2 = nr > 2 && ZGET(r0 + 2) == S_QUAD ? DR(r0 + 2) : 0.f;
+        float d3 = nr > 3 && ZGET(r0 + 3) == S_QUAD ? DR(r0 + 3) : 0.f;
         k0 = d0 + d1 + d2 + d3;
         k1 = m.z * (d0 - d1);
         k2 = m.z * m.z * (d0 + d1);
@@ -2205,7 +2220,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   if (initp) {{  // (the entry pass: Ma = M qacc, Jar = J qacc - aref)
     for (int i = lane; i < NV; i += 32) sV[V_MA + i] = sV[V_MP + i];
     for (int r = lane; r < nefc; r += 32) {{
-      sJar[r] = sJv[r] - AREF[r];
+      JARW(r, JVR(r) - AREF[r]);
       ZSET(r, -1);
     }}
     __syncwarp();
@@ -2225,9 +2240,9 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     int r = lane + 32 * t;
     rx[t] = rj[t] = rD[t] = 0.f;
     if (r < nefc) {{
-      rx[t] = sJar[r];
-      rj[t] = sJv[r];
-      rD[t] = D[r];
+      rx[t] = JARR(r);
+      rj[t] = JVR(r);
+      rD[t] = DR(r);
       if (r < ne) {{  // equality rows: always quadratic, part of the Gauss term
         float jvD = rj[t] * rD[t];
         lg1 += jvD * rx[t];
@@ -2298,7 +2313,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #pragma unroll
   for (int t = 0; t < RT; t++) {{
     int r = lane + 32 * t;
-    if (r < nefc) sJar[r] = rx[t] + alpha * rj[t];
+    if (r < nefc) JARW(r, rx[t] + alpha * rj[t]);
   }}
   __syncwarp();
   MARK(7);
@@ -2339,7 +2354,7 @@ int* ST = ROW(int, efc_state_out, w);
 float* FO = ROW(float, efc_force_out, w);
 for (int r = lane; r < nefc; r += 32) {{
   float ds, dd;
-  ST[r] = piece(sJar[r], D[r], FL[r], kind(r), ds, dd);
+  ST[r] = piece(JARR(r), DR(r), FL[r], kind(r), ds, dd);
   FO[r] = -ds;
 }}
 #endif
@@ -2505,6 +2520,7 @@ def _solve_cn(
   prefb: bool = False,
   pwarp: int = 0,
   pw_stride: int = 0,
+  nrs: int = 0,
   layout: tuple = (),
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
@@ -2576,7 +2592,8 @@ def _solve_cn(
     STALE=_STALE,
     SPAD=int(__import__("os").environ.get("MJW_CN_SPAD", "0")),
     GJALIAS=int(
-      __import__("os").environ.get("MJW_CN_GJALIAS", "1") == "1" and nr >= max(3 * hk if _HSET else 6 * hk, 2 * (4 * hv + 32))
+      __import__("os").environ.get("MJW_CN_GJALIAS", "1") == "1"
+      and (nrs or nr) >= max(3 * hk if _HSET else 6 * hk, 2 * (4 * hv + 32))
     ),
     JVG=int(__import__("os").environ.get("MJW_CN_JVG", "0") == "1"),
     FSHFL=int(_FSHFL),
@@ -2596,6 +2613,7 @@ def _solve_cn(
     ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0),  # (+0.5%)
     DUMMYW=int(_DUMMYW),
     PWARP=pwarp,
+    NRS=nrs if nrs else nr,
     PW_STRIDE=pw_stride,
     RSQ=int(os.environ.get("MJW_CN_RSQ", "0") == "1"),  # (neutral)
     HSETG=int(os.environ.get("MJW_CN_HSETG", "1") == "1"),
@@ -2743,6 +2761,7 @@ def _solve_cn(
     hjq_in: wp.array2d[float],
     qprev_io: wp.array2d[float],
     pw_ctr: wp.array[int],
+    rowx_io: wp.array2d[float],
   ): ...
 
   @wp.kernel(
@@ -2848,6 +2867,7 @@ def _solve_cn(
     hjq_in: wp.array2d[float],
     qprev_io: wp.array2d[float],
     pw_ctr: wp.array[int],
+    rowx_io: wp.array2d[float],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -2947,6 +2967,7 @@ def _solve_cn(
       hjq_in,
       qprev_io,
       pw_ctr,
+      rowx_io,
     )
 
   return kernel
@@ -3017,6 +3038,13 @@ def launch(
 
   crows = constraint.crows_active(m, d)
   hgeo = constraint.contact_geo(m, d) if getattr(d, "_hgeo_ok", False) else None  # (this step's contact rows wrote it)
+  nrs = min(_NRS, nr) if _NRS > 0 else nr  # (rows in shared memory; past them, global scratch)
+  rowx = None
+  if nrs < nr:
+    key = (id(d.qacc), "rowx", nr - nrs)
+    if key not in _PW_BUF or _PW_BUF[key][0] is not d.qacc:
+      _PW_BUF[key] = (d.qacc, wp.empty((d.nworld, 2 * (nr - nrs)), dtype=float, device=d.qacc.device))
+    rowx = _PW_BUF[key][1]
   # (the slots' dof bytes in the records' unused second half, written at init)
   dofs = _DOFS and constraint.contact_hand(m, d) is not None and _HK_OF(m) % 4 == 0 and _HK_OF(m) <= 32
   hjq = constraint.contact_jq0(m, d) if (getattr(d, "_hjq_ok", False) and not run_qacc_smooth) else None
@@ -3051,8 +3079,9 @@ def launch(
     dofs,
     pre,
     *_pw_config(m, d, nr, hk, sparsem),
+    nrs,
   )
-  pwarp = cn_fac[-2]
+  pwarp = cn_fac[-3]
   pw_ctr = None
   if pwarp:
     key = (id(d.qacc), "pwq")
@@ -3133,6 +3162,7 @@ def launch(
     hjq,
     qprev,
     pw_ctr,
+    rowx,
   ]
   if _BAKE_SOLVE:  # (array layouts as compile-time constants)
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
@@ -3140,7 +3170,7 @@ def launch(
     kernel = _solve_cn(*cn_fac, kin_cn.layout_of(kernel, cn_args))
   if pwarp:  # (one block of pwarp warps per SM, dynamic shared memory for their slices)
     dev = d.qacc.device
-    nbytes = pwarp * cn_fac[-1]
+    nbytes = pwarp * cn_fac[-2]
     hooks = kernel.module.load(dev, block_dim=32 * pwarp).get_kernel_hooks(kernel)  # (the launch's block size)
     if hooks.forward_smem_bytes != nbytes:
       from warp._src.context import runtime  # noqa: PLC0415
@@ -3170,25 +3200,27 @@ def _sdd_on(pwarp: int) -> bool:
   return env == "1" if env is not None else not pwarp
 
 
+_NRS = int(os.environ.get("MJW_CN_NRS", "0"))  # experiment: rows kept in shared memory (0: all NR)
 _PW_BLOCKS = int(os.environ.get("MJW_CN_PW_BLOCKS", "1"))  # (persistent blocks per SM)
 _PW_BUF = {}
 
 
 def _pw_config(m: types.Model, d: types.Data, nr: int, hk: int, sparsem: bool) -> tuple[int, int]:
   """(warps per block, bytes per warp) of the persistent solve, or (0, 0)."""
+  nrs = min(_NRS, nr) if _NRS > 0 else nr
   pwarp_env = _PWARP if _PWARP is not None else (-1 if d.qacc.device.arch >= 120 else 0)
   if pwarp_env == 0 or sparsem or _MGLOBAL or _DUMMYW or os.environ.get("MJW_CN_SPAD", "0") != "0":
     return 0, 0
   # (the layout the per-warp slices support: GJALIAS's condition, set staging, no JTF4)
   hv = (max(m.nv - 32, 0) + 1 + 3) // 4
-  gjalias = os.environ.get("MJW_CN_GJALIAS", "1") == "1" and nr >= max(3 * hk if _HSET else 6 * hk, 2 * (4 * hv + 32))
+  gjalias = os.environ.get("MJW_CN_GJALIAS", "1") == "1" and nrs >= max(3 * hk if _HSET else 6 * hk, 2 * (4 * hv + 32))
   if not gjalias or (_CPAIR == 0 and not _HSET) or os.environ.get("MJW_CN_JTF4", "1") == "1" and _jtf4_possible():
     return 0, 0
   a16 = lambda x: (x + 15) // 16 * 16  # noqa: E731
   nv = m.nv
   ntri = nv * (nv + 1) // 2
   nvslot = 4 if os.environ.get("MJW_CN_GALIAS", "1") == "1" else 5
-  stride = 2 * a16(4 * ntri) + a16(4 * nvslot * nv) + 2 * a16(4 * nr) + (a16(4 * nr) if _sdd_on(1) else 0)
+  stride = 2 * a16(4 * ntri) + a16(4 * nvslot * nv) + 2 * a16(4 * nrs) + (a16(4 * nrs) if _sdd_on(1) else 0)
   stride += a16(nr) + a16((nr + 63) // 64 * 32) + a16(hk)
   dev = d.qacc.device
   cap = int(getattr(dev, "max_shared_memory_per_block", 0) or 101376)
