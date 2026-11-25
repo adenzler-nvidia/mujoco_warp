@@ -2276,7 +2276,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   int zs[RT];
   float fz[RT];
   int k0 = 0;
-  if (UNI(-decrement < 0.f)) {{
+  if ((LSC & 1) && UNI(-decrement < 0.f)) {{
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
       const int r = lane + 32 * t;
@@ -2303,7 +2303,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
         z |= s << (3 * t);
         fd += ds * rj[t];
         fdd += dd * rj[t] * rj[t];
-#if LSC
+#if LSC & 2
         zs[t] = s;
         fz[t] = -ds;
 #endif
@@ -2352,7 +2352,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     int r = lane + 32 * t;
     if (r < nefc) JARW(r, rx[t] + alpha * rj[t]);
   }}
-#if LSC
+#if LSC & 2
   if (UNI(alpha > 0.f && alpha == alpha_ls && (k0 == 1 || alpha_ls != 0.f))) {{  // (the last evaluation was at alpha)
     c_chg = 0;
     c_nchg = 0;
@@ -2677,7 +2677,7 @@ def _solve_cn(
     MV3=int(os.environ.get("MJW_CN_MV3", "7")),  # (1: full unroll, k > 1: unroll k)
     ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0),  # (+0.5%)
     DUMMYW=int(_DUMMYW),
-    LSC=int(os.environ.get("MJW_CN_LSC", "1") == "1"),
+    LSC=int(os.environ.get("MJW_CN_LSC", "3")),  # (bit 0: start at alpha 1, bit 1: carry the zones)
     PWARP=pwarp,
     NRS=nrs if nrs else nr,
     PW_STRIDE=pw_stride,
