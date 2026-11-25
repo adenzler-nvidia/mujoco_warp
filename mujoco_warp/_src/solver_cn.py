@@ -3038,13 +3038,6 @@ def launch(
 
   crows = constraint.crows_active(m, d)
   hgeo = constraint.contact_geo(m, d) if getattr(d, "_hgeo_ok", False) else None  # (this step's contact rows wrote it)
-  nrs = min(_NRS, nr) if _NRS > 0 else nr  # (rows in shared memory; past them, global scratch)
-  rowx = None
-  if nrs < nr:
-    key = (id(d.qacc), "rowx", nr - nrs)
-    if key not in _PW_BUF or _PW_BUF[key][0] is not d.qacc:
-      _PW_BUF[key] = (d.qacc, wp.empty((d.nworld, 2 * (nr - nrs)), dtype=float, device=d.qacc.device))
-    rowx = _PW_BUF[key][1]
   # (the slots' dof bytes in the records' unused second half, written at init)
   dofs = _DOFS and constraint.contact_hand(m, d) is not None and _HK_OF(m) % 4 == 0 and _HK_OF(m) <= 32
   hjq = constraint.contact_jq0(m, d) if (getattr(d, "_hjq_ok", False) and not run_qacc_smooth) else None
@@ -3058,6 +3051,13 @@ def launch(
       qprev = d._qprev = wp.clone(d.qacc_warmstart)
   d._warm_done = warmout
   sparsem = _SPARSEM and getattr(m, "_msp", None) is not None and not _MGLOBAL
+  nrs = _nrs(nr, bool(_pw_config(m, d, nr, hk, sparsem)[0]))  # (rows in shared memory; past them, global scratch)
+  rowx = None
+  if nrs < nr:
+    key = (id(d.qacc), "rowx", nr - nrs)
+    if key not in _PW_BUF or _PW_BUF[key][0] is not d.qacc:
+      _PW_BUF[key] = (d.qacc, wp.empty((d.nworld, 2 * (nr - nrs)), dtype=float, device=d.qacc.device))
+    rowx = _PW_BUF[key][1]
   cn_fac = (
     m.nv,
     d.njmax,
@@ -3200,14 +3200,23 @@ def _sdd_on(pwarp: int) -> bool:
   return env == "1" if env is not None else not pwarp
 
 
-_NRS = int(os.environ.get("MJW_CN_NRS", "0"))  # experiment: rows kept in shared memory (0: all NR)
+# experiment: rows kept in shared memory, the rest in global scratch (0: all NR); default 96 with persistent warps
+# (Blackwell: 14 -> 15 worlds per SM, step -2.5%), all NR otherwise (L40S: 13 worlds per SM do not pay)
+_NRS = int(os.environ["MJW_CN_NRS"]) if "MJW_CN_NRS" in os.environ else None
+
+
+def _nrs(nr: int, pw: bool) -> int:
+  n = _NRS if _NRS is not None else (96 if pw else 0)
+  return min(n, nr) if n > 0 else nr
+
+
 _PW_BLOCKS = int(os.environ.get("MJW_CN_PW_BLOCKS", "1"))  # (persistent blocks per SM)
 _PW_BUF = {}
 
 
 def _pw_config(m: types.Model, d: types.Data, nr: int, hk: int, sparsem: bool) -> tuple[int, int]:
   """(warps per block, bytes per warp) of the persistent solve, or (0, 0)."""
-  nrs = min(_NRS, nr) if _NRS > 0 else nr
+  nrs = _nrs(nr, True)
   pwarp_env = _PWARP if _PWARP is not None else (-1 if d.qacc.device.arch >= 120 else 0)
   if pwarp_env == 0 or sparsem or _MGLOBAL or _DUMMYW or os.environ.get("MJW_CN_SPAD", "0") != "0":
     return 0, 0
