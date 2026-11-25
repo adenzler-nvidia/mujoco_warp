@@ -139,6 +139,7 @@ _SRC = r"""
 #define MV3 {MV3}
 #define ROT {ROT}
 #define DUMMYW {DUMMYW}
+#define LSC {LSC}
 #define PWARP {PWARP}
 #define NRS {NRS}
 #define PW_STRIDE {PW_STRIDE}
@@ -948,6 +949,10 @@ const float QS0 = i0 < NV ? QSM[i0] : 0.f, QS1 = i1 < NV ? QSM[i1] : 0.f;
 #define QS1 QSM[i1]
 #endif
 int niter = 0, first = 1;
+#if LSC  // (MJW_CN_LSC: the line search's last evaluation is the next iteration's zones and forces)
+int zvalid = 0, c_chg = 0, c_nchg = 0;
+unsigned c_qf = 0u;
+#endif
 unsigned h0q = 0u;  // (CAP: bit t, row lane + 32 t quadratic in the factored H)
 float id0 = 1.f, id1 = 1.f;
 float improvement = 0.f, alpha = 1.f;
@@ -963,6 +968,14 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   // zones and forces at the current point (forces to sJv), J' f, whether a zone changed
   int chg = 0, nchg = 0;
   unsigned qf = 0u;  // (UPD: this lane's rows, bit t: row lane + 32 t, whose quadratic membership changed)
+#if LSC
+  if (zvalid) {{
+    chg = c_chg;
+    nchg = c_nchg;
+    qf = c_qf;
+    zvalid = 0;
+  }} else
+#endif
   for (int r = lane; r < nefc; r += 32) {{
     float ds, dd;
     const int kr = kind(r);
@@ -2257,7 +2270,27 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   // kept every row on its piece
   float alpha_ls = 0.f, a_lo = 0.f, a_hi = 1.0e30f, d0 = 0.f;
   int zprev = 0, newton = 0;
+#if LSC
+  // (no evaluation at alpha 0: the zones there are the stored ones, the slope is -decrement, and for the Newton
+  // direction of this zone set the curvature is +decrement: the first trial is alpha 1)
+  int zs[RT];
+  float fz[RT];
+  int k0 = 0;
+  if (UNI(-decrement < 0.f)) {{
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      const int r = lane + 32 * t;
+      if (r >= ne && r < nefc) zprev |= ZGET(r) << (3 * t);
+    }}
+    d0 = -decrement;
+    alpha_ls = 1.f;
+    newton = 1;
+    k0 = 1;
+  }}
+  for (int k = k0; k <= LS_MAX; k++) {{
+#else
   for (int k = 0; k <= LS_MAX; k++) {{
+#endif
     float fd = 0.f, fdd = 0.f;
     int z = 0;
 #pragma unroll
@@ -2270,6 +2303,10 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
         z |= s << (3 * t);
         fd += ds * rj[t];
         fdd += dd * rj[t] * rj[t];
+#if LSC
+        zs[t] = s;
+        fz[t] = -ds;
+#endif
       }}
     }}
     if (__all_sync(FULL, newton && z == zprev)) break;
@@ -2315,6 +2352,34 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     int r = lane + 32 * t;
     if (r < nefc) JARW(r, rx[t] + alpha * rj[t]);
   }}
+#if LSC
+  if (UNI(alpha > 0.f && alpha == alpha_ls && (k0 == 1 || alpha_ls != 0.f))) {{  // (the last evaluation was at alpha)
+    c_chg = 0;
+    c_nchg = 0;
+    c_qf = 0u;
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      const int r = lane + 32 * t;
+      if (r < nefc) {{
+        int zn;
+        float fn;
+        if (r < ne) {{  // (equality rows: quadratic, not in the line search's loop)
+          zn = S_QUAD;
+          fn = -rD[t] * (rx[t] + alpha * rj[t]);
+        }} else {{
+          zn = zs[t];
+          fn = fz[t];
+        }}
+        const int zo = ZGET(r);
+        if (zn != zo) {{ c_chg = 1; c_nchg++; }}
+        if ((zn == S_QUAD) != (zo == S_QUAD)) c_qf |= 1u << t;
+        ZSET(r, zn);
+        JVW(r, fn);
+      }}
+    }}
+    zvalid = 1;
+  }}
+#endif
   __syncwarp();
   MARK(7);
 }}
@@ -2612,6 +2677,7 @@ def _solve_cn(
     MV3=int(os.environ.get("MJW_CN_MV3", "7")),  # (1: full unroll, k > 1: unroll k)
     ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0),  # (+0.5%)
     DUMMYW=int(_DUMMYW),
+    LSC=int(os.environ.get("MJW_CN_LSC", "1") == "1"),
     PWARP=pwarp,
     NRS=nrs if nrs else nr,
     PW_STRIDE=pw_stride,
