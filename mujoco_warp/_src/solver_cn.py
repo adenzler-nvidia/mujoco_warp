@@ -2677,7 +2677,7 @@ def _solve_cn(
     MV3=int(os.environ.get("MJW_CN_MV3", "7")),  # (1: full unroll, k > 1: unroll k)
     ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0),  # (+0.5%)
     DUMMYW=int(_DUMMYW),
-    LSC=int(os.environ.get("MJW_CN_LSC", "3")),  # (bit 0: start at alpha 1, bit 1: carry the zones)
+    LSC=int(os.environ.get("MJW_CN_LSC", "1")),  # (bit 0: start at alpha 1, bit 1: carry the zones: +2-4%)
     PWARP=pwarp,
     NRS=nrs if nrs else nr,
     PW_STRIDE=pw_stride,
