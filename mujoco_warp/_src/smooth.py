@@ -482,6 +482,11 @@ _LEAN = __import__("os").environ.get("MJW_LEAN") == "1"
 # experiment: the fused kinematics builds M one entry per lane (MJW_KIN_MELEM=0: per dof along ancestors)
 _M_ELEM = __import__("os").environ.get("MJW_KIN_MELEM", "1") == "1"
 _KIN_FUSED_MAX_BODY = 256
+
+
+def _kin_fits(m: Model) -> bool:
+  """The fused kinematics' static shared memory (both kernels' worst case) fits the 48 KB static limit."""
+  return m.nbody <= _KIN_FUSED_MAX_BODY and 4 * (53 * m.nbody + 20 * m.nv + 6 * m.njnt + m.nu) <= 48 * 1024
 _KIN_LEVELS = {}
 
 
@@ -1045,7 +1050,7 @@ def split_collision(m: Model, d: Data) -> bool:
   return (
     d.nworld <= (_SPLIT_COL if _SPLIT_COL >= 0 else 32 * d.qpos.device.sm_count)
     and d.qpos.device.is_cuda
-    and kin_cn._KIN_NATIVE
+    and kin_cn.native_ok(m)
     and _M_ELEM
     and _KIN_FUSED
     and position_fused_supported(m, d)
@@ -1074,7 +1079,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   vel = False
   frc = False
   rows = 0
-  if kin_cn._KIN_NATIVE and _M_ELEM:
+  if kin_cn.native_ok(m) and _M_ELEM:
     # com_vel and rne in the same kernel (qvel does not change before fwd_velocity); com_vel_rne skips once
     vel = with_com and kin_cn._KIN_VEL and velocity_fused_supported(m, d) and not (m.opt.enableflags & EnableBit.SLEEP)
     frc = vel and getattr(d, "_in_forward", False) and kin_cn.frc_supported(m, d)
@@ -1112,7 +1117,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   d._kin_frc = frc
   d._kin_velderiv = _velderiv_buffer(m, d) if (frc and not (_LEAN and kin_cn._KIN_SKIP & 64 and kin_cn.skip64_ok())) else None
   d._kin_idiag = _idiag_buffer(m, d) if frc else None
-  native = kin_cn._KIN_NATIVE and _M_ELEM
+  native = kin_cn.native_ok(m) and _M_ELEM
   extra = [
     m.opt.gravity,
     m.body_dofadr,
@@ -1196,8 +1201,9 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     d.xfrc_applied if getattr(d, "_kin_ftf", False) else None,
   ]
   d._kin_rows = rows
-  if not native:
+  if not native:  # (the Warp kernel takes none of extra: it zeroes no counters)
     extra = []
+    d._col_zeroed = d._fb_zeroed = False
   com_outputs = [d.subtree_com, d.cinert, d.cdof, d.crb, d.M] if with_com else [None, None, None, None, None]
   pk = m._kin_pack if native and kin_cn.pack_level(m) else None  # (kin_cn PACK: the packed tables in their places)
   kin_args = [
@@ -1278,7 +1284,7 @@ _SIDE_QSM = __import__("os").environ.get("MJW_SIDE_QSM", "1") == "1"  # (qacc_sm
 
 def position_fused_supported(m: Model, d: Data) -> bool:
   """Whether fwd_kinematics computes kinematics, com_pos and crb in one fused kernel."""
-  if not _KIN_FUSED or m.nbody > _KIN_FUSED_MAX_BODY or m.nflex or taped():
+  if not _KIN_FUSED or not _kin_fits(m) or m.nflex or taped():
     return False
   if not d.qpos.device.is_cuda or (m.opt.enableflags & EnableBit.SLEEP):
     return False
@@ -1613,7 +1619,7 @@ def _post_fused(nbody: int, gravity: bool):
 
 def _post_fused_launch(m: Model, d: Data) -> bool:
   """rne_postconstraint's cacc and cfrc_int passes as _post_fused, if it takes the model."""
-  if not _KIN_FUSED or m.nbody > _KIN_FUSED_MAX_BODY or not d.qpos.device.is_cuda or taped():
+  if not _KIN_FUSED or not _kin_fits(m) or not d.qpos.device.is_cuda or taped():
     return False
   if 18 * m.nbody * 4 > _POS_FUSED_MAX_SHARED:
     return False
@@ -1645,7 +1651,7 @@ def _post_fused_launch(m: Model, d: Data) -> bool:
 
 def velocity_fused_supported(m: Model, d: Data) -> bool:
   """Whether fwd_velocity computes com_vel and rne in one fused kernel."""
-  if not _KIN_FUSED or m.nbody > _KIN_FUSED_MAX_BODY or not d.qpos.device.is_cuda or taped():
+  if not _KIN_FUSED or not _kin_fits(m) or not d.qpos.device.is_cuda or taped():
     return False
   return 24 * m.nbody <= _POS_FUSED_MAX_SHARED
 
@@ -1737,7 +1743,7 @@ def kinematics2(m: Model, d: Data):
 @event_scope
 def kinematics(m: Model, d: Data):
   """Computes forward kinematics for bodies, inertial frames, geoms, and sites."""
-  if _KIN_FUSED and m.nbody <= _KIN_FUSED_MAX_BODY and d.qpos.device.is_cuda and not taped():
+  if _KIN_FUSED and _kin_fits(m) and d.qpos.device.is_cuda and not taped():
     _launch_kinematics_fused(m, d, with_com=False)
     return
   kinematics1(m, d)
@@ -6321,7 +6327,7 @@ def subtree_vel(m: Model, d: Data):
   Sums each body's linear and angular momentum over its subtree, taking the angular momentum
   about the subtree center of mass.
   """
-  if _KIN_FUSED and m.nbody <= _KIN_FUSED_MAX_BODY and d.qpos.device.is_cuda and not taped():
+  if _KIN_FUSED and _kin_fits(m) and d.qpos.device.is_cuda and not taped():
     wp.launch_tiled(
       _subtree_vel_fused(m.nbody),
       dim=d.nworld,

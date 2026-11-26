@@ -123,6 +123,30 @@ class NativeTest(parameterized.TestCase):
     self.assertTrue(np.isfinite(out[0]).all() and np.isfinite(out[1]).all())
     np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
 
+  @parameterized.parameters((12, True), (12, False), (125, True))
+  def test_kinematics_contact_count(self, nbody, native):
+    """Fused kinematics with the native kernel or the Warp one (which zeroes no counters), and a model too large
+    for either kernel's static shared memory: contacts as MuJoCo C."""
+    from mujoco_warp._src import kin_cn  # noqa: PLC0415
+
+    b = "".join(
+      f'<body pos="{(i % 10) * 0.3} {(i // 10) * 0.3} 0.095"><freejoint/><geom type="sphere" size=".1"/></body>'
+      for i in range(nbody)
+    )
+    mjm = mujoco.MjModel.from_xml_string(f'<mujoco><worldbody><geom type="plane" size="5 5 .1"/>{b}</worldbody></mujoco>')
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    on = kin_cn._KIN_NATIVE
+    try:
+      kin_cn._KIN_NATIVE = native
+      m = mjw.put_model(mjm)
+      d = mjw.put_data(mjm, mjd, nworld=2, nconmax=2 * nbody, njmax=8 * nbody)
+      for _ in range(2):
+        mjw.forward(m, d)
+    finally:
+      kin_cn._KIN_NATIVE = on
+    self.assertEqual(d.nacon.numpy()[0], 2 * mjd.ncon)
+
   def test_capture_first(self):
     """A step captured without an eager call first matches the eager step."""
     mjm = mujoco.MjModel.from_xml_string(_XML.format(jacobian="sparse"))

@@ -71,6 +71,11 @@ def rows_supported(m: types.Model, d: types.Data) -> int:
   )  # experiment (lean): outputs not to write, see SKIP
 
 
+def native_ok(m: types.Model) -> bool:
+  """Whether the kernel's static shared memory (worst case over its layouts) fits the 48 KB static limit."""
+  return _KIN_NATIVE and 4 * (53 * m.nbody + 20 * m.nv + 6 * m.njnt + m.nu) <= 48 * 1024
+
+
 def frc_supported(m: types.Model, d: types.Data) -> bool:
   dis = m.opt.disableflags
   return (
