@@ -35,6 +35,7 @@ _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and f
 _LS_MAX = 40
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "2"))  # (warps per world)
 _CAP = int(os.environ.get("MJW_CB_CAP", "4"))  # (changed rows folded into a solve by Woodbury; more refactor)
+_UPD = os.environ.get("MJW_CB_UPD", "0") == "1"  # (rank-1 updates of the factor instead of Woodbury)
 _CACHE = os.environ.get("MJW_CB_CACHE", "0") == "1"  # (M and J entries in shared memory: fewer worlds per SM)
 _JC = int(os.environ.get("MJW_CB_JC", "1024"))  # (Jacobian entries cached per world; more: global reads)
 
@@ -69,7 +70,8 @@ __shared__ int sWr[CAP + 1], sWn[CAP + 1], sWa[CAP + 1];  // (the changed rows: 
 __shared__ float sWs[CAP + 1], sWd[CAP + 1];  // (their sign and sqrt(D))
 __shared__ float sC[(CAP + 1) * (CAP + 1)];
 __shared__ int sZr[CAP + 1], sWz[CAP + 1], sNewc[CAP + 1];  // (cached Z columns' rows; per changed row its column)
-__shared__ float sZ[(CAP > 0 ? CAP : 1) * NV];
+__shared__ float sZ[(CAP > 0 && !UPD ? CAP : 1) * NV];
+__shared__ float sW1[UPD ? NV : 1];
 __shared__ float sMv[NMC];  // (M's entries when they fit)
 __shared__ float sJv[JC];  // (the world's Jacobian entries when they fit)
 __shared__ short sJc[JC];
@@ -451,9 +453,67 @@ woodbury_retry:
       __syncthreads();
     }
     if (prof_out.data && tid == 0) A2(long long, prof_out, w, 7) += 1;
-  } else if (prof_out.data && tid == 0) {
+  } else if (!UPD && prof_out.data && tid == 0) {
     A2(long long, prof_out, w, 6) += k;
   }
+#if UPD
+  // rank-1 updates (downdates) of the factor by the changed rows' sqrt(D) J, one sweep over each row's columns
+  // from its first one to its envelope block's end; the factor keeps them (no capacity), a failed downdate refactors
+  if (k > 0) {
+    for (int c = 0; c < k; c++) {
+      for (int i = tid; i < NV; i += NT) sW1[i] = 0.f;
+      __syncthreads();
+      for (int q = tid; q < sWn[c]; q += NT) sW1[JC_(sWa[c] + q)] = sWd[c] * JV(sWa[c] + q);
+      if (tid == 0) sNch = 1;
+      __syncthreads();
+      const float sg = sWs[c];
+      float wv[NDL];
+#pragma unroll
+      for (int u = 0; u < NDL; u++) wv[u] = tid + NT * u < NV ? sW1[tid + NT * u] : 0.f;
+      int c0 = NV;
+      for (int q = 0; q < sWn[c]; q++) c0 = min(c0, JC_(sWa[c] + q));
+      const int ce = sCE[c0];
+      for (int kk = c0; kk <= ce; kk++) {
+#pragma unroll
+        for (int u = 0; u < NDL; u++) {
+          if (tid + NT * u == kk) {
+            const float lkk = sL[TRI(kk, kk)], wk = wv[u];
+            const float r2 = lkk * lkk + sg * wk * wk;
+            if (r2 <= 1.0e-6f * lkk * lkk) sNch = 0;
+            const float r = sqrtf(fmaxf(r2, MINVAL));
+            sRed[0] = r / lkk;
+            sRed[1] = wk / lkk;
+            sL[TRI(kk, kk)] = r;
+            sID[kk] = 1.f / r;
+          }
+        }
+        __syncthreads();
+        const float cc = sRed[0], ss = sRed[1];
+#pragma unroll
+        for (int u = 0; u < NDL; u++) {
+          const int i = tid + NT * u;
+          if (i < NV && i > kk && i <= ce && ufi[u] <= kk) {
+            const float l = (sL[TRI(i, kk)] + sg * ss * wv[u]) / cc;
+            sL[TRI(i, kk)] = l;
+            wv[u] = cc * wv[u] - ss * l;
+          }
+        }
+        __syncthreads();
+      }
+      if (!sNch) break;
+    }
+    if (!sNch) {  // (a downdate lost definiteness: refactor)
+      refac = true;
+      k = 0;
+      __syncthreads();
+      goto woodbury_retry;
+    }
+#pragma unroll
+    for (int t = 0; t < RT; t++) fq[t] = tid + NT * t < nefc && rs[t] == S_QUAD;
+    if (prof_out.data && tid == 0) A2(long long, prof_out, w, 6) += k;
+    k = 0;
+  }
+#endif
   // the changed rows' Z = H^-1 U columns are kept while the factor is: only rows new to the set are solved for
   int m = 0;
   if (k > 0) {
@@ -710,7 +770,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
   jc = max(1, min(_JC, left // 6)) if _CACHE else 1
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
-    f"#define NWARP {_NWARP}\n#define CAP {_CAP}\n"
+    f"#define NWARP {_NWARP}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
