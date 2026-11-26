@@ -1417,6 +1417,8 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
     fbside = _FBSIDE and _fb_static_safe(m) and getattr(d, "_rows_native", False)
     pre = (_FBPRE and nr < njmax) or fbside
     side = None
+    ev_fb = []
+    order = None
     if pre:
       from mujoco_warp._src import smooth  # noqa: PLC0415
 
@@ -1427,30 +1429,44 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       leanrec_pre = bool(getattr(d, "_leanrec", False))
       main = wp.get_stream(d.qacc.device)
       side = smooth._side_stream(d.qacc.device, 3)
-      side.wait_stream(main)
-      ev_fb = None
-      with wp.ScopedStream(side):
-        if fbside and _FB_LIST:  # (a compact list: the persistent fallback kernels exit at once when it is empty)
-          key4 = (id(d.qacc), "fbl")
-          if key4 not in _FALLBACK or _FALLBACK[key4][0] is not d.qacc:
-            _FALLBACK[key4] = (
-              d.qacc,
-              wp.empty(d.nworld, dtype=int, device=d.qacc.device),
-              wp.zeros(1, dtype=int, device=d.qacc.device),
-            )
-          lst, cnt = _FALLBACK[key4][1], _FALLBACK[key4][2]
-          cnt.zero_()
-          wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr, hand[0], constraint.hand_slots(d)], outputs=[prefb, lst, cnt])
-          nb = _FB_NB if _FB_NB > 0 else 2 * d.qacc.device.sm_count
-          if leanrec_pre:
-            from mujoco_warp._src import contact_cn  # noqa: PLC0415
+      if fbside and _FB_LIST:  # (a compact list: the persistent fallback kernels exit at once when it is empty)
+        key4 = (id(d.qacc), "fbl")
+        if key4 not in _FALLBACK or _FALLBACK[key4][0] is not d.qacc:
+          _FALLBACK[key4] = (
+            d.qacc,
+            wp.empty(d.nworld, dtype=int, device=d.qacc.device),
+            wp.zeros(1, dtype=int, device=d.qacc.device),
+          )
+        lst, cnt = _FALLBACK[key4][1], _FALLBACK[key4][2]
+        nb = _FB_NB if _FB_NB > 0 else 2 * d.qacc.device.sm_count
 
-            contact_cn.fallback_rows_list(m, d, lst, cnt, nb)
-          # the native solve starts after this point: the fallback's few blocks are dispatched first instead of
-          # after the native solve's last wave (where its worlds would be the critical path)
-          ev_fb = side.record_event() if _FB_FIRST else None
-          solver_fused.solve_fused(m, d, order=False, persist=(lst, cnt, nb))
+        def _fallback_chain():  # (on the side stream from here; the marks are done)
+          side.wait_stream(main)
+          with wp.ScopedStream(side):
+            if leanrec_pre:
+              from mujoco_warp._src import contact_cn  # noqa: PLC0415
+
+              contact_cn.fallback_rows_list(m, d, lst, cnt, nb)
+            # the native solve starts after this point: the fallback's few blocks are dispatched first instead of
+            # after the native solve's last wave (where its worlds would be the critical path)
+            if _FB_FIRST:
+              ev_fb.append(side.record_event())
+            solver_fused.solve_fused(m, d, order=False, persist=(lst, cnt, nb))
+
+        marks = (nr, hand[0], constraint.hand_slots(d), prefb, lst, cnt)
+        mb_order = not stale and pre_o is None and _ORDER and waves > _ORDER_WAVES and solver_fused.order_mb_fb_ok(d, m)
+        cnt.zero_()
+        if mb_order:  # (the marks in the order's first kernel, the chain next to its second)
+          order = solver_fused._order(d, m, fb=marks, mid=_fallback_chain)
         else:
+          side.wait_stream(main)
+          with wp.ScopedStream(side):
+            wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr, hand[0], marks[2]], outputs=[prefb, lst, cnt])
+          _fallback_chain()
+          order = _world_order()
+      else:
+        side.wait_stream(main)
+        with wp.ScopedStream(side):
           wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr, hand[0], constraint.hand_slots(d)], outputs=[prefb, None, None])
           mb = 2 * d.qacc.device.sm_count if (fbside and _FB_MB) else 0
           if leanrec_pre:
@@ -1458,10 +1474,11 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
 
             contact_cn.fallback_rows(m, d, prefb, max_blocks=mb)
           solver_fused.solve_fused(m, d, worlds=prefb, order=False, max_blocks=mb)
-
-    order = _world_order()
-    if pre and ev_fb is not None:
-      wp.get_stream(d.qacc.device).wait_event(ev_fb)
+        order = _world_order()
+    else:
+      order = _world_order()
+    for ev in ev_fb:
+      wp.get_stream(d.qacc.device).wait_event(ev)
     solver_cn.launch(
       m,
       d,

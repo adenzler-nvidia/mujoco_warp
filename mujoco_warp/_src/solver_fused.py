@@ -2189,6 +2189,31 @@ def _order_mb1(
   _order_mb_key(njmax, width, nefc_in, niter_in, hist, key_out)
 
 
+@wp.kernel(enable_backward=False, module="unique")
+def _order_mb1_fb(
+  njmax: int,
+  width: int,
+  nefc_in: wp.array[int],
+  niter_in: wp.array[int],
+  hist: wp.array[int],
+  nr: int,
+  hcount_in: wp.array[int],
+  hncs: int,
+  key_out: wp.array[int],
+  prefb_out: wp.array[int],
+  list_out: wp.array[int],
+  count_out: wp.array[int],
+):
+  """_order_mb1 and solver_c._fb_mark in one kernel (the fallback worlds known one kernel earlier)."""
+  _order_mb_key(njmax, width, nefc_in, niter_in, hist, key_out)
+  w = wp.tid()
+  if w < nefc_in.shape[0]:
+    fb = nefc_in[w] > nr or wp.min(hcount_in[w], 127) > hncs
+    prefb_out[w] = wp.where(fb, 1, 0)
+    if fb:
+      list_out[wp.atomic_add(count_out, 0, 1)] = w
+
+
 @wp.func_native(
   """
   constexpr int NB = """
@@ -2231,10 +2256,19 @@ def _order_mb2(key_in: wp.array[int], hist: wp.array[int], done: wp.array[int], 
 _ORDER_MB_BUF = {}
 
 
-def _order(d: types.Data, m: types.Model | None = None, nefc: wp.array | None = None) -> wp.array:
-  """Worlds in buckets of decreasing nefc: the longest solves start first."""
+def order_mb_fb_ok(d: types.Data, m: types.Model | None) -> bool:
+  """Whether _order takes the two-kernel path that can also mark the fallback worlds (fb=...)."""
+  return _ORDER_MB and _ORDER_KEY and _ORDER_VAR == 0 and m is not None and d.nefc.device.is_cuda and d.nworld < (1 << 24)
+
+
+def _order(d: types.Data, m: types.Model | None = None, nefc: wp.array | None = None, fb=None, mid=None) -> wp.array:
+  """Worlds in buckets of decreasing nefc: the longest solves start first.
+
+  fb: (nr, hcount, hncs, prefb, list, count) also marks the fallback worlds (order_mb_fb_ok);
+  mid: called between the two kernels (the fallback chain, concurrent with the second).
+  """
   n = d.nworld
-  if _ORDER_MB and _ORDER_KEY and _ORDER_VAR == 0 and m is not None and d.nefc.device.is_cuda and n < (1 << 24):
+  if order_mb_fb_ok(d, m):
     key = id(d.nefc)
     if key not in _ORDER_MB_BUF or _ORDER_MB_BUF[key][0] is not d.nefc:
       dev = d.nefc.device
@@ -2248,13 +2282,24 @@ def _order(d: types.Data, m: types.Model | None = None, nefc: wp.array | None = 
     order = wp.empty(n, dtype=int)
     width = max(1, (d.njmax * (int(m.opt.iterations) + 1) + _ORDER_MB_NB - 1) // _ORDER_MB_NB)
     nb = (n + 255) // 256 * 256
-    wp.launch(
-      _order_mb1,
-      dim=nb,
-      inputs=[d.njmax, width, d.nefc if nefc is None else nefc, d.solver_niter, hist],
-      outputs=[keys],
-      block_dim=256,
-    )
+    if fb is None:
+      wp.launch(
+        _order_mb1,
+        dim=nb,
+        inputs=[d.njmax, width, d.nefc if nefc is None else nefc, d.solver_niter, hist],
+        outputs=[keys],
+        block_dim=256,
+      )
+    else:
+      wp.launch(
+        _order_mb1_fb,
+        dim=nb,
+        inputs=[d.njmax, width, d.nefc if nefc is None else nefc, d.solver_niter, hist, fb[0], fb[1], fb[2]],
+        outputs=[keys, fb[3], fb[4], fb[5]],
+        block_dim=256,
+      )
+    if mid is not None:
+      mid()
     wp.launch(_order_mb2, dim=nb, inputs=[keys, hist, done], outputs=[order], block_dim=256)
     return order
   if _ORDER1 and d.nefc.device.is_cuda:  # (one block: shared-memory histogram, no global atomics or memset)

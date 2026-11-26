@@ -4917,7 +4917,12 @@ def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
   if m.opt.cone != types.ConeType.PYRAMIDAL or info[1] > 3 or m.nv > 64:
     return False, False
   # efc.J readers after the solve: body transmissions, flex, noslip (sleep, discrete: no fused solver)
-  lean = os.environ.get("MJW_FUSED_HAND_LEAN") != "0" and not m.nacttrnbody and not m.nflex and m.opt.noslip_iterations == 0
+  # (lean Data only: else efc.J stays complete for readers outside the solve)
+  from mujoco_warp._src import smooth  # noqa: PLC0415
+
+  lean_env = os.environ.get("MJW_FUSED_HAND_LEAN")
+  lean = (lean_env == "1" or (lean_env is None and smooth._LEAN)) and not m.nacttrnbody and not m.nflex
+  lean = lean and m.opt.noslip_iterations == 0
   return True, lean
 
 
