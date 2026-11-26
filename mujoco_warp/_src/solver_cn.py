@@ -2360,6 +2360,10 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   }}
   MARK(6);
   float dc = 0.f;
+#if LSC & 4  // (one pass after the line search: the cost change, and the zones and forces at the new point)
+  int zn4[RT];
+  float fn4[RT];
+#endif
 #pragma unroll
   for (int t = 0; t < RT; t++) {{
     int r = lane + 32 * t;
@@ -2367,7 +2371,18 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       int kr = kind(r);
       float fl = FLR(r, kr);
       dc += cost(rx[t] + alpha_ls * rj[t], rD[t], fl, kr) - cost(rx[t], rD[t], fl, kr);
+#if LSC & 4
+      float ds4, dd4;
+      zn4[t] = piece(rx[t] + alpha_ls * rj[t], rD[t], fl, kr, ds4, dd4);
+      fn4[t] = -ds4;
+#endif
     }}
+#if LSC & 4
+    else if (r < ne) {{  // (equality rows: quadratic)
+      zn4[t] = S_QUAD;
+      fn4[t] = -rD[t] * (rx[t] + alpha_ls * rj[t]);
+    }}
+#endif
   }}
   improvement = -(wsum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls);
   alpha = alpha_ls;
@@ -2379,15 +2394,36 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     sV[V_QACC + i] += alpha * sV[V_P + i];
     sV[V_MA + i] += alpha * sV[V_MP + i];
   }}
+#if LSC & 4
+  if (UNI(alpha > 0.f)) {{  // (alpha = alpha_ls: the new point's zones and forces from the pass above)
+    c_chg = 0;
+    c_nchg = 0;
+    c_qf = 0u;
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      const int r = lane + 32 * t;
+      if (r < nefc) {{
+        JARW(r, rx[t] + alpha * rj[t]);
+        const int zo = ZGET(r);
+        if (zn4[t] != zo) {{ c_chg = 1; c_nchg++; }}
+        if ((zn4[t] == S_QUAD) != (zo == S_QUAD)) c_qf |= 1u << t;
+        ZSET(r, zn4[t]);
+        JVW(r, fn4[t]);
+      }}
+    }}
+    zvalid = 1;
+  }}
+#else
 #pragma unroll
   for (int t = 0; t < RT; t++) {{
     int r = lane + 32 * t;
     if (r < nefc) JARW(r, rx[t] + alpha * rj[t]);
   }}
+#endif
 #if CONVX
   convx = ls_acc1 && alpha == 1.f;
 #endif
-#if LSC & 2
+#if (LSC & 2) && !(LSC & 4)
   if (UNI(alpha > 0.f && alpha == alpha_ls && (k0 == 1 || alpha_ls != 0.f))) {{  // (the last evaluation was at alpha)
     c_chg = 0;
     c_nchg = 0;
