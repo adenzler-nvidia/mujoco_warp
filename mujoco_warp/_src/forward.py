@@ -5331,7 +5331,17 @@ def _fwd_acceleration_solve(m: Model, d: Data, enable_sleep: bool, factorize: bo
   elif factorize:
     # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
     store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)
-    smooth.factor_solve_i(m, d, d.M, d.qLD, d.qLDiagInv, d.qacc_smooth, d.qfrc_smooth, store_factor=store_factor)
+    if (
+      _WARP_CHOL
+      and not store_factor
+      and not enable_sleep
+      and not taped()
+      and solver_fused.chol_solve_blocks_supported(m, d)
+      and m.qLD_block_total == d.qLD.shape[1]
+    ):
+      solver_fused.chol_solve_blocks(m, d, d.M, d.qacc_smooth, d.qfrc_smooth)  # (one warp per block)
+    else:
+      smooth.factor_solve_i(m, d, d.M, d.qLD, d.qLDiagInv, d.qacc_smooth, d.qfrc_smooth, store_factor=store_factor)
   else:
     smooth.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
 
