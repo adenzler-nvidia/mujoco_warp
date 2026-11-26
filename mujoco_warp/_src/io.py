@@ -2239,6 +2239,19 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     and not (mjm.ntendon and (np.any(mjm.tendon_limited != 0) or np.any(mjm.tendon_frictionloss != 0)))
     and condims <= {1, 3}
   )
+  # smooth._lean_needs, sensors aside: readers of the body frames / joint axes / actuator forces, of the site frames
+  spatial = bool(np.isin(mjm.wrap_type, (mujoco.mjtWrap.mjWRAP_SITE, mujoco.mjtWrap.mjWRAP_PULLEY)).any())
+  site_trn = bool(np.isin(mjm.actuator_trntype, (mujoco.mjtTrn.mjTRN_SITE, mujoco.mjtTrn.mjTRN_SLIDERCRANK)).any())
+  m._lean_frames = bool(
+    np.isin(mjm.eq_type, (mujoco.mjtEq.mjEQ_CONNECT, mujoco.mjtEq.mjEQ_WELD)).any()
+    or (mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY).any()
+    or spatial
+    or site_trn
+    or mjm.opt.density
+    or mjm.opt.viscosity
+    or np.any(mjm.opt.wind)
+  )
+  m._lean_sites = bool(spatial or site_trn or (mjm.eq_objtype == mujoco.mjtObj.mjOBJ_SITE).any())
   jnt_act = np.full(max(mjm.njnt, 1), -1, dtype=np.int32)  # the joint's actuator (frc_ok: at most one)
   if frc_ok and nact:
     jnt_act[mjm.actuator_trnid[:, 0]] = np.arange(nact)

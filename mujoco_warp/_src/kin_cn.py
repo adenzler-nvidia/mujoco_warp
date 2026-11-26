@@ -98,6 +98,7 @@ _SRC = r"""
 #define NV @NV@
 #define WITH_COM @WITH_COM@
 #define LEAN @LEAN@
+#define SITES @SITES@
 #define KPAD @KPAD@
 #define FLATW @FLATW@
 #define GEOMMODE @GEOMMODE@
@@ -1351,7 +1352,7 @@ for (int g = lane; g < ngeom; g += 32) {  // geom frames (bodies that move)
   }
 }
 #endif
-#if !LEAN
+#if SITES
 for (int s = lane; s < nsite; s += 32) {  // site frames
   const int b = AT1(int, site_bodyid, s);
   float p[3], q[4];
@@ -1741,6 +1742,7 @@ def _kinematics_native(
   bpk: bool = False,
   ftf: bool = False,
   layout: tuple = (),
+  sites: bool = True,
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
   njnt1 = max(njnt, 1)
@@ -1775,6 +1777,7 @@ def _kinematics_native(
     "NV": nv1,
     "WITH_COM": int(with_com),
     "LEAN": int(lean),
+    "SITES": int(sites or not lean),
     "VEL": int(vel and with_com),
     "GRAV": int(grav),
     "VWRITE": int(vwrite),

@@ -36,8 +36,8 @@ from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import EqType
 from mujoco_warp._src.types import JointType
-from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import ObjType
+from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SolverType
 from mujoco_warp._src.types import TendonType
 from mujoco_warp._src.types import TileSet
@@ -479,32 +479,28 @@ def _flex_edges(
 _KIN_FUSED = __import__("os").environ.get("MJW_KIN_FUSED") == "1"
 # experiment: skip Data outputs nothing downstream reads in the fused pipeline (sensors off)
 _LEAN = __import__("os").environ.get("MJW_LEAN") == "1"
-_LEAN_OK = {}
+
+
+def _lean_needs(m: Model) -> Tuple[bool, bool]:
+  """(frames, sites): whether the step reads the body frames, joint axes and actuator forces lean mode skips (enabled
+  sensors, connect / weld equalities, spatial tendons and site / body / slider-crank transmissions (their Jacobians),
+  fluid forces), and the site frames (put_model: io)."""
+  sens = m.nsensor > 0 and not (m.opt.disableflags & DisableBit.SENSOR)
+  return (sens or getattr(m, "_lean_frames", True), sens or getattr(m, "_lean_sites", True))
 
 
 def lean_of(m: Model) -> bool:
-  """Lean mode for this model: none of the skipped outputs (site and body frames, joint axes, actuator forces, contact
-  parameters) has a reader in the step: no enabled sensors, connect / weld equalities, spatial tendons, site / body /
-  slider-crank transmissions or fluid forces."""
+  """Lean kinematics (and contact parameters) for this model: nothing in the step reads the skipped body frames."""
   if not _LEAN:
     return False
-  key = (id(m.body_tree), int(m.opt.disableflags) & DisableBit.SENSOR)
-  ok = _LEAN_OK.get(key)
-  if ok is None:
-    import numpy as np  # noqa: PLC0415
+  if __import__("os").environ.get("MJW_LEAN_FORCE") == "1":  # experiment: lean regardless of readers
+    return True
+  return not _lean_needs(m)[0]
 
-    eq = m.eq_type.numpy() if m.neq else np.zeros(0, int)
-    wrap = m.wrap_type.numpy() if m.wrap_type.shape[0] else np.zeros(0, int)
-    trn = m.actuator_trntype.numpy() if m.nu else np.zeros(0, int)
-    ok = (
-      (m.nsensor == 0 or bool(m.opt.disableflags & DisableBit.SENSOR))
-      and bool(np.isin(eq, (EqType.JOINT, EqType.TENDON)).all())
-      and bool((wrap == WrapType.JOINT).all())
-      and bool(np.isin(trn, (TrnType.JOINT, TrnType.JOINTINPARENT, TrnType.TENDON)).all())
-      and not bool(m.has_fluid)
-    )
-    _LEAN_OK[key] = ok
-  return ok
+
+def sites_of(m: Model) -> bool:
+  """Whether the kinematics writes the site frames: always outside lean mode."""
+  return not lean_of(m) or _lean_needs(m)[1]
 # experiment: the fused kinematics builds M one entry per lane (MJW_KIN_MELEM=0: per dof along ancestors)
 _M_ELEM = __import__("os").environ.get("MJW_KIN_MELEM", "1") == "1"
 _KIN_FUSED_MAX_BODY = 256
@@ -533,8 +529,9 @@ def _kin_levels(m: Model):
 
 
 @cache_kernel
-def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = False, lean: bool = False):
+def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = False, lean: bool = False, sites: bool = True):
   NBODY = nbody
+  SITES = sites or not lean
   LEAN = lean  # skip outputs nothing reads in the fused pipeline (experiment)
   WITH_COM = with_com
   NJNT = max(njnt, 1)
@@ -1003,9 +1000,9 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
       bodyid = site_bodyid[siteid]
       xpos = spos(0, bodyid, wp.vec3())
       xquat = squat(0, bodyid, wp.quat())
-      if wp.static(not LEAN):
+      if wp.static(SITES):
         site_xpos_out[worldid, siteid] = xpos + math.rot_vec_quat(site_pos[worldid % site_pos.shape[0], siteid], xquat)
-      if wp.static(not LEAN):
+      if wp.static(SITES):
         site_xquat_out[worldid, siteid] = math.mul_quat(xquat, site_quat[worldid % site_quat.shape[0], siteid])
 
   return kernel
@@ -1100,7 +1097,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   d._kin_ftf = False
   _, _, nlevel, body_depth = _kin_levels(m)
   lean = lean_of(m)
-  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, lean)
+  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, lean, sites_of(m))
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
   vel = False
@@ -1139,7 +1136,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       kin_cn.ftf_of(m, d, frc, vel) and lean,
     )
     d._kin_ftf = kin_fac[-1]
-    kernel = kin_cn._kinematics_native(*kin_fac)
+    kernel = kin_cn._kinematics_native(*kin_fac, (), sites_of(m))
   d._kin_vel_done = vel
   d._kin_frc = frc
   d._kin_velderiv = _velderiv_buffer(m, d) if (frc and not (lean and kin_cn._KIN_SKIP & 64 and kin_cn.skip64_ok())) else None
@@ -1295,7 +1292,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     *extra,
   ]
   if native and kin_cn._BAKE:  # (array layouts as compile-time constants: kin_cn.layout_of)
-    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args))
+    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites_of(m))
   wp.launch_tiled(
     kernel,
     dim=(kin_cn.persist_grid(d) or d.nworld) if native else d.nworld,
