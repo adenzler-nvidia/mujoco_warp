@@ -1400,7 +1400,8 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
     # skips them) instead of after it under a conditional node (a full barrier)
     # FBSIDE: the worlds the native solve can't take, known before it (more rows than NR or slots), solved on a
     # side stream by grid-stride launches that cost little when there are none: no conditional node (a full barrier)
-    fbside = _FBSIDE and _fb_static_safe(m)
+    # (rows from put_data or the generic contact rows: the native solve may flag any world)
+    fbside = _FBSIDE and _fb_static_safe(m) and getattr(d, "_rows_native", False)
     pre = (_FBPRE and nr < njmax) or fbside
     side = None
     if pre:

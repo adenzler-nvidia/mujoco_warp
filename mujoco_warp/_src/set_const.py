@@ -732,7 +732,8 @@ def set_const(
 
   if groups & (types.SetConstGroup.KIN0 | types.SetConstGroup.INERT0):
     opt = dataclasses.replace(m.opt, enableflags=m.opt.enableflags & ~types.EnableBit.SLEEP)
-    m = dataclasses.replace(m, opt=opt)
+    m0, m = m, dataclasses.replace(m, opt=opt)
+    m.__dict__.update({k: v for k, v in m0.__dict__.items() if k.startswith("_") and k not in m.__dict__})  # (put_model extras)
     qpos_saved = wp.clone(d.qpos)
     mocap_pos_saved = wp.clone(d.mocap_pos) if m.nmocap else None
     mocap_quat_saved = wp.clone(d.mocap_quat) if m.nmocap else None

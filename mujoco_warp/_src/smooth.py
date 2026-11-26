@@ -48,6 +48,7 @@ from mujoco_warp._src.types import vec10
 from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
+from mujoco_warp._src.warp_util import taped
 
 wp.set_module_options({"enable_backward": False})
 
@@ -1276,7 +1277,7 @@ _POS_FUSED_MAX_SHARED = 12288
 
 def position_fused_supported(m: Model, d: Data) -> bool:
   """Whether fwd_kinematics computes kinematics, com_pos and crb in one fused kernel."""
-  if not _KIN_FUSED or m.nbody > _KIN_FUSED_MAX_BODY or m.nflex:
+  if not _KIN_FUSED or m.nbody > _KIN_FUSED_MAX_BODY or m.nflex or taped():
     return False
   if not d.qpos.device.is_cuda or (m.opt.enableflags & EnableBit.SLEEP):
     return False
@@ -1471,7 +1472,7 @@ def _velocity_fused(nbody: int, nv: int, gravity: bool, write_all: bool = True):
 
 def velocity_fused_supported(m: Model, d: Data) -> bool:
   """Whether fwd_velocity computes com_vel and rne in one fused kernel."""
-  if not _KIN_FUSED or m.nbody > _KIN_FUSED_MAX_BODY or not d.qpos.device.is_cuda:
+  if not _KIN_FUSED or m.nbody > _KIN_FUSED_MAX_BODY or not d.qpos.device.is_cuda or taped():
     return False
   return 24 * m.nbody <= _POS_FUSED_MAX_SHARED
 
@@ -1563,7 +1564,7 @@ def kinematics2(m: Model, d: Data):
 @event_scope
 def kinematics(m: Model, d: Data):
   """Computes forward kinematics for bodies, inertial frames, geoms, and sites."""
-  if _KIN_FUSED and m.nbody <= _KIN_FUSED_MAX_BODY and d.qpos.device.is_cuda:
+  if _KIN_FUSED and m.nbody <= _KIN_FUSED_MAX_BODY and d.qpos.device.is_cuda and not taped():
     _launch_kinematics_fused(m, d, with_com=False)
     return
   kinematics1(m, d)

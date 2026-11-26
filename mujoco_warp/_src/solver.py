@@ -43,6 +43,7 @@ from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import efc_threads_per_world
 from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import side_stream
+from mujoco_warp._src.warp_util import taped
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -5495,9 +5496,9 @@ def solve(m: types.Model, d: types.Data):
       island.compute_island_mapping(m, d)
     return
 
-  if solver_c.supported(m, d):
+  if not taped() and solver_c.supported(m, d):
     solver_c.solve_c(m, d)
-  elif _FUSED and solver_fused.supported(m, d):
+  elif _FUSED and not taped() and solver_fused.supported(m, d):
     solver_fused.solve_fused(m, d)
   else:
     ctx = create_solver_context(m, d, inplace_cholesky=True)

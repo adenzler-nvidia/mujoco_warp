@@ -208,3 +208,9 @@ def check_toolkit_driver():
         """,
         stacklevel=2,
       )
+
+
+def taped() -> bool:
+  """Whether a wp.Tape records (the native fast paths have no adjoints and touch more fields)."""
+  rt = wp._src.context.runtime
+  return rt is not None and rt.tape is not None

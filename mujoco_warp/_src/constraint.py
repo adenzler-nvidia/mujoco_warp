@@ -30,6 +30,7 @@ from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import efc_threads_per_world
 from mujoco_warp._src.warp_util import event_scope
+from mujoco_warp._src.warp_util import taped
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -5046,10 +5047,14 @@ def _grp_shfl_xor_f(v: float, off: int) -> float: ...
 def contact_fused_supported(m: types.Model, d: types.Data) -> bool:
   return (
     _CONTACT_FUSED
+    and not taped()
     and m.is_sparse
     and m.nflex == 0
     and not m.flg_surfacevel
     and not m.opt.deterministic
+    # solve_compact (sleep) and noslip read the generic rows' Jacobians
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and m.opt.noslip_iterations == 0
     and d.nefc.device.is_cuda
   )
 
@@ -6269,6 +6274,7 @@ def make_constraint(m: types.Model, d: types.Data):
   d._counts_zeroed = False
   d._kin_rows_done = kin_rows
   d._hand_zeroed = zeroed
+  d._rows_native = True  # (no contact rows outside the native records: solver_c's FBSIDE predicate holds)
   try:
     _make_constraint(m, d, newton, is_discrete, zeroed)
   finally:
@@ -6861,6 +6867,7 @@ def _make_constraint(m: types.Model, d: types.Data, newton: bool, is_discrete: b
 
       has_flex = m.nflex > 0
       contact_fused = contact_fused_supported(m, d)
+      d._rows_native = contact_fused
       if contact_fused and crows_active(m, d):
         hand = contact_hand(m, d)
         hconid, flagged, any_flagged, hab = crows_buffers(d)

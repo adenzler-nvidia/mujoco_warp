@@ -59,6 +59,7 @@ from mujoco_warp._src.types import vec6
 from mujoco_warp._src.types import vec10
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
+from mujoco_warp._src.warp_util import taped
 
 wp.set_module_options({"enable_backward": False})
 
@@ -3144,7 +3145,7 @@ def implicit(m: Model, d: Data):
       outputs=[qDeriv],
     )
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
-    if _WARP_CHOL and solver_fused.chol_solve_blocks_supported(m, d) and m.qLD_block_total == d.qLD.shape[1]:
+    if _WARP_CHOL and not taped() and solver_fused.chol_solve_blocks_supported(m, d) and m.qLD_block_total == d.qLD.shape[1]:
       solver_fused.chol_solve_blocks(m, d, qDeriv, qacc, d.efc.Ma)
     else:
       smooth.factor_solve_i(m, d, qDeriv, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False)
@@ -5360,6 +5361,10 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
 
 def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
   check_discrete(m)
+  prev = getattr(d, "_side_time", None)  # (an earlier forward without _advance, e.g. an RK4 stage: join it)
+  d._side_time = None
+  if prev is not None:
+    wp.get_stream(d.qvel.device).wait_stream(prev)
 
   pre = pre_fused_supported(m, d)
   merged = not pre and merged_supported(m, d)

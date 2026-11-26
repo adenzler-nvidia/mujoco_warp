@@ -34,6 +34,7 @@ import warp as wp
 from mujoco_warp._src import math as smath
 from mujoco_warp._src import smooth
 from mujoco_warp._src import types
+from mujoco_warp._src import warp_util
 from mujoco_warp._src.warp_util import cache_kernel
 
 _QUADRATIC = int(types.ConstraintState.QUADRATIC.value)
@@ -2017,6 +2018,7 @@ def _solve_fused(
 def supported(m: types.Model, d: types.Data) -> bool:
   return (
     d.qacc.device.is_cuda
+    and not warp_util.taped()
     and m.opt.solver == types.SolverType.NEWTON
     and m.opt.cone == types.ConeType.PYRAMIDAL
     and m.opt.integrator != types.IntegratorType.DISCRETE
