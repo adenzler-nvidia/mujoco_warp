@@ -40,6 +40,7 @@ _NWARP = int(os.environ.get("MJW_CB_WARPS", "4"))  # (warps per world)
 _MINB = int(os.environ.get("MJW_CB_MINB", "-1"))
 _CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows taken by updates of the factor; more refactor)
 _UPAR = os.environ.get("MJW_CB_UPAR", "0") == "1"  # experiment (neutral on three_humanoids): side-by-side block updates
+_ENVCAP = os.environ.get("MJW_CB_ENV", "1") == "1"  # (the factor packed by its envelope: more worlds per SM)
 _UPD = os.environ.get("MJW_CB_UPD", "1") == "1"  # (rank-1 updates of the factor; 0: Woodbury)
 _CACHE = os.environ.get("MJW_CB_CACHE", "0") == "1"  # (M and J entries in shared memory: fewer worlds per SM)
 _JC = int(os.environ.get("MJW_CB_JC", "1024"))  # (Jacobian entries cached per world; more: global reads)
@@ -51,7 +52,7 @@ _SRC = r"""
 #define A2(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
 #define A3(T, a, i, j, k) \
   (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1] + (size_t)(k) * (a).strides[2]))
-#define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
+#define TRI(i, j) (sRo[i] + (j))  // (the factor's rows packed by their envelopes)
 #define S_SAT @S_SAT@
 #define S_QUAD @S_QUAD@
 #define S_LNEG @S_LNEG@
@@ -62,7 +63,8 @@ const int tid = threadIdx.x, lane = tid & 31, wrp = tid >> 5;
 const int w = wid;
 long long tp = clock64();
 #define PMARK(k) do { if (prof_out.data) { __syncthreads(); long long tn = clock64(); if (tid == 0) A2(long long, prof_out, w, k) += tn - tp; tp = tn; } } while (0)
-__shared__ float sL[NTRI];
+__shared__ float sLe[ENVCAP];  // (the factor when its envelope fits, else L_scr)
+__shared__ int sRo[NV], sEnv;
 __shared__ float sV[7 * NV];
 __shared__ float sY[NV];
 __shared__ float sJTFw[NWARP * NV];  // (J' f per warp: its rows without atomics)
@@ -252,16 +254,24 @@ if (tid == 0) {
     sCE[i] = e;
   }
   sT = T;
+  int off = 0;
+  for (int i = 0; i < NV; i++) {
+    sRo[i] = off - sF[i];
+    off += i - sF[i] + 1;
+  }
+  sEnv = off;
 }
 __syncthreads();
 const int T = sT;
-int ucs[NDL], uce[NDL], ufi[NDL];
+float* const sL = sEnv <= ENVCAP ? sLe : &A2(float, L_scr, w, 0);
+int ucs[NDL], uce[NDL], ufi[NDL], uro[NDL];
 #pragma unroll
 for (int u = 0; u < NDL; u++) {
   const int i = tid + NT * u;
   ucs[u] = i < NV ? sCS[i] : 0;
   uce[u] = i < NV ? sCE[i] : 0;
   ufi[u] = i < NV ? sF[i] : NV;
+  uro[u] = i < NV ? sRo[i] : 0;
 }
 // L L' x = b (in place allowed), the envelope blocks in lockstep: forward (column-wise), then backward (column k of
 // L' is row k of L from its envelope start; block b's step t its column e_b - t)
@@ -284,7 +294,7 @@ auto solve1 = [&](const float* bvec, float* xvec) {
     for (int u = 0; u < NDL; u++) {
       const int i = tid + NT * u;
       const int kk = ucs[u] + t;
-      if (i < NV && kk < i && ufi[u] <= kk) yv[u] -= sL[TRI(i, kk)] * xvec[kk];
+      if (i < NV && kk < i && ufi[u] <= kk) yv[u] -= sL[uro[u] + kk] * xvec[kk];
     }
     __syncthreads();
   }
@@ -393,9 +403,12 @@ woodbury_retry:
   if (refac) {
     for (int z = tid; z < CAP; z += NT) sZr[z] = -1;
     // H = M + sum over quadratic rows D J' J
-    for (int e = tid; e < NTRI; e += NT) sL[e] = 0.f;
+    for (int e = tid; e < sEnv; e += NT) sL[e] = 0.f;
     __syncthreads();
-    for (int q = tid; q < nM; q += NT) sL[A1(int, M_tri, q)] = MV(q);
+    for (int q = tid; q < nM; q += NT) {
+      const int e = A1(int, M_tri, q);
+      sL[TRI(e >> 16, e & 0xffff)] = MV(q);
+    }
     __syncthreads();
 #pragma unroll
     for (int t = 0; t < RT; t++) {  // (each warp its rows one at a time, the lanes over the row's entry pairs)
@@ -430,8 +443,8 @@ woodbury_retry:
       for (int u = 0; u < NDL; u++) {  // the pivots of this step
         const int i = tid + NT * u;
         if (i < NV && i == ucs[u] + t) {
-          const float dkk = sqrtf(fmaxf(sL[TRI(i, i)] - usq[u], MINVAL));
-          sL[TRI(i, i)] = dkk;
+          const float dkk = sqrtf(fmaxf(sL[uro[u] + i] - usq[u], MINVAL));
+          sL[uro[u] + i] = dkk;
           sID[i] = 1.f / dkk;
         }
       }
@@ -441,7 +454,7 @@ woodbury_retry:
         const int i = tid + NT * u;
         const int kk = ucs[u] + t;
         if (i < NV && kk < i && ufi[u] <= kk) {
-          const float* Li = &sL[TRI(i, 0)];
+          const float* Li = sL + uro[u];
           const float* Lk = &sL[TRI(kk, 0)];
           float e0 = Li[kk], e1 = 0.f, e2 = 0.f, e3 = 0.f;
           int j = max(ufi[u], sF[kk]);
@@ -453,7 +466,7 @@ woodbury_retry:
           }
           for (; j < kk; j++) e0 -= Li[j] * Lk[j];
           const float v = ((e0 + e1) + (e2 + e3)) * sID[kk];
-          sL[TRI(i, kk)] = v;
+          sL[uro[u] + kk] = v;
           usq[u] += v * v;
         }
       }
@@ -520,13 +533,13 @@ woodbury_retry:
         for (int u = 0; u < NDL; u++) {
           const int kk = c0u[u] + st;
           if (ju[u] >= 0 && tid + NT * u == kk) {
-            const float lkk = sL[TRI(kk, kk)], wk = wv[u];
+            const float lkk = sL[uro[u] + kk], wk = wv[u];
             const float r2 = lkk * lkk + sgu[u] * wk * wk;
             if (r2 <= 1.0e-6f * lkk * lkk) sNch = 0;
             const float r = sqrtf(fmaxf(r2, MINVAL));
             sUr[2 * ju[u]] = r / lkk;
             sUr[2 * ju[u] + 1] = wk / lkk;
-            sL[TRI(kk, kk)] = r;
+            sL[uro[u] + kk] = r;
             sID[kk] = 1.f / r;
           }
         }
@@ -536,8 +549,8 @@ woodbury_retry:
           const int i = tid + NT * u, kk = c0u[u] + st;
           if (ju[u] >= 0 && i > kk && kk <= uce[u] && ufi[u] <= kk) {
             const float cc = sUr[2 * ju[u]], ss = sUr[2 * ju[u] + 1];
-            const float l = (sL[TRI(i, kk)] + sgu[u] * ss * wv[u]) / cc;
-            sL[TRI(i, kk)] = l;
+            const float l = (sL[uro[u] + kk] + sgu[u] * ss * wv[u]) / cc;
+            sL[uro[u] + kk] = l;
             wv[u] = cc * wv[u] - ss * l;
           }
         }
@@ -563,13 +576,13 @@ woodbury_retry:
 #pragma unroll
         for (int u = 0; u < NDL; u++) {
           if (tid + NT * u == kk) {
-            const float lkk = sL[TRI(kk, kk)], wk = wv[u];
+            const float lkk = sL[uro[u] + kk], wk = wv[u];
             const float r2 = lkk * lkk + sg * wk * wk;
             if (r2 <= 1.0e-6f * lkk * lkk) sNch = 0;
             const float r = sqrtf(fmaxf(r2, MINVAL));
             sRed[0] = r / lkk;
             sRed[1] = wk / lkk;
-            sL[TRI(kk, kk)] = r;
+            sL[uro[u] + kk] = r;
             sID[kk] = 1.f / r;
           }
         }
@@ -579,8 +592,8 @@ woodbury_retry:
         for (int u = 0; u < NDL; u++) {
           const int i = tid + NT * u;
           if (i < NV && i > kk && i <= ce && ufi[u] <= kk) {
-            const float l = (sL[TRI(i, kk)] + sg * ss * wv[u]) / cc;
-            sL[TRI(i, kk)] = l;
+            const float l = (sL[uro[u] + kk] + sg * ss * wv[u]) / cc;
+            sL[uro[u] + kk] = l;
             wv[u] = cc * wv[u] - ss * l;
           }
         }
@@ -856,21 +869,21 @@ def preferred(m: types.Model, d: types.Data) -> bool:
 
 
 @cache_kernel
-def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bool):
+def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bool, envcap: int):
   nt = 32 * _NWARP
   rt = (njmax + nt - 1) // nt
   ntri = nv * (nv + 1) // 2
   # shared budget (48 KB static): the factor, the vectors, then M's entries and the Jacobian entries if they fit
-  left = 48 * 1024 - 4 * (ntri + (10 + _NWARP + 2 * _CAP) * nv) - 512
+  left = 48 * 1024 - 4 * (envcap + (11 + _NWARP + 2 * _CAP) * nv) - 512
   nmc = nm if 4 * nm <= min(4096, left // 3) and _CACHE else 1
   left -= 4 * nmc
   jc = max(1, min(_JC, left // 6)) if _CACHE else 1
   # (100 KB shared per SM (sm_89, sm_120), 1 KB reserved per block; without the bound the compiler takes registers for
   # fewer worlds than fit: three_humanoids 2300 vs 3270 us per step on RTX PRO 6000)
-  smem = 4 * (ntri + (12 + _NWARP) * nv + nmc) + 6 * jc + 4 * ((_CAP + 1) * (_CAP + 12) + 4 * _NWARP + 4)
+  smem = 4 * (envcap + (13 + _NWARP) * nv + nmc + 8 * (_CAP + 1) + 4 * _NWARP + 4) + 6 * jc  # (a lower bound)
   minb = _MINB if _MINB >= 0 else min(65536 // (64 * nt), 100 * 1024 // (smem + 1024))
   src = (
-    f"#define NV {nv}\n#define NTRI {ntri}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
+    f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define NWARP {_NWARP}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
@@ -921,6 +934,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
     qfrc_constraint_out: wp.array2d[float],
     solver_niter_out: wp.array[int],
     overflow_io: wp.array[int],
+    L_scr: wp.array2d[float],
     prof_out: wp.array2d[wp.int64],
   ): ...
 
@@ -965,6 +979,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
     qfrc_constraint_out: wp.array2d[float],
     solver_niter_out: wp.array[int],
     overflow_io: wp.array[int],
+    L_scr: wp.array2d[float],
     prof_out: wp.array2d[wp.int64],
   ):
     wid, lane = wp.tid()
@@ -1004,6 +1019,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
       qfrc_constraint_out,
       solver_niter_out,
       overflow_io,
+      L_scr,
       prof_out,
     )
 
@@ -1034,9 +1050,13 @@ def _m_aux(m: types.Model):
     tm = np.array([q for c in cols for _, q in c] or [0], dtype=np.int32)
     dev = m.M_colind.device
     hinit = m.M_hinit_i.numpy()
-    tri = np.array([hinit[q] * (hinit[q] + 1) // 2 + colind[q] for q in range(len(hinit))] or [0], dtype=np.int32)
-    _M_AUX[key] = (m.M_colind, tuple(wp.array(a, dtype=int, device=dev) for a in (first, tri, tadr, tk, tm)))
-  return _M_AUX[key][1]
+    tri = np.array([hinit[q] << 16 | colind[q] for q in range(len(hinit))] or [0], dtype=np.int32)
+    # shared capacity for the factor: M's envelope plus the two largest trees coupled by a contact (more: L_scr)
+    menv = int(sum(i - first[i] + 1 for i in range(m.nv)))
+    sizes = [0, 0] + sorted(np.diff([i for i in range(m.nv) if first[i] == i] + [m.nv]).tolist())
+    envcap = min(m.nv * (m.nv + 1) // 2, menv + sizes[-1] * sizes[-2]) if _ENVCAP else m.nv * (m.nv + 1) // 2
+    _M_AUX[key] = (m.M_colind, tuple(wp.array(a, dtype=int, device=dev) for a in (first, tri, tadr, tk, tm)), envcap)
+  return _M_AUX[key][1], _M_AUX[key][2]
 
 
 PROF = None  # (cycles per phase and world: zones, H, factor, solve, LS setup + search, update)
@@ -1046,7 +1066,12 @@ def solve(m: types.Model, d: types.Data):
   from mujoco_warp._src import smooth  # noqa: PLC0415
 
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
-  kernel = _solve_cb(m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d))
+  aux, envcap = _m_aux(m)
+  kernel = _solve_cb(m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d), envcap)
+  ntri = m.nv * (m.nv + 1) // 2
+  scr = getattr(d, "_cb_L", None)
+  if envcap < ntri and (scr is None or scr.shape != (d.nworld, ntri)):
+    scr = d._cb_L = wp.empty((d.nworld, ntri), dtype=float, device=d.qacc.device)
   wp.launch_tiled(
     kernel,
     dim=d.nworld,
@@ -1059,7 +1084,7 @@ def solve(m: types.Model, d: types.Data):
       m.M_rowadr,
       m.M_colind,
       m.M_hinit_i,
-      *_m_aux(m),
+      *aux,
       d.M,
       d.ne,
       d.nf,
@@ -1081,6 +1106,7 @@ def solve(m: types.Model, d: types.Data):
       d.qfrc_constraint,
       d.solver_niter,
       d.overflow,
+      scr if envcap < ntri else None,
       PROF,
     ],
     block_dim=32 * _NWARP,
