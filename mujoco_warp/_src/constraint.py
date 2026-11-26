@@ -4926,7 +4926,7 @@ def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
 
   lean_env = os.environ.get("MJW_FUSED_HAND_LEAN")
   lean = (lean_env == "1" or (lean_env is None and smooth._LEAN)) and not m.nacttrnbody and not m.nflex
-  lean = lean and m.opt.noslip_iterations == 0
+  lean = lean and m.opt.noslip_iterations == 0 and not (m.opt.deterministic & types.DeterminismType.CONSTRAINT)
   # (models with rows the native solve can't take, e.g. equality: their fallback solve reads the contacts' efc.J;
   # with records lean, myoarm's solve gave NaN)
   from mujoco_warp._src import solver_c  # noqa: PLC0415

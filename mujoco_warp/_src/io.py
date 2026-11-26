@@ -2250,6 +2250,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     or mjm.opt.density
     or mjm.opt.viscosity
     or np.any(mjm.opt.wind)
+    or mjm.nflex
+    or mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE  # (the free-body gyro, eff_build)
+    or (  # (implicit_free_body)
+      mjm.opt.integrator in (mujoco.mjtIntegrator.mjINT_IMPLICIT, mujoco.mjtIntegrator.mjINT_IMPLICITFAST)
+      and m.body_freeadr.size > 0
+    )
   )
   m._lean_sites = bool(spatial or site_trn or (mjm.eq_objtype == mujoco.mjtObj.mjOBJ_SITE).any())
   jnt_act = np.full(max(mjm.njnt, 1), -1, dtype=np.int32)  # the joint's actuator (frc_ok: at most one)

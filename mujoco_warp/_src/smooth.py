@@ -486,7 +486,8 @@ def _lean_needs(m: Model) -> Tuple[bool, bool]:
   sensors, connect / weld equalities, spatial tendons and site / body / slider-crank transmissions (their Jacobians),
   fluid forces), and the site frames (put_model: io)."""
   sens = m.nsensor > 0 and not (m.opt.disableflags & DisableBit.SENSOR)
-  return (sens or getattr(m, "_lean_frames", True), sens or getattr(m, "_lean_sites", True))
+  sleep = bool(m.opt.enableflags & EnableBit.SLEEP)  # (the unfused stages read the frames, joint axes)
+  return (sens or sleep or getattr(m, "_lean_frames", True), sens or getattr(m, "_lean_sites", True))
 
 
 def lean_of(m: Model) -> bool:
