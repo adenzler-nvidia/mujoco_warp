@@ -26,6 +26,7 @@ import warp as wp
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
+_OVF = os.environ.get("MJW_CN_OVF", "1") == "1"  # (iteration overflow flags; 0: compiled out, experiment)
 # the solve's register cap (0: none; -1: 128; Warp 1.20's headers give 129, 2-3% slower on sm_89 and sm_120)
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
@@ -1275,7 +1276,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     if (UNI(scale * sqrtf(grad_dot) < tol)) {{ WHY(3); break; }}
     if (niter >= opt_iterations) {{
       WHY(4);
-      if (lane == 0) atomicOr(&overflow_io.data[w], OVF_IT);  // (as solver._solve: the cap without convergence)
+      if (OVF_IT && lane == 0) atomicOr(&overflow_io.data[w], OVF_IT);  // (as solver._solve: the cap without convergence)
       break;
     }}
   }}
@@ -2349,7 +2350,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       break;
     }}
     if (k == LS_MAX) {{
-      if (lane == 0) atomicOr(&overflow_io.data[w], OVF_LS);
+      if (OVF_LS && lane == 0) atomicOr(&overflow_io.data[w], OVF_LS);
       break;
     }}
     fd = wsum(fd) + qa1 + 2.f * qa2 * alpha_ls;
@@ -2798,8 +2799,8 @@ def _solve_cn(
     NJBITS=max(1, njmax.bit_length()),
     HJW=ncs * 3 * hk,
     LS_MAX=_LS_MAX,
-    OVF_IT=int(types.OverflowType.ITERATIONS),
-    OVF_LS=int(types.OverflowType.LS_ITERATIONS),
+    OVF_IT=int(types.OverflowType.ITERATIONS) if _OVF else 0,
+    OVF_LS=int(types.OverflowType.LS_ITERATIONS) if _OVF else 0,
     WARMSTART=int(warmstart),
     RUN_QS=int(run_qacc_smooth),
     MINVAL=repr(float(types.MJ_MINVAL)),

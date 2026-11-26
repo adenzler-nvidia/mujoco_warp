@@ -1349,7 +1349,7 @@ def fallback_flag(m: types.Model, d: types.Data):
     return None
   key = id(d.qacc)
   if key not in _FALLBACK or _FALLBACK[key][0] is not d.qacc:
-    _FALLBACK[key] = (d.qacc, wp.zeros(d.nworld, dtype=int, device=d.qacc.device), wp.zeros(1, dtype=int, device=d.qacc.device))
+    _FALLBACK[key] = (d.qacc, wp.zeros(d.nworld, dtype=int, device=d.qacc.device), wp.zeros(2, dtype=int, device=d.qacc.device))
   return _FALLBACK[key][2]
 
 
@@ -1374,9 +1374,10 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   hand = constraint.contact_hand(m, d)
   key = id(d.qacc)
   if key not in _FALLBACK or _FALLBACK[key][0] is not d.qacc:  # (ids of freed arrays are reused)
-    _FALLBACK[key] = (d.qacc, wp.zeros(d.nworld, dtype=int, device=d.qacc.device), wp.zeros(1, dtype=int, device=d.qacc.device))
+    _FALLBACK[key] = (d.qacc, wp.zeros(d.nworld, dtype=int, device=d.qacc.device), wp.zeros(2, dtype=int, device=d.qacc.device))
   fallback, any_fallback = _FALLBACK[key][1], _FALLBACK[key][2]
-  if not getattr(d, "_fb_zeroed", False):  # (else this step's native kinematics zeroed it: fallback_flag)
+  fb_zeroed = getattr(d, "_fb_zeroed", False)  # (this step's native kinematics zeroed it: fallback_flag)
+  if not fb_zeroed:
     any_fallback.zero_()
   d._fb_zeroed = False
   njmax = d.njmax
@@ -1432,12 +1433,9 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       if fbside and _FB_LIST:  # (a compact list: the persistent fallback kernels exit at once when it is empty)
         key4 = (id(d.qacc), "fbl")
         if key4 not in _FALLBACK or _FALLBACK[key4][0] is not d.qacc:
-          _FALLBACK[key4] = (
-            d.qacc,
-            wp.empty(d.nworld, dtype=int, device=d.qacc.device),
-            wp.zeros(1, dtype=int, device=d.qacc.device),
-          )
-        lst, cnt = _FALLBACK[key4][1], _FALLBACK[key4][2]
+          _FALLBACK[key4] = (d.qacc, wp.empty(d.nworld, dtype=int, device=d.qacc.device))
+        lst = _FALLBACK[key4][1]
+        cnt = any_fallback[1:2]  # (the list count next to the flag: zeroed with it)
         nb = _FB_NB if _FB_NB > 0 else 2 * d.qacc.device.sm_count
 
         def _fallback_chain():  # (on the side stream from here; the marks are done)
@@ -1455,7 +1453,8 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
 
         marks = (nr, hand[0], constraint.hand_slots(d), prefb, lst, cnt)
         mb_order = not stale and pre_o is None and _ORDER and waves > _ORDER_WAVES and solver_fused.order_mb_fb_ok(d, m)
-        cnt.zero_()
+        if not fb_zeroed:
+          cnt.zero_()
         if mb_order:  # (the marks in the order's first kernel, the chain next to its second)
           order = solver_fused._order(d, m, fb=marks, mid=_fallback_chain)
         else:

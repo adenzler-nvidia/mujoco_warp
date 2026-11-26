@@ -220,7 +220,10 @@ const int w = wid;
 if (w < 0) kpad[lane] = 0.f;  // (keeps the padding)
 #endif
 const float* qpos = &AT(float, qpos_in, w, 0);
-if (w == 0 && lane == 0 && any_fallback_out.data) any_fallback_out.data[0] = 0;  // (solver_c.fallback_flag)
+if (w == 0 && lane == 0 && any_fallback_out.data) {{  // (solver_c.fallback_flag: the flag and the list count)
+  any_fallback_out.data[0] = 0;
+  if (any_fallback_out.shape[0] > 1) any_fallback_out.data[1] = 0;
+}}
 KMARK(0);
 if (w == 0 && lane == 0 && ncollision_out.data) {  // (collision follows: smooth._col_counters)
   ncollision_out.data[0] = 0;
