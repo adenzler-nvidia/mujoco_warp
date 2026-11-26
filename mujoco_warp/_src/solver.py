@@ -26,6 +26,7 @@ from mujoco_warp._src import math
 from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver_c
+from mujoco_warp._src import solver_cb
 from mujoco_warp._src import solver_fused
 from mujoco_warp._src import support
 from mujoco_warp._src import types
@@ -5500,6 +5501,8 @@ def solve(m: types.Model, d: types.Data):
     solver_c.solve_c(m, d)
   elif _FUSED and not taped() and solver_fused.supported(m, d):
     solver_fused.solve_fused(m, d)
+  elif _FUSED and solver_cb.supported(m, d):
+    solver_cb.solve(m, d)
   else:
     ctx = create_solver_context(m, d, inplace_cholesky=True)
     _solve(m, d, ctx)
