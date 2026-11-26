@@ -846,6 +846,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
     any_fallback_out: wp.array[int],
     prof_out: wp.array2d[wp.int64],
     order_in: wp.array[int],
+    overflow_io: wp.array[int],
   ):
     w, lane = wp.tid()
     lane = _lane_id()
@@ -1051,6 +1052,8 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
         if _uni(int(scale * wp.sqrt(grad_dot) < tol)) != 0:
           break
         if niter >= opt_iterations:
+          if lane == 0:  # (as solver._solve: the cap without convergence)
+            wp.atomic_or(overflow_io, w, int(types.OverflowType.ITERATIONS))
           break
 
       t0 = mark(prof_out, w, lane, 1, t0)
@@ -1243,6 +1246,8 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
         if _warp_all(int(newton != 0 and z == zprev)) != 0:
           break
         if k == _LS_MAX:
+          if lane == 0:
+            wp.atomic_or(overflow_io, w, int(types.OverflowType.LS_ITERATIONS))
           break
         lsum = _warp_sum3(wp.vec3(fd, fdd, 0.0))
         fd = lsum[0] + qa1 + 2.0 * qa2 * alpha_ls
@@ -1527,6 +1532,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       any_fallback,
       prof,
       order,
+      d.overflow,
     ],
     block_dim=32,
   )

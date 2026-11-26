@@ -212,6 +212,8 @@ static_assert(KCAP * KCAP + KCAP <= 72, "capacitance scratch");
 #define NJBITS {NJBITS}
 #define HJW {HJW}
 #define LS_MAX {LS_MAX}
+#define OVF_IT {OVF_IT}
+#define OVF_LS {OVF_LS}
 #define WARMSTART {WARMSTART}
 #define RUN_QS {RUN_QS}
 #define MINVAL {MINVAL}f
@@ -1271,7 +1273,11 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     if (UNI(alpha == 0.f)) {{ WHY(1); break; }}
     if (UNI(improvement > 0.f && scale * improvement < tol)) {{ WHY(2); break; }}
     if (UNI(scale * sqrtf(grad_dot) < tol)) {{ WHY(3); break; }}
-    if (niter >= opt_iterations) {{ WHY(4); break; }}
+    if (niter >= opt_iterations) {{
+      WHY(4);
+      if (lane == 0) atomicOr(&overflow_io.data[w], OVF_IT);  // (as solver._solve: the cap without convergence)
+      break;
+    }}
   }}
 
   float x0, x1;
@@ -2342,7 +2348,10 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #endif
       break;
     }}
-    if (k == LS_MAX) break;
+    if (k == LS_MAX) {{
+      if (lane == 0) atomicOr(&overflow_io.data[w], OVF_LS);
+      break;
+    }}
     fd = wsum(fd) + qa1 + 2.f * qa2 * alpha_ls;
     fdd = wsum(fdd) + 2.f * qa2;
     if (k == 0) {{
@@ -2789,6 +2798,8 @@ def _solve_cn(
     NJBITS=max(1, njmax.bit_length()),
     HJW=ncs * 3 * hk,
     LS_MAX=_LS_MAX,
+    OVF_IT=int(types.OverflowType.ITERATIONS),
+    OVF_LS=int(types.OverflowType.LS_ITERATIONS),
     WARMSTART=int(warmstart),
     RUN_QS=int(run_qacc_smooth),
     MINVAL=repr(float(types.MJ_MINVAL)),
@@ -2902,6 +2913,7 @@ def _solve_cn(
     qprev_io: wp.array2d[float],
     pw_ctr: wp.array[int],
     rowx_io: wp.array2d[float],
+    overflow_io: wp.array[int],
   ): ...
 
   @wp.kernel(
@@ -3008,6 +3020,7 @@ def _solve_cn(
     qprev_io: wp.array2d[float],
     pw_ctr: wp.array[int],
     rowx_io: wp.array2d[float],
+    overflow_io: wp.array[int],
   ):
     wid, lane = wp.tid()
     solve_world(
@@ -3108,6 +3121,7 @@ def _solve_cn(
       qprev_io,
       pw_ctr,
       rowx_io,
+      overflow_io,
     )
 
   return kernel
@@ -3303,6 +3317,7 @@ def launch(
     qprev,
     pw_ctr,
     rowx,
+    d.overflow,
   ]
   if _BAKE_SOLVE:  # (array layouts as compile-time constants)
     from mujoco_warp._src import kin_cn  # noqa: PLC0415

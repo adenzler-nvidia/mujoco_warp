@@ -1025,6 +1025,7 @@ def _solve_fused(
     prof_out: wp.array2d[wp.int64],
     order_in: wp.array[int],
     worlds_in: wp.array[int],
+    overflow_io: wp.array[int],
   ):
     w, lane = wp.tid()
     if wp.static(_LANE_MASK):
@@ -1416,6 +1417,8 @@ def _solve_fused(
           if _uni(int(scale * wp.sqrt(grad_dot) < tol)) != 0:
             break
           if niter >= opt_iterations:
+            if lane == 0:  # (as solver._solve: the cap without convergence)
+              wp.atomic_or(overflow_io, w, int(types.OverflowType.ITERATIONS))
             break
 
         t0 = mark(prof_out, w, lane, 1, t0)
@@ -1799,6 +1802,7 @@ def _solve_fused(
             blo_alpha = wp.where(lo_less, lo_alpha_in, 0.0)
             bhi = wp.where(lo_less, p0_delta, lo_in)
             bhi_alpha = wp.where(lo_less, 0.0, lo_alpha_in)
+            ls_cap = int(1)
             for _ls in range(opt_ls_iterations):
               lo_next_alpha = blo_alpha - smath.safe_div(blo[1], blo[2])
               hi_next_alpha = bhi_alpha - smath.safe_div(bhi[1], bhi[2])
@@ -1881,7 +1885,10 @@ def _solve_fused(
               alpha_ls = wp.where(improved, wp.where(lo_better, blo_alpha, bhi_alpha), alpha_ls)
               impr_ls = wp.where(improved, -wp.where(lo_better, blo[0], bhi[0]), impr_ls)
               if _uni(int(ls_done)) != 0:
+                ls_cap = 0
                 break
+            if ls_cap != 0 and lane == 0:
+              wp.atomic_or(overflow_io, w, int(types.OverflowType.LS_ITERATIONS))
 
         for _rep_lx in range(wp.static(REP_LS_EXACT)):
           # NablaEngine's exact line search: 1-D Newton with bisection fallback on the bracket, stopping when a
@@ -2419,6 +2426,7 @@ def solve_fused(
       prof,
       persist[0] if persist else order,
       persist[1] if persist else worlds,
+      d.overflow,
     ],
     block_dim=32,
     max_blocks=max_blocks,
