@@ -90,6 +90,39 @@ class NativeTest(parameterized.TestCase):
     self.assertGreater(d.nacon.numpy()[0], 2 * 7)
     np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
 
+  def test_equality_rows_captured(self):
+    """A model with rows the native solve can't take (an equality) steps in a graph as eagerly, without NaN."""
+    xml = """
+    <mujoco>
+      <option jacobian="sparse"/>
+      <worldbody>
+        <geom type="plane" size="5 5 .1"/>
+        <body name="a" pos="0 0 .3"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
+        <body name="b" pos=".3 0 .3"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
+      </worldbody>
+      <equality><connect body1="a" body2="b" anchor=".15 0 0"/></equality>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    out = []
+    for capture in (False, True):
+      m = mjw.put_model(mjm)
+      d = mjw.put_data(mjm, mjd, nworld=4, nconmax=16, njmax=48)
+      if capture and wp.get_device().is_cuda:
+        mjw.step(m, d)
+        with wp.ScopedCapture() as cp:
+          mjw.step(m, d)
+        for _ in range(29):
+          wp.capture_launch(cp.graph)
+      else:
+        for _ in range(30):
+          mjw.step(m, d)
+      out.append(d.qacc.numpy().copy())
+    self.assertTrue(np.isfinite(out[0]).all() and np.isfinite(out[1]).all())
+    np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
+
   def test_capture_first(self):
     """A step captured without an eager call first matches the eager step."""
     mjm = mujoco.MjModel.from_xml_string(_XML.format(jacobian="sparse"))
