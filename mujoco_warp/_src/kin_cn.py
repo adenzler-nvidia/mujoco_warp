@@ -220,10 +220,10 @@ const int w = wid;
 if (w < 0) kpad[lane] = 0.f;  // (keeps the padding)
 #endif
 const float* qpos = &AT(float, qpos_in, w, 0);
-if (w == 0 && lane == 0 && any_fallback_out.data) {{  // (solver_c.fallback_flag: the flag and the list count)
+if (w == 0 && lane == 0 && any_fallback_out.data) {  // (solver_c.fallback_flag: the flag and the list count)
   any_fallback_out.data[0] = 0;
   if (any_fallback_out.shape[0] > 1) any_fallback_out.data[1] = 0;
-}}
+}
 KMARK(0);
 if (w == 0 && lane == 0 && ncollision_out.data) {  // (collision follows: smooth._col_counters)
   ncollision_out.data[0] = 0;
@@ -1435,11 +1435,13 @@ KMARK(10);
   }
 #endif
 #if RLIM
+  // (as constraint._limit_slide_hinge: one row per side within the margin, lower side first; both when the range
+  // is narrower than twice the margin)
   for (int j0 = 0; j0 < jnt_limited_slide_hinge_adr.shape[0]; j0 += 32) {
     const int jl = j0 + lane;
     int jnt = 0;
-    float pos = 0.f, dmn = 0.f, dmx = 0.f, mg = 0.f;
-    bool act = false;
+    float dmn = 0.f, dmx = 0.f, mg = 0.f;
+    bool lower = false, upper = false;
 #if LPF
     if (j0 == 0) {
       if (jl < jnt_limited_slide_hinge_adr.shape[0]) {
@@ -1447,8 +1449,8 @@ KMARK(10);
         mg = lpm;
         dmn = lpq - lpr0;
         dmx = lpr1 - lpq;
-        pos = fminf(dmn, dmx) - mg;
-        act = pos < 0.f;
+        lower = dmn < mg;
+        upper = dmx < mg;
       }
     } else
 #endif
@@ -1459,24 +1461,45 @@ KMARK(10);
       mg = BAT(float, jnt_margin, jnt);
       dmn = q - rg[0];
       dmx = rg[1] - q;
-      pos = fminf(dmn, dmx) - mg;
-      act = pos < 0.f;
+      lower = dmn < mg;
+      upper = dmx < mg;
     }
-    int efcid, rowadr;
-    book(__ballot_sync(FULL, act), nl, efcid, rowadr);
-    if (efcid >= 0) {
+    const int nrow = (int)lower + (int)upper;
+    int efc2[2] = {-1, -1}, adr2[2] = {0, 0};
+    for (unsigned bits = __ballot_sync(FULL, nrow > 0); bits; bits &= bits - 1) {  // (book's order, per joint)
+      const int l = __ffs(bits) - 1;
+      const int nl_ = __shfl_sync(FULL, nrow, l);
+      for (int k = 0; k < nl_; k++) {
+        int ra = 0;
+        bool ok = true;
+        if (r_njmax - nefc > 0) {  // (_reserve_efc_nnz: storage for rows below njmax)
+          ra = nnz;
+          nnz += 1;
+          if (ra + 1 > r_njmax_nnz) ok = false;
+        }
+        if (!ok) continue;
+        nl++;
+        const int e = nefc++;
+        if (l == lane && e < r_njmax) { efc2[k] = e; adr2[k] = ra; }
+      }
+    }
+    for (int k = 0; k < nrow; k++) {
+      const int efcid = efc2[k], rowadr = adr2[k];
+      if (efcid < 0) continue;
+      const bool lo = lower && k == 0;
+      const float J = lo ? 1.f : -1.f;
+      const float pos = (lo ? dmn : dmx) - mg;
       const int dof = AT1(int, jnt_dofadr, jnt);
-      const float J = dmn < dmx ? 1.f : -1.f;
       AT(int, efc_J_rownnz_out, w, efcid) = 1;
       AT(int, efc_J_rowadr_out, w, efcid) = rowadr;
       *(int*)((char*)efc_J_colind_out.data + (size_t)w * efc_J_colind_out.strides[0] + (size_t)rowadr * efc_J_colind_out.strides[2]) = dof;
       *(float*)((char*)efc_J_out.data + (size_t)w * efc_J_out.strides[0] + (size_t)rowadr * efc_J_out.strides[2]) = J;
       const float vel = J * AT(float, qvel_in, w, dof);
-      float k, b, imp;
-      kbimp(&BAT(float, jnt_solref, jnt), &BAT(float, jnt_solimp, jnt), pos, k, b, imp);
+      float k_, b, imp;
+      kbimp(&BAT(float, jnt_solref, jnt), &BAT(float, jnt_solimp, jnt), pos, k_, b, imp);
       const float invw = BAT(float, dof_invweight0, dof);
       AT(float, efc_D_out, w, efcid) = 1.f / fmaxf(invw * (1.f - imp) / imp, MINVAL);
-      AT(float, efc_aref_out, w, efcid) = -k * imp * pos - b * vel;
+      AT(float, efc_aref_out, w, efcid) = -k_ * imp * pos - b * vel;
       AT(float, efc_vel_out, w, efcid) = vel;
       AT(float, efc_pos_out, w, efcid) = pos + mg;
       AT(float, efc_margin_out, w, efcid) = mg;

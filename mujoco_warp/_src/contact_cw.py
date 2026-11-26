@@ -218,7 +218,11 @@ for (int c0 = 0; __any_sync(FULL, c0 < ncw); c0 += G) {{
       pf0 = fmaxf(MINMU, pf0);
       const float* r1 = &A2(float, geom_solref, rf, g0);
       const float* r2 = &A2(float, geom_solref, rf, g1);
-      if (r1[0] > 0.f && r2[0] > 0.f) {{
+      if (p1 != p2) {{  // (the higher-priority geom's solref, as mj_contactParam)
+        const float* rw = p1 > p2 ? r1 : r2;
+        psr[0] = rw[0];
+        psr[1] = rw[1];
+      }} else if (r1[0] > 0.f && r2[0] > 0.f) {{
         psr[0] = mix * r1[0] + (1.f - mix) * r2[0];
         psr[1] = mix * r1[1] + (1.f - mix) * r2[1];
       }} else {{
