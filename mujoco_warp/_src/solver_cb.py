@@ -33,11 +33,13 @@ NJ_MAX = 256  # (rows per lane in registers: at most 8)
 _ON = os.environ.get("MJW_CB", "0") == "1"  # (experiment: off until it beats the generic solver)
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
-_CACHE = os.environ.get("MJW_CB_CACHE", "1") == "1"  # (M and J entries in shared memory: fewer worlds per SM)
+_NWARP = int(os.environ.get("MJW_CB_WARPS", "2"))  # (warps per world)
+_CACHE = os.environ.get("MJW_CB_CACHE", "0") == "1"  # (M and J entries in shared memory: fewer worlds per SM)
 _JC = int(os.environ.get("MJW_CB_JC", "1024"))  # (Jacobian entries cached per world; more: global reads)
 
 _SRC = r"""
 #define FULL 0xffffffffu
+#define NT (32 * NWARP)
 #define A1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define A2(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
 #define A3(T, a, i, j, k) \
@@ -49,16 +51,18 @@ _SRC = r"""
 #define S_LPOS @S_LPOS@
 #define MINVAL @MINVAL@f
 #define NOISE_EPS 9.5367432e-7f
-const int lane = threadIdx.x & 31;
+const int tid = threadIdx.x, lane = tid & 31, wrp = tid >> 5;
 const int w = wid;
 long long tp = clock64();
-#define PMARK(k) do { if (prof_out.data) { long long tn = clock64(); if (lane == 0) A2(long long, prof_out, w, k) += tn - tp; tp = tn; } } while (0)
+#define PMARK(k) do { if (prof_out.data) { __syncthreads(); long long tn = clock64(); if (tid == 0) A2(long long, prof_out, w, k) += tn - tp; tp = tn; } } while (0)
 __shared__ float sL[NTRI];
 __shared__ float sV[8 * NV];
+__shared__ float sJTFw[NWARP * NV];  // (J' f per warp: its rows without atomics)
 __shared__ int sF[NV];
 __shared__ float sID[NV];  // (1 / the factor's diagonal)
 __shared__ int sCS[NV], sCE[NV];  // (per column its envelope block's first and last column)
 __shared__ int sT;
+__shared__ float sRed[4 * NWARP];
 __shared__ float sMv[NMC];  // (M's entries when they fit)
 __shared__ float sJv[JC];  // (the world's Jacobian entries when they fit)
 __shared__ short sJc[JC];
@@ -74,6 +78,17 @@ auto wsum = [](float v) {
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(FULL, v, o);
   return v;
 };
+// block sums (uniform results)
+auto bsum3 = [&](float a, float b, float c) {
+  a = wsum(a); b = wsum(b); c = wsum(c);
+  if (lane == 0) { sRed[wrp] = a; sRed[NWARP + wrp] = b; sRed[2 * NWARP + wrp] = c; }
+  __syncthreads();
+  float3 r = make_float3(0.f, 0.f, 0.f);
+  for (int k = 0; k < NWARP; k++) { r.x += sRed[k]; r.y += sRed[NWARP + k]; r.z += sRed[2 * NWARP + k]; }
+  __syncthreads();
+  return r;
+};
+auto bsum = [&](float a) { return bsum3(a, 0.f, 0.f).x; };
 const int nefc = min(A1(int, nefc_in, w), NJ);
 const int ne = min(A1(int, ne_in, w), nefc);
 const int nf = min(A1(int, nf_in, w), nefc - ne);
@@ -83,34 +98,37 @@ const int lsmax = min(LS_MAX, max(1, opt_ls_iterations));
 const int nM = M_hinit_i.shape[0];
 // the world's rows: their Jacobian entries in shared memory when they fit (jc), else read from global
 int used = 0;
-for (int r = lane; r < nefc; r += 32) used = max(used, A2(int, J_rowadr, w, r) + A2(int, J_rownnz, w, r));
-for (int o = 16; o > 0; o >>= 1) used = max(used, __shfl_xor_sync(FULL, used, o));
-const bool jc = used <= JC;
+for (int r = tid; r < nefc; r += NT) used = max(used, A2(int, J_rowadr, w, r) + A2(int, J_rownnz, w, r));
+if (tid == 0) sT = 0;
+__syncthreads();
+atomicMax(&sT, used);
+const bool jc = JC > 1 && __syncthreads_and(used <= JC);
+const int jused = sT;
 if (jc)
-  for (int q = lane; q < used; q += 32) {
+  for (int q = tid; q < jused; q += NT) {
     sJv[q] = A3(float, J_in, w, 0, q);
     sJc[q] = (short)A3(int, J_colind, w, 0, q);
   }
 const bool mc = nM <= NMC;
 if (mc)
-  for (int k = lane; k < nM; k += 32) sMv[k] = A2(float, M_in, w, k);
-__syncwarp();
+  for (int k = tid; k < nM; k += NT) sMv[k] = A2(float, M_in, w, k);
+__syncthreads();
 #define JV(q) (jc ? sJv[q] : A3(float, J_in, w, 0, q))
 #define JC_(q) (jc ? (int)sJc[q] : A3(int, J_colind, w, 0, q))
 #define MV(k) (mc ? sMv[k] : A2(float, M_in, w, k))
 
-// M x into out: lane l the rows l, l + 32, ..: row i's lower CSR entries, then column i below the diagonal
+// M x into out: thread t the rows t, t + NT, ..: row i's lower CSR entries, then column i below the diagonal
 // (M_tadr / M_tk / M_tm: per dof the rows k > i of its column and their entries), no atomics
 auto mulm = [&](const float* x, float* out) {
-  __syncwarp();
-  for (int i = lane; i < NV; i += 32) {
+  __syncthreads();
+  for (int i = tid; i < NV; i += NT) {
     const int a = A1(int, M_rowadr, i), n = A1(int, M_rownnz, i);
     float s = 0.f;
     for (int q = 0; q < n; q++) s += MV(a + q) * x[A1(int, M_colind, a + q)];
     for (int q = A1(int, M_tadr, i); q < A1(int, M_tadr, i + 1); q++) s += MV(A1(int, M_tm, q)) * x[A1(int, M_tk, q)];
     out[i] = s;
   }
-  __syncwarp();
+  __syncthreads();
 };
 // J x for a row of n entries from a (sparse)
 auto jrow = [&](int n, int a, const float* x) {
@@ -161,21 +179,20 @@ auto dcost = [](float x0, float dx, float D, float f, int kd) {
 
 // init: qacc, Ma, the inertia scale, the rows' J qacc - aref
 float tr = 0.f;
-for (int i = lane; i < NV; i += 32) {
+for (int i = tid; i < NV; i += NT) {
   float q = A2(float, qacc_warmstart_in, w, i);
   if (RUN_QS && (nefc == 0 || !WARMSTART)) q = A2(float, qacc_smooth_in, w, i);
   QACC[i] = q;
   QSM[i] = A2(float, qfrc_smooth_in, w, i);
   tr += A2(float, M_in, w, A1(int, M_rowadr, i) + A1(int, M_rownnz, i) - 1);
 }
-const float scale = 1.f / fmaxf(MINVAL, wsum(tr));
-__syncwarp();
+const float scale = 1.f / fmaxf(MINVAL, bsum(tr));
 mulm(QACC, MA);
 float rx[RT], rD[RT], rf[RT];
 int rs[RT], rcm[RT], rn[RT], ra[RT];  // (per row: zone, first column, entries, their start)
 #pragma unroll
 for (int t = 0; t < RT; t++) {
-  const int r = lane + 32 * t;
+  const int r = tid + NT * t;
   rx[t] = rD[t] = rf[t] = 0.f;
   rs[t] = S_SAT;
   rn[t] = ra[t] = rcm[t] = 0;
@@ -195,62 +212,61 @@ for (int t = 0; t < RT; t++) {
 int niter = 0, first = 1;
 float improvement = 0.f, alpha = 1.f;
 for (;;) {
-  // zones and forces at the current point, J' f, the gradient
-  for (int i = lane; i < NV; i += 32) JTF[i] = 0.f;
-  __syncwarp();
-  float fo[RT];
+  // zones and forces at the current point, J' f (each warp its rows into its own copy), the gradient
+  for (int i = tid; i < NWARP * NV; i += NT) sJTFw[i] = 0.f;
+  __syncthreads();
+  float* const jtfw = sJTFw + wrp * NV;
 #pragma unroll
   for (int t = 0; t < RT; t++) {
-    const int r = lane + 32 * t;
-    fo[t] = 0.f;
+    const int r = tid + NT * t;
+    float fo = 0.f;
     if (r < nefc) {
       float ds, dd;
       rs[t] = piece(rx[t], rD[t], rf[t], kind(r), ds, dd);
-      fo[t] = -ds;
+      fo = -ds;
     }
-    // (rows one at a time, the lanes over its entries: distinct columns, no atomics)
-    for (unsigned b = __ballot_sync(FULL, fo[t] != 0.f); b; b &= b - 1) {
-      const int l = __ffs(b) - 1, r2 = l + 32 * t;
-      const float f = __shfl_sync(FULL, fo[t], l);
+    for (unsigned b = __ballot_sync(FULL, fo != 0.f); b; b &= b - 1) {  // (the warp's rows one at a time)
+      const int l = __ffs(b) - 1;
+      const float f = __shfl_sync(FULL, fo, l);
       const int n = __shfl_sync(FULL, rn[t], l), a = __shfl_sync(FULL, ra[t], l);
-      for (int q = lane; q < n; q += 32) {
-        const int c = JC_(a + q);
-        JTF[c] += f * JV(a + q);
-      }
+      for (int q = lane; q < n; q += 32) jtfw[JC_(a + q)] += f * JV(a + q);
       __syncwarp();
     }
   }
-  __syncwarp();
+  __syncthreads();
   float gd = 0.f;
-  for (int i = lane; i < NV; i += 32) {
-    const float g = MA[i] - QSM[i] - JTF[i];
+  for (int i = tid; i < NV; i += NT) {
+    float s = 0.f;
+    for (int k = 0; k < NWARP; k++) s += sJTFw[k * NV + i];
+    JTF[i] = s;
+    const float g = MA[i] - QSM[i] - s;
     GRAD[i] = g;
     gd += g * g;
   }
-  const float grad_dot = wsum(gd);
+  const float grad_dot = bsum(gd);
   if (!first) {
     niter++;
     if (alpha == 0.f) break;
     if (improvement > 0.f && scale * improvement < tol) break;
     if (scale * sqrtf(grad_dot) < tol) break;
     if (niter >= opt_iterations) {
-      if (lane == 0) atomicOr(&overflow_io.data[w], OVF_IT);
+      if (tid == 0) atomicOr(&overflow_io.data[w], OVF_IT);
       break;
     }
   }
   if (opt_iterations == 0) break;
-
   PMARK(0);
+
   // H = M + sum over quadratic rows D J' J, each row's envelope (its first nonzero column)
-  for (int e = lane; e < NTRI; e += 32) sL[e] = 0.f;
-  for (int i = lane; i < NV; i += 32) sF[i] = A1(int, M_first, i);
-  __syncwarp();
-  for (int k = lane; k < nM; k += 32) sL[A1(int, M_tri, k)] = MV(k);
-  __syncwarp();
+  for (int e = tid; e < NTRI; e += NT) sL[e] = 0.f;
+  for (int i = tid; i < NV; i += NT) sF[i] = A1(int, M_first, i);
+  __syncthreads();
+  for (int k = tid; k < nM; k += NT) sL[A1(int, M_tri, k)] = MV(k);
+  __syncthreads();
 #pragma unroll
-  for (int t = 0; t < RT; t++) {  // (rows one at a time, the lanes over its entry pairs: distinct entries of H)
-    for (unsigned b = __ballot_sync(FULL, lane + 32 * t < nefc && rs[t] == S_QUAD); b; b &= b - 1) {
-      const int l = __ffs(b) - 1, r = l + 32 * t;
+  for (int t = 0; t < RT; t++) {  // (each warp its rows one at a time, the lanes over the row's entry pairs)
+    for (unsigned b = __ballot_sync(FULL, tid + NT * t < nefc && rs[t] == S_QUAD); b; b &= b - 1) {
+      const int l = __ffs(b) - 1;
       const float D = __shfl_sync(FULL, rD[t], l);
       const int cm = __shfl_sync(FULL, rcm[t], l);
       const int n = __shfl_sync(FULL, rn[t], l), a = __shfl_sync(FULL, ra[t], l);
@@ -262,17 +278,19 @@ for (;;) {
         const int pb = pq - pa * (pa + 1) / 2;
         const int ca = JC_(a + pa), cb = JC_(a + pb);
         const int e = ca >= cb ? TRI(ca, cb) : TRI(cb, ca);
-        sL[e] += D * JV(a + pa) * JV(a + pb);
+        const float v = D * JV(a + pa) * JV(a + pb);
+        if (NWARP == 1) sL[e] += v;
+        else atomicAdd(&sL[e], v);  // (other warps' rows may share the entry)
       }
       __syncwarp();
     }
   }
-  __syncwarp();
-
+  __syncthreads();
   PMARK(1);
+
   // the envelope's independent blocks: a split at s where no row from s on reaches left of s (decoupled trees, as
   // islands); their columns are factored in lockstep, step t the column s_b + t of every block b
-  if (lane == 0) {
+  if (tid == 0) {
     int mn = NV, cs = NV, len = 0, T = 0;
     for (int i = NV - 1; i >= 0; i--) {  // (suffix minimum of the envelope: a split where it reaches i)
       mn = min(mn, sF[i]);
@@ -284,16 +302,22 @@ for (;;) {
       len++;
       T = max(T, len);
     }
+    for (int i = 0; i < NV; i++) sCE[i] = (i + 1 == NV || sCS[i + 1] != sCS[i]) ? i : -1;
+    for (int i = NV - 1, e = NV - 1; i >= 0; i--) {
+      if (sCE[i] >= 0) e = i;
+      sCE[i] = e;
+    }
     sT = T;
   }
-  __syncwarp();
+  __syncthreads();
   const int T = sT;
-  int ucs[NDL], ufi[NDL];
+  int ucs[NDL], uce[NDL], ufi[NDL];
   float usq[NDL];
 #pragma unroll
   for (int u = 0; u < NDL; u++) {
-    const int i = lane + 32 * u;
+    const int i = tid + NT * u;
     ucs[u] = i < NV ? sCS[i] : 0;
+    uce[u] = i < NV ? sCE[i] : 0;
     ufi[u] = i < NV ? sF[i] : NV;
     usq[u] = 0.f;
   }
@@ -302,17 +326,17 @@ for (;;) {
   for (int t = 0; t < T; t++) {
 #pragma unroll
     for (int u = 0; u < NDL; u++) {  // the pivots of this step
-      const int i = lane + 32 * u;
+      const int i = tid + NT * u;
       if (i < NV && i == ucs[u] + t) {
         const float dkk = sqrtf(fmaxf(sL[TRI(i, i)] - usq[u], MINVAL));
         sL[TRI(i, i)] = dkk;
         sID[i] = 1.f / dkk;
       }
     }
-    __syncwarp();
+    __syncthreads();
 #pragma unroll
     for (int u = 0; u < NDL; u++) {  // the rows below them
-      const int i = lane + 32 * u;
+      const int i = tid + NT * u;
       const int k = ucs[u] + t;
       if (i < NV && k < i && ufi[u] <= k) {
         const float* Li = &sL[TRI(i, 0)];
@@ -331,101 +355,80 @@ for (;;) {
         usq[u] += v * v;
       }
     }
-    __syncwarp();
+    __syncthreads();
   }
   PMARK(2);
   // L L' x = grad, the blocks in lockstep: forward (column-wise), then backward
   float yv[NDL];
 #pragma unroll
   for (int u = 0; u < NDL; u++) {
-    const int i = lane + 32 * u;
+    const int i = tid + NT * u;
     yv[u] = i < NV ? GRAD[i] : 0.f;
   }
   for (int t = 0; t < T; t++) {
 #pragma unroll
     for (int u = 0; u < NDL; u++) {
-      const int i = lane + 32 * u;
+      const int i = tid + NT * u;
       if (i < NV && i == ucs[u] + t) {
         yv[u] *= sID[i];
         Y[i] = yv[u];
       }
     }
-    __syncwarp();
+    __syncthreads();
 #pragma unroll
     for (int u = 0; u < NDL; u++) {
-      const int i = lane + 32 * u;
+      const int i = tid + NT * u;
       const int k = ucs[u] + t;
       if (i < NV && k < i && ufi[u] <= k) yv[u] -= sL[TRI(i, k)] * Y[k];
     }
   }
-  // backward: column k of L' is row k of L, entries from its envelope start; block b's step t its column e_b - 1 - t
-  // (rows i < k of the block, i >= sF[k])
-#pragma unroll
-  for (int u = 0; u < NDL; u++) {
-    const int i = lane + 32 * u;
-    if (i < NV) Y[i] = yv[u];
-  }
-  __syncwarp();
-  if (lane == 0) {  // (block ends)
-    for (int i = 0; i < NV; i++) sCE[i] = (i + 1 == NV || sCS[i + 1] != sCS[i]) ? i : -1;
-    for (int i = NV - 1, e = NV - 1; i >= 0; i--) {
-      if (sCE[i] >= 0) e = i;
-      sCE[i] = e;
-    }
-  }
-  __syncwarp();
-  int uce[NDL];
-#pragma unroll
-  for (int u = 0; u < NDL; u++) {
-    const int i = lane + 32 * u;
-    uce[u] = i < NV ? sCE[i] : 0;
-  }
+  // backward: column k of L' is row k of L from its envelope start; block b's step t its column e_b - t
   for (int t = 0; t < T; t++) {
 #pragma unroll
     for (int u = 0; u < NDL; u++) {
-      const int i = lane + 32 * u;
+      const int i = tid + NT * u;
       if (i < NV && i == uce[u] - t) {
         yv[u] *= sID[i];
         Y[i] = yv[u];
       }
     }
-    __syncwarp();
+    __syncthreads();
 #pragma unroll
     for (int u = 0; u < NDL; u++) {
-      const int i = lane + 32 * u;
+      const int i = tid + NT * u;
       const int k = uce[u] - t;
       if (i < NV && i < k && k >= ucs[u] && i >= sF[k]) yv[u] -= sL[TRI(k, i)] * Y[k];
     }
-    __syncwarp();
+    __syncthreads();
   }
-#pragma unroll
-  for (int u = 0; u < NDL; u++)
-    if (lane + 32 * u < NV) Y[lane + 32 * u] = yv[u];
-  __syncwarp();
   float dec = 0.f, sn = 0.f;
-  for (int i = lane; i < NV; i += 32) {
-    const float x = Y[i];
-    P[i] = -x;
-    dec += GRAD[i] * x;
-    sn += x * x;
+#pragma unroll
+  for (int u = 0; u < NDL; u++) {
+    const int i = tid + NT * u;
+    if (i < NV) {
+      const float x = yv[u];
+      P[i] = -x;
+      dec += GRAD[i] * x;
+      sn += x * x;
+    }
   }
-  const float decrement = wsum(dec), snorm = sqrtf(wsum(sn));
+  const float3 ds_ = bsum3(dec, sn, 0.f);
+  const float decrement = ds_.x, snorm = sqrtf(ds_.y);
+  PMARK(3);
   if (!first && scale * 0.5f * decrement < tol) break;
   first = 0;
-  __syncwarp();
 
-  PMARK(3);
   // line search setup: M p, J p, the quadratic terms along p (the smooth part and the equality rows)
   mulm(P, MP);
   float rj[RT];
   float lg1 = 0.f, lg2 = 0.f;
-  for (int i = lane; i < NV; i += 32) {
+  for (int i = tid; i < NV; i += NT) {
     lg1 += P[i] * (MA[i] - QSM[i]);
     lg2 += 0.5f * P[i] * MP[i];
   }
 #pragma unroll
   for (int t = 0; t < RT; t++) {
-    const int r = lane + 32 * t;
+    const int r = tid + NT * t;
     rj[t] = 0.f;
     if (r < nefc) {
       rj[t] = jrow(rn[t], ra[t], P);
@@ -436,7 +439,8 @@ for (;;) {
       }
     }
   }
-  const float qa1 = wsum(lg1), qa2 = wsum(lg2);
+  const float3 qa_ = bsum3(lg1, lg2, 0.f);
+  const float qa1 = qa_.x, qa2 = qa_.y;
   // exact line search: 1-D Newton with bisection on the bracket, from alpha 1 (the Newton step: slope -decrement),
   // stopping when a Newton step kept every row on its piece, or at main's tolerance or the slope's rounding noise
   const float gtol = tol * ls_tol * snorm / scale;
@@ -445,7 +449,7 @@ for (;;) {
   int zprev = 0, newton = 1, nev = 0;
 #pragma unroll
   for (int t = 0; t < RT; t++) {
-    const int r = lane + 32 * t;
+    const int r = tid + NT * t;
     if (r >= ne && r < nefc) zprev |= rs[t] << (3 * t);
   }
   if (-decrement >= 0.f) alpha_ls = 0.f;
@@ -454,7 +458,7 @@ for (;;) {
     int z = 0;
 #pragma unroll
     for (int t = 0; t < RT; t++) {
-      const int r = lane + 32 * t;
+      const int r = tid + NT * t;
       if (r >= ne && r < nefc) {
         float ds, dd;
         const int s = piece(rx[t] + alpha_ls * rj[t], rD[t], rf[t], kind(r), ds, dd);
@@ -464,14 +468,15 @@ for (;;) {
         fdd += dd * rj[t] * rj[t];
       }
     }
-    if (__all_sync(FULL, newton && z == zprev)) break;
+    if (__syncthreads_and(newton && z == zprev)) break;
     if (++nev > lsmax) {
-      if (lane == 0) atomicOr(&overflow_io.data[w], OVF_LS);
+      if (tid == 0) atomicOr(&overflow_io.data[w], OVF_LS);
       break;
     }
-    fd = wsum(fd) + qa1 + 2.f * qa2 * alpha_ls;
-    fdd = wsum(fdd) + 2.f * qa2;
-    if (nev == 1) gtol_acc = fmaxf(gtol, NOISE_EPS * (wsum(fa) + fabsf(qa1) + fabsf(2.f * qa2 * alpha_ls)));
+    const float3 f3 = bsum3(fd, fdd, fa);
+    fd = f3.x + qa1 + 2.f * qa2 * alpha_ls;
+    fdd = f3.y + 2.f * qa2;
+    if (nev == 1) gtol_acc = fmaxf(gtol, NOISE_EPS * (f3.z + fabsf(qa1) + fabsf(2.f * qa2 * alpha_ls)));
     if (fabsf(fd) < gtol_acc) break;
     if (fd < 0.f) a_lo = alpha_ls;
     else a_hi = alpha_ls;
@@ -481,38 +486,38 @@ for (;;) {
     zprev = z;
     alpha_ls = nx;
   }
-  PMARK(4);
   float dc = 0.f;
 #pragma unroll
   for (int t = 0; t < RT; t++) {
-    const int r = lane + 32 * t;
+    const int r = tid + NT * t;
     if (r >= ne && r < nefc) dc += dcost(rx[t], alpha_ls * rj[t], rD[t], rf[t], kind(r));
   }
-  improvement = -(wsum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls);
+  improvement = -(bsum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls);
   alpha = alpha_ls;
   if (improvement <= 0.f) {
     alpha = 0.f;
     improvement = 0.f;
   }
-  for (int i = lane; i < NV; i += 32) {
+  PMARK(4);
+  for (int i = tid; i < NV; i += NT) {
     QACC[i] += alpha * P[i];
     MA[i] += alpha * MP[i];
   }
 #pragma unroll
   for (int t = 0; t < RT; t++) rx[t] += alpha * rj[t];
-  __syncwarp();
+  __syncthreads();
   PMARK(5);
 }
 
 // outputs
-for (int i = lane; i < NV; i += 32) {
+for (int i = tid; i < NV; i += NT) {
   A2(float, qacc_out, w, i) = QACC[i];
   A2(float, efc_Ma_out, w, i) = MA[i];
   A2(float, qfrc_constraint_out, w, i) = JTF[i];
 }
 #pragma unroll
 for (int t = 0; t < RT; t++) {
-  const int r = lane + 32 * t;
+  const int r = tid + NT * t;
   if (r < nefc) {
     float ds, dd;
     const int s = piece(rx[t], rD[t], rf[t], kind(r), ds, dd);
@@ -520,7 +525,7 @@ for (int t = 0; t < RT; t++) {
     A2(int, efc_state_out, w, r) = s;
   }
 }
-if (lane == 0) A1(int, solver_niter_out, w) = niter;
+if (tid == 0) A1(int, solver_niter_out, w) = niter;
 """
 
 
@@ -542,15 +547,17 @@ def supported(m: types.Model, d: types.Data) -> bool:
 
 @cache_kernel
 def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bool):
-  rt = (njmax + 31) // 32
+  nt = 32 * _NWARP
+  rt = (njmax + nt - 1) // nt
   ntri = nv * (nv + 1) // 2
   # shared budget (48 KB static): the factor, the vectors, then M's entries and the Jacobian entries if they fit
-  left = 48 * 1024 - 4 * (ntri + 10 * nv) - 512
+  left = 48 * 1024 - 4 * (ntri + (10 + _NWARP) * nv) - 512
   nmc = nm if 4 * nm <= min(4096, left // 3) and _CACHE else 1
   left -= 4 * nmc
   jc = max(1, min(_JC, left // 6)) if _CACHE else 1
   src = (
-    f"#define NV {nv}\n#define NTRI {ntri}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + 31) // 32}\n"
+    f"#define NV {nv}\n#define NTRI {ntri}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
+    f"#define NWARP {_NWARP}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
@@ -757,5 +764,5 @@ def solve(m: types.Model, d: types.Data):
       d.overflow,
       PROF,
     ],
-    block_dim=32,
+    block_dim=32 * _NWARP,
   )
