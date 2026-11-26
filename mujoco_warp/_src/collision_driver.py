@@ -2069,6 +2069,7 @@ def prepare_collision_context(m: Model, d: Data) -> CollisionContext:
   if m.opt.enableflags & EnableBit.SLEEP:
     ctx.woke = wp.empty(1, dtype=int)
     ctx.awake_prev = wp.empty_like(d.body_awake)
+    ctx.ncollision_inc = wp.empty(1, dtype=int)  # (only the incremental pass: no allocation node per step otherwise)
   if d.naconmax > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
     convex_pairs, _ = _collision_table_pairs(m)
     prepare_convex_context(m, d, ctx, convex_pairs)
@@ -2138,6 +2139,8 @@ def collision(
   if incremental:
     # Append newly-awakened contacts to d.contact while counting incremental broadphase pairs
     # separately so pass-1 broadphase overflow is preserved.
+    if ctx.ncollision_inc is None:
+      ctx.ncollision_inc = wp.empty(1, dtype=int)
     ctx.ncollision_inc.zero_()
     d_col = dataclasses.replace(d, ncollision=ctx.ncollision_inc)
   else:
