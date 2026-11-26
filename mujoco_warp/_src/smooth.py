@@ -479,6 +479,32 @@ def _flex_edges(
 _KIN_FUSED = __import__("os").environ.get("MJW_KIN_FUSED") == "1"
 # experiment: skip Data outputs nothing downstream reads in the fused pipeline (sensors off)
 _LEAN = __import__("os").environ.get("MJW_LEAN") == "1"
+_LEAN_OK = {}
+
+
+def lean_of(m: Model) -> bool:
+  """Lean mode for this model: none of the skipped outputs (site and body frames, joint axes, actuator forces, contact
+  parameters) has a reader in the step: no enabled sensors, connect / weld equalities, spatial tendons, site / body /
+  slider-crank transmissions or fluid forces."""
+  if not _LEAN:
+    return False
+  key = (id(m.body_tree), int(m.opt.disableflags) & DisableBit.SENSOR)
+  ok = _LEAN_OK.get(key)
+  if ok is None:
+    import numpy as np  # noqa: PLC0415
+
+    eq = m.eq_type.numpy() if m.neq else np.zeros(0, int)
+    wrap = m.wrap_type.numpy() if m.wrap_type.shape[0] else np.zeros(0, int)
+    trn = m.actuator_trntype.numpy() if m.nu else np.zeros(0, int)
+    ok = (
+      (m.nsensor == 0 or bool(m.opt.disableflags & DisableBit.SENSOR))
+      and bool(np.isin(eq, (EqType.JOINT, EqType.TENDON)).all())
+      and bool((wrap == WrapType.JOINT).all())
+      and bool(np.isin(trn, (TrnType.JOINT, TrnType.JOINTINPARENT, TrnType.TENDON)).all())
+      and not bool(m.has_fluid)
+    )
+    _LEAN_OK[key] = ok
+  return ok
 # experiment: the fused kinematics builds M one entry per lane (MJW_KIN_MELEM=0: per dof along ancestors)
 _M_ELEM = __import__("os").environ.get("MJW_KIN_MELEM", "1") == "1"
 _KIN_FUSED_MAX_BODY = 256
@@ -1073,7 +1099,8 @@ def launch_geoms_only(m: Model, d: Data):
 def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   d._kin_ftf = False
   _, _, nlevel, body_depth = _kin_levels(m)
-  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, _LEAN)
+  lean = lean_of(m)
+  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, lean)
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
   vel = False
@@ -1089,10 +1116,10 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       m.njnt if with_com else 0,
       m.nv if with_com else 0,
       with_com,
-      _LEAN,
+      lean,
       vel,
       not (m.opt.disableflags & DisableBit.GRAVITY),
-      not _LEAN or m.neq > 0 or bool(m.has_fluid),
+      not lean or m.neq > 0 or bool(m.has_fluid),
       frc,
       m.nactuator,
       not (m.opt.disableflags & DisableBit.ACTUATION),
@@ -1109,13 +1136,13 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       kin_cn.vpj_of(m) if with_com else 0,
       kin_cn.ppj_of(m),
       kin_cn.bpk_of(m),
-      kin_cn.ftf_of(m, d, frc, vel) and _LEAN,
+      kin_cn.ftf_of(m, d, frc, vel) and lean,
     )
     d._kin_ftf = kin_fac[-1]
     kernel = kin_cn._kinematics_native(*kin_fac)
   d._kin_vel_done = vel
   d._kin_frc = frc
-  d._kin_velderiv = _velderiv_buffer(m, d) if (frc and not (_LEAN and kin_cn._KIN_SKIP & 64 and kin_cn.skip64_ok())) else None
+  d._kin_velderiv = _velderiv_buffer(m, d) if (frc and not (lean and kin_cn._KIN_SKIP & 64 and kin_cn.skip64_ok())) else None
   d._kin_idiag = _idiag_buffer(m, d) if frc else None
   native = kin_cn.native_ok(m) and _M_ELEM
   extra = [
@@ -1664,7 +1691,7 @@ def com_vel_rne(m: Model, d: Data):
   _, _, nlevel, body_depth = _kin_levels(m)
   gravity = not (m.opt.disableflags & DisableBit.GRAVITY)
   wp.launch_tiled(
-    _velocity_fused(m.nbody, m.nv, gravity, not _LEAN or m.neq > 0 or bool(m.has_fluid)),
+    _velocity_fused(m.nbody, m.nv, gravity, not lean_of(m) or m.neq > 0 or bool(m.has_fluid)),
     dim=d.nworld,
     inputs=[
       m.opt.gravity,

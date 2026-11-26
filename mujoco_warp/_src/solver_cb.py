@@ -36,6 +36,7 @@ _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and f
 _LS_MAX = 40
 _PREFER = os.environ.get("MJW_CB_PREFER", "0") == "1"  # (experiment: models with rows the native solve can't take; myoarm +34%)
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "2"))  # (warps per world)
+_MINB = int(os.environ.get("MJW_CB_MINB", "0"))  # experiment: __launch_bounds__ min blocks (worlds) per SM
 _CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows taken by updates of the factor; more refactor)
 _UPAR = os.environ.get("MJW_CB_UPAR", "1") == "1"  # (rank-1 updates of separate blocks side by side)
 _UPD = os.environ.get("MJW_CB_UPD", "1") == "1"  # (rank-1 updates of the factor; 0: Woodbury)
@@ -918,7 +919,12 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
     prof_out: wp.array2d[wp.int64],
   ): ...
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"fast_math": True},
+    launch_bounds=(32 * _NWARP, _MINB) if _MINB else None,
+  )
   def kernel(
     opt_tolerance: wp.array[float],
     opt_ls_tolerance: wp.array[float],

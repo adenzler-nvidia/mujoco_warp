@@ -57,7 +57,7 @@ def np_lean(m: types.Model, d: types.Data) -> bool:
     _NP_LEAN
     and _NATIVE
     and constraint._CF_SLIM
-    and smooth._LEAN
+    and smooth.lean_of(m)
     and _LEANROWS
     and hand == (True, True)
     and m.opt.cone == types.ConeType.PYRAMIDAL

@@ -147,6 +147,47 @@ class NativeTest(parameterized.TestCase):
       kin_cn._KIN_NATIVE = on
     self.assertEqual(d.nacon.numpy()[0], 2 * mjd.ncon)
 
+  def test_lean_spatial_tendon(self):
+    """Lean mode keeps the outputs a spatial tendon reads (site frames): the same trajectory as without it."""
+    from mujoco_warp._src import smooth  # noqa: PLC0415
+
+    xml = """
+    <mujoco>
+      <worldbody>
+        <site name="s0" pos="0 0 .1"/>
+        <body name="a" pos="0 0 0">
+          <joint type="hinge" axis="0 1 0"/>
+          <geom type="capsule" size=".02" fromto="0 0 0 .3 0 0"/>
+          <site name="s1" pos=".2 0 .02"/>
+          <body pos=".3 0 0">
+            <joint type="hinge" axis="0 1 0"/>
+            <geom type="capsule" size=".02" fromto="0 0 0 .3 0 0"/>
+            <site name="s2" pos=".2 0 .02"/>
+          </body>
+        </body>
+      </worldbody>
+      <tendon><spatial name="t"><site site="s0"/><site site="s1"/><site site="s2"/></spatial></tendon>
+      <actuator><motor tendon="t" gear="20"/></actuator>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjd = mujoco.MjData(mjm)
+    mjd.ctrl[:] = 1.0
+    mujoco.mj_forward(mjm, mjd)
+    out = []
+    on = smooth._LEAN
+    try:
+      for lean in (False, True):
+        smooth._LEAN = lean
+        m = mjw.put_model(mjm)
+        d = mjw.put_data(mjm, mjd, nworld=2)
+        for _ in range(10):
+          mjw.step(m, d)
+        out.append(d.qpos.numpy().copy())
+    finally:
+      smooth._LEAN = on
+    np.testing.assert_allclose(out[1], out[0], rtol=1e-4, atol=1e-5)
+
   def test_capture_first(self):
     """A step captured without an eager call first matches the eager step."""
     mjm = mujoco.MjModel.from_xml_string(_XML.format(jacobian="sparse"))

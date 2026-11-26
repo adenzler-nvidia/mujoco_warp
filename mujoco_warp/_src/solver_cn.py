@@ -3220,7 +3220,7 @@ def lean_out(m: types.Model, d: types.Data) -> bool:
 
   return (
     _LEANOUT
-    and smooth._LEAN
+    and smooth.lean_of(m)
     and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
     and m.opt.noslip_iterations == 0
     and not m.opt.run_rne_postconstraint
