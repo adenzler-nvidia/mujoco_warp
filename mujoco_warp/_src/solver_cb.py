@@ -30,12 +30,12 @@ from mujoco_warp._src.warp_util import taped
 
 NV_MAX = 128
 NJ_MAX = 256  # (rows per lane in registers: at most 8)
-_ON = os.environ.get("MJW_CB", "0") == "1"  # (experiment: off until it beats the generic solver)
+_ON = os.environ.get("MJW_CB", "1") == "1"
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "2"))  # (warps per world)
-_CAP = int(os.environ.get("MJW_CB_CAP", "4"))  # (changed rows folded into a solve by Woodbury; more refactor)
-_UPD = os.environ.get("MJW_CB_UPD", "0") == "1"  # (rank-1 updates of the factor instead of Woodbury)
+_CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows folded into a solve by Woodbury; more refactor)
+_UPD = os.environ.get("MJW_CB_UPD", "1") == "1"  # (rank-1 updates of the factor; 0: Woodbury)
 _CACHE = os.environ.get("MJW_CB_CACHE", "0") == "1"  # (M and J entries in shared memory: fewer worlds per SM)
 _JC = int(os.environ.get("MJW_CB_JC", "1024"))  # (Jacobian entries cached per world; more: global reads)
 
