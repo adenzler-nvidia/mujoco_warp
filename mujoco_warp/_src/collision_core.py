@@ -380,11 +380,13 @@ def contact_material_params(
       condim = condim1
       max_geom_friction = geom_friction[friction_id, g1]
       adhesion = a1
+      solref = geom_solref[solref_id, g1]
     elif p2 > p1:
       mix = 0.0
       condim = condim2
       max_geom_friction = geom_friction[friction_id, g2]
       adhesion = a2
+      solref = geom_solref[solref_id, g2]
     else:
       mix = safe_div(solmix1, solmix1 + solmix2)
       mix = wp.where((solmix1 < MJ_MINVAL) and (solmix2 < MJ_MINVAL), 0.5, mix)
@@ -394,6 +396,14 @@ def contact_material_params(
       max_geom_friction = wp.max(geom_friction[friction_id, g1], geom_friction[friction_id, g2])
       adhesion = a1 + a2
 
+      # solref: mix if both standard, min if either is direct
+      solref1 = geom_solref[solref_id, g1]
+      solref2 = geom_solref[solref_id, g2]
+      if solref1[0] > 0.0 and solref2[0] > 0.0:
+        solref = mix * solref1 + (1.0 - mix) * solref2
+      else:
+        solref = wp.min(solref1, solref2)
+
     friction = vec5(
       max_geom_friction[0],
       max_geom_friction[0],
@@ -401,11 +411,6 @@ def contact_material_params(
       max_geom_friction[2],
       max_geom_friction[2],
     )
-
-    if geom_solref[solref_id, g1][0] > 0.0 and geom_solref[solref_id, g2][0] > 0.0:
-      solref = mix * geom_solref[solref_id, g1] + (1.0 - mix) * geom_solref[solref_id, g2]
-    else:
-      solref = wp.min(geom_solref[solref_id, g1], geom_solref[solref_id, g2])
 
     solreffriction = wp.vec2(0.0, 0.0)
     solimp = mix * geom_solimp[solimp_id, g1] + (1.0 - mix) * geom_solimp[solimp_id, g2]
@@ -484,14 +489,62 @@ class CollisionContext:
   """Collision driver intermediate arrays.
 
   Attributes:
-    collision_pair: collision pairs from broadphase             (naconmax, 2)
-    collision_pairid: ids from broadphase                       (naconmax, 2)
-    collision_worldid: collision world ids from broadphase      (naconmax,)
+    collision_pair: collision pairs from broadphase (naconmax, 2)
+    collision_pairid: ids from broadphase           (naconmax, 2)
+    collision_worldid: collision world ids          (naconmax,)
+    ncollision_inc: incremental pass pair count     (1,)
+    woke: wake flag for incremental collision pass  (1,)
+    awake_prev: body awake snapshot before wake     (nworld, nbody)
+    nsdf: SDF collision candidate count             (1,)
+    sdf_collisionid: SDF candidate collision ids    (naconmax,)
+    nccd: CCD collider count per geom pair type     (ngeom_types * (ngeom_types + 1) // 2,)
+    epa_vert: vertices in EPA polytope              (naccdmax, 10 + 2 * epa_iterations)
+    epa_vert_index: vertex indices in EPA polytope  (naccdmax, 10 + 2 * epa_iterations)
+    epa_face: polytope faces (three indices)        (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
+    epa_pr: projection of origin on polytope faces  (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
+    epa_norm2: epa_pr * epa_pr                      (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
+    epa_horizon: index pair (i, j) of horizon edges (naccdmax, MJ_MAX_EPAHORIZON)
+    multiccd_polygon: clipped contact surface       (naccdmax, 2 * npolygonmax)
+    multiccd_clipped: clipped contact surface (tmp) (naccdmax, 2 * npolygonmax)
+    multiccd_pnormal: clipping polygon plane normal (naccdmax, npolygonmax)
+    multiccd_pdist: clipping polygon plane distance (naccdmax, npolygonmax)
+    multiccd_idx1: normal index candidates (Geom 1) (naccdmax, nmeshdegmax)
+    multiccd_idx2: normal index candidates (Geom 2) (naccdmax, nmeshdegmax)
+    multiccd_n1: normal candidates (Geom 1)         (naccdmax, nmeshdegmax)
+    multiccd_n2: normal candidates (Geom 2)         (naccdmax, nmeshdegmax)
+    multiccd_edge: edge direction candidates        (naccdmax, nmeshdegmax)
+    multiccd_endvert: edge vertices candidates      (naccdmax, nmeshdegmax)
+    multiccd_face1: contact face                    (naccdmax, npolygonmax)
+    multiccd_face2: contact face                    (naccdmax, npolygonmax)
   """
 
   collision_pair: wp.array
   collision_pairid: wp.array
   collision_worldid: wp.array
+  ncollision_inc: wp.array = None
+  woke: wp.array = None
+  awake_prev: wp.array = None
+  nsdf: wp.array = None
+  sdf_collisionid: wp.array = None
+  nccd: wp.array = None
+  epa_vert: wp.array = None
+  epa_vert_index: wp.array = None
+  epa_face: wp.array = None
+  epa_pr: wp.array = None
+  epa_norm2: wp.array = None
+  epa_horizon: wp.array = None
+  multiccd_polygon: wp.array = None
+  multiccd_clipped: wp.array = None
+  multiccd_pnormal: wp.array = None
+  multiccd_pdist: wp.array = None
+  multiccd_idx1: wp.array = None
+  multiccd_idx2: wp.array = None
+  multiccd_n1: wp.array = None
+  multiccd_n2: wp.array = None
+  multiccd_edge: wp.array = None
+  multiccd_endvert: wp.array = None
+  multiccd_face1: wp.array = None
+  multiccd_face2: wp.array = None
 
 
 @wp.func
@@ -534,4 +587,5 @@ def create_collision_context(naconmax: int) -> CollisionContext:
     collision_pair=wp.empty(naconmax, dtype=wp.vec2i),
     collision_pairid=wp.empty(naconmax, dtype=wp.vec2i),
     collision_worldid=wp.empty(naconmax, dtype=int),
+    ncollision_inc=wp.empty(1, dtype=int),
   )
