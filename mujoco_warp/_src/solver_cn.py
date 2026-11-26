@@ -26,6 +26,8 @@ import warp as wp
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
+_LSF = os.environ.get("MJW_CN_LSF", "1") == "1"  # (the cost change inside the line search, as main)
+_CERT = os.environ.get("MJW_CN_CERT", "1") == "1"  # (MuJoCo C's warm-start convergence check)
 _OVF = os.environ.get("MJW_CN_OVF", "1") == "1"  # (iteration overflow flags; 0: compiled out, experiment)
 # the solve's register cap (0: none; -1: 128; Warp 1.20's headers give 129, 2-3% slower on sm_89 and sm_120)
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
@@ -214,6 +216,8 @@ static_assert(KCAP * KCAP + KCAP <= 72, "capacitance scratch");
 #define HJW {HJW}
 #define LS_MAX {LS_MAX}
 #define OVF_IT {OVF_IT}
+#define LSF {LSF}
+#define CERT {CERT}
 #define NOISE_EPS 9.5367432e-7f  // (solver._ALPHA_NOISE_EPS: 8 float32 eps)
 #define OVF_LS {OVF_LS}
 #define WARMSTART {WARMSTART}
@@ -2271,7 +2275,8 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   const float decrement = wsum(dec);
   const float snorm = sqrtf(wsum(sn));
   MARK(4);
-  if (UNI(!first && scale * 0.5f * decrement < tol)) {{ WHY(5); break; }}
+  // (CERT: as MuJoCo C, a converged warm start stops before the first line search: decrement and gradient)
+  if (UNI((!first || (CERT && scale * sqrtf(grad_dot) < tol)) && scale * 0.5f * decrement < tol)) {{ WHY(first ? 7 : 5); break; }}
   first = 0;
   __syncwarp();
 #if ROT
@@ -2335,6 +2340,9 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   const float gtol = tol * ls_tol * snorm / scale;
   float gtol_acc = gtol;
   int nev = 0;
+#if LSF
+  float dcl = 0.f, alpha_ev = -1.f;
+#endif
 #if LSC
   // (no evaluation at alpha 0: the zones there are the stored ones, the slope is -decrement, and for the Newton
   // direction of this zone set the curvature is +decrement: the first trial is alpha 1)
@@ -2361,6 +2369,10 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #endif
     float fd = 0.f, fdd = 0.f, fa = 0.f;
     int z = 0;
+#if LSF
+    dcl = 0.f;
+    alpha_ev = alpha_ls;
+#endif
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
       int r = lane + 32 * t;
@@ -2368,6 +2380,9 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
         float ds, dd;
         const int kr = kind(r);
         int s = piece(rx[t] + alpha_ls * rj[t], rD[t], FLR(r, kr), kr, ds, dd);
+#if LSF  // (the cost change at every evaluation, as main's search: no pass after it)
+        dcl += dcost(rx[t], alpha_ls * rj[t], rD[t], FLR(r, kr), kr);
+#endif
         z |= s << (3 * t);
         fd += ds * rj[t];
         fa += fabsf(ds * rj[t]);
@@ -2411,6 +2426,10 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #if LSC & 4  // (one pass after the line search: the cost change, and the zones and forces at the new point)
   int zn4[RT];
   float fn4[RT];
+#endif
+#if LSF && !(LSC & 4)
+  if (UNI(alpha_ev == alpha_ls)) dc = dcl;  // (the search ended on an evaluated point)
+  else
 #endif
 #pragma unroll
   for (int t = 0; t < RT; t++) {{
@@ -2837,6 +2856,8 @@ def _solve_cn(
     NJBITS=max(1, njmax.bit_length()),
     HJW=ncs * 3 * hk,
     LS_MAX=_LS_MAX,
+    LSF=int(_LSF),
+    CERT=int(_CERT),
     OVF_IT=int(types.OverflowType.ITERATIONS) if _OVF else 0,
     OVF_LS=int(types.OverflowType.LS_ITERATIONS) if _OVF else 0,
     WARMSTART=int(warmstart),
