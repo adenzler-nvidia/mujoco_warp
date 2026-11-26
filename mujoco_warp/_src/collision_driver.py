@@ -1077,6 +1077,8 @@ def _nxn_broadphase(
 _BP_WORLD = __import__("os").environ.get("MJW_BP_WORLD", "1") == "1"
 _BP_WORLD_TPB = int(__import__("os").environ.get("MJW_BP_TPB", "128"))  # threads (one block) per world
 _BP_WORLD_MAXGEOM = 256
+# (more pairs: the per-(world, pair) kernel; aloha_pot's 9154 pairs 689 vs 776 us on L40S, three_humanoids' 1566 143 vs 71)
+_BP_WORLD_MAXPAIR = int(__import__("os").environ.get("MJW_BP_MAXPAIR", "4096"))
 
 
 @wp.func_native("return __ballot_sync(0xffffffffu, p);")
@@ -1146,7 +1148,7 @@ def nxn_broadphase_world_supported(m: Model, d: Data, enable_sleep: bool) -> boo
     and d.nworld >= d.geom_xpos.device.sm_count  # (one warp per world: fewer worlds leave SMs idle)
     and not enable_sleep
     and m.ngeom <= _BP_WORLD_MAXGEOM
-    and m.nxn_geom_pair_filtered.shape[0] > 0
+    and 0 < m.nxn_geom_pair_filtered.shape[0] <= _BP_WORLD_MAXPAIR
   )
 
 
