@@ -15,6 +15,7 @@
 
 import copy
 import dataclasses
+import os
 import warnings
 from typing import Any, Optional, Sequence
 
@@ -546,12 +547,34 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
 
 def is_sparse(mjm: mujoco.MjModel) -> bool:
   if mjm.opt.jacobian == mujoco.mjtJacobian.mjJAC_AUTO:
-    if mjm.nv > 32:
-      return True
-    else:
-      return False
+    return mjm.nv > 32 or _native_rows_model(mjm)
   else:
     return bool(mujoco.mj_isSparse(mjm))
+
+
+def _native_rows_model(mjm: mujoco.MjModel) -> bool:
+  """Whether the native contact rows and solve take the model (they need the sparse layout), so AUTO picks it."""
+  env = os.environ
+  if not (env.get("MJW_CONTACT_FUSED") == "1" and env.get("MJW_FUSED") == "1"):
+    return False
+  if env.get("MJW_SOLVER_C", "1") != "1" or env.get("MJW_C_NATIVE", "1") != "1":
+    return False
+  o = mjm.opt
+  condims = set(np.unique(mjm.geom_condim).tolist()) | set(np.unique(mjm.pair_dim).tolist())
+  return bool(
+    o.solver == mujoco.mjtSolver.mjSOL_NEWTON
+    and o.cone == mujoco.mjtCone.mjCONE_PYRAMIDAL
+    and o.integrator != mujoco.mjtIntegrator.mjINT_DISCRETE
+    and mjm.nv <= 40
+    and mjm.nflex == 0
+    and o.noslip_iterations == 0
+    and not (o.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
+    # rows the native solve takes without a fallback (solver_c._fb_static_safe_eval)
+    and mjm.neq == 0
+    and not np.any((mjm.jnt_type == mujoco.mjtJoint.mjJNT_BALL) & (mjm.jnt_limited != 0))
+    and not (mjm.ntendon and (np.any(mjm.tendon_limited != 0) or np.any(mjm.tendon_frictionloss != 0)))
+    and condims <= {1, 3}
+  )
 
 
 def _m_blocks(mjm: mujoco.MjModel):
@@ -2208,6 +2231,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   ballfree = np.isin(mjm.jnt_type, (mujoco.mjtJoint.mjJNT_FREE, mujoco.mjtJoint.mjJNT_BALL))
   frc_ok = frc_ok and not np.any(mjm.jnt_stiffness[ballfree]) and not np.any(mjm.jnt_stiffnesspoly[ballfree])
   m._frc_ok = bool(frc_ok)
+  # solver_c FBSIDE: only too many rows or slots send a world to the fallback (see solver_c._fb_static_safe_eval)
+  condims = set(np.unique(mjm.geom_condim).tolist()) | set(np.unique(mjm.pair_dim).tolist())
+  m._fb_safe = bool(
+    mjm.neq == 0
+    and not np.any((mjm.jnt_type == mujoco.mjtJoint.mjJNT_BALL) & (mjm.jnt_limited != 0))
+    and not (mjm.ntendon and (np.any(mjm.tendon_limited != 0) or np.any(mjm.tendon_frictionloss != 0)))
+    and condims <= {1, 3}
+  )
   jnt_act = np.full(max(mjm.njnt, 1), -1, dtype=np.int32)  # the joint's actuator (frc_ok: at most one)
   if frc_ok and nact:
     jnt_act[mjm.actuator_trnid[:, 0]] = np.arange(nact)

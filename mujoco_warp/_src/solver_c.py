@@ -174,6 +174,8 @@ _FB_SAFE = {}
 
 
 def _fb_static_safe(m: types.Model) -> bool:
+  if getattr(m, "_fb_safe", None) is not None:  # (put_model: also known during a first capture)
+    return m._fb_safe and m.opt.cone == types.ConeType.PYRAMIDAL
   key = id(m.jnt_type)
   if key not in _FB_SAFE:
     if wp.get_device(m.jnt_type.device).is_capturing:
