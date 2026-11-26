@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Newton solve for up to NV_MAX dofs, one warp per world, on the generic sparse rows.
+"""Newton solve for up to NV_MAX dofs, a few warps per world, on the generic sparse rows.
 
-The Hessian and its factor are a packed lower triangle in shared memory. The factorization keeps each row's
-envelope (its first nonzero column): M and the active rows couple only the trees they touch, so decoupled trees
-(islands) factor as separate blocks and coupled ones as one larger block, with no change of code path.
+The Hessian's factor is a packed lower triangle in shared memory, kept within each row's envelope (its first
+nonzero column): M and the rows couple only the trees they touch, so decoupled trees (islands) factor as
+separate blocks in lockstep and coupled ones as one larger block, with no change of code path. Rows that change
+state after the first factorization update the factor (rank 1) instead of refactoring it.
 """
 
 import os
@@ -34,7 +35,7 @@ _ON = os.environ.get("MJW_CB", "1") == "1"
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "2"))  # (warps per world)
-_CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows folded into a solve by Woodbury; more refactor)
+_CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows taken by updates of the factor; more refactor)
 _UPD = os.environ.get("MJW_CB_UPD", "1") == "1"  # (rank-1 updates of the factor; 0: Woodbury)
 _CACHE = os.environ.get("MJW_CB_CACHE", "0") == "1"  # (M and J entries in shared memory: fewer worlds per SM)
 _JC = int(os.environ.get("MJW_CB_JC", "1024"))  # (Jacobian entries cached per world; more: global reads)
