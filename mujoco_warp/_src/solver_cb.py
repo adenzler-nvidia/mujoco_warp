@@ -37,6 +37,7 @@ _LS_MAX = 40
 _PREFER = os.environ.get("MJW_CB_PREFER", "0") == "1"  # (experiment: models with rows the native solve can't take; myoarm +34%)
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "2"))  # (warps per world)
 _CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows taken by updates of the factor; more refactor)
+_UPAR = os.environ.get("MJW_CB_UPAR", "1") == "1"  # (rank-1 updates of separate blocks side by side)
 _UPD = os.environ.get("MJW_CB_UPD", "1") == "1"  # (rank-1 updates of the factor; 0: Woodbury)
 _CACHE = os.environ.get("MJW_CB_CACHE", "0") == "1"  # (M and J entries in shared memory: fewer worlds per SM)
 _JC = int(os.environ.get("MJW_CB_JC", "1024"))  # (Jacobian entries cached per world; more: global reads)
@@ -74,6 +75,8 @@ __shared__ float sC[(CAP + 1) * (CAP + 1)];
 __shared__ int sZr[CAP + 1], sWz[CAP + 1], sNewc[CAP + 1];  // (cached Z columns' rows; per changed row its column)
 __shared__ float sZ[(CAP > 0 && !UPD ? CAP : 1) * NV];
 __shared__ float sW1[UPD ? NV : 1];
+__shared__ int sUd[CAP + 1], sUf[CAP + 1], sUc[CAP + 1], sU0[CAP + 1], sUe[CAP + 1], sUn, sUm;  // (UPAR: a round's updates)
+__shared__ float sUr[2 * (CAP + 1)];
 __shared__ float sMv[NMC];  // (M's entries when they fit)
 __shared__ float sJv[JC];  // (the world's Jacobian entries when they fit)
 __shared__ short sJc[JC];
@@ -462,6 +465,85 @@ woodbury_retry:
   // rank-1 updates (downdates) of the factor by the changed rows' sqrt(D) J, one sweep over each row's columns
   // from its first one to its envelope block's end; the factor keeps them (no capacity), a failed downdate refactors
   if (k > 0) {
+#if UPAR
+    // rounds of at most one update per envelope block (their columns are disjoint), in lockstep; in a block in order
+    if (tid < k) {  // (each update's first column, one thread each)
+      int c0 = NV;
+      for (int q = 0; q < sWn[tid]; q++) c0 = min(c0, JC_(sWa[tid] + q));
+      sUf[tid] = c0;
+      sUd[tid] = 0;
+    }
+    __syncthreads();
+    for (;;) {
+      if (tid == 0) {
+        int ns = 0, mx = 0;
+        for (int c = 0; c < k; c++) {
+          if (sUd[c]) continue;
+          const int c0 = sUf[c], ce = sCE[c0];
+          bool taken = false;
+          for (int j = 0; j < ns; j++) taken |= sUe[j] == ce;
+          if (taken) continue;
+          sUc[ns] = c, sU0[ns] = c0, sUe[ns] = ce;
+          mx = max(mx, ce - c0 + 1);
+          sUd[c] = 1;
+          ns++;
+        }
+        sUn = ns;
+        sUm = mx;
+        sNch = 1;
+      }
+      for (int i = tid; i < NV; i += NT) sW1[i] = 0.f;
+      __syncthreads();
+      const int ns = sUn, nsteps = sUm;
+      if (ns == 0) break;
+      for (int j = 0; j < ns; j++) {
+        const int c = sUc[j];
+        for (int q = tid; q < sWn[c]; q += NT) sW1[JC_(sWa[c] + q)] = sWd[c] * JV(sWa[c] + q);
+      }
+      __syncthreads();
+      float wv[NDL], sgu[NDL];
+      int ju[NDL], c0u[NDL];
+#pragma unroll
+      for (int u = 0; u < NDL; u++) {
+        const int i = tid + NT * u;
+        wv[u] = i < NV ? sW1[i] : 0.f;
+        ju[u] = -1;
+        for (int j = 0; j < ns; j++)
+          if (i < NV && sUe[j] == uce[u]) ju[u] = j;
+        c0u[u] = ju[u] >= 0 ? sU0[ju[u]] : NV;
+        sgu[u] = ju[u] >= 0 ? sWs[sUc[ju[u]]] : 0.f;
+      }
+      for (int st = 0; st < nsteps; st++) {
+#pragma unroll
+        for (int u = 0; u < NDL; u++) {
+          const int kk = c0u[u] + st;
+          if (ju[u] >= 0 && tid + NT * u == kk) {
+            const float lkk = sL[TRI(kk, kk)], wk = wv[u];
+            const float r2 = lkk * lkk + sgu[u] * wk * wk;
+            if (r2 <= 1.0e-6f * lkk * lkk) sNch = 0;
+            const float r = sqrtf(fmaxf(r2, MINVAL));
+            sUr[2 * ju[u]] = r / lkk;
+            sUr[2 * ju[u] + 1] = wk / lkk;
+            sL[TRI(kk, kk)] = r;
+            sID[kk] = 1.f / r;
+          }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < NDL; u++) {
+          const int i = tid + NT * u, kk = c0u[u] + st;
+          if (ju[u] >= 0 && i > kk && kk <= uce[u] && ufi[u] <= kk) {
+            const float cc = sUr[2 * ju[u]], ss = sUr[2 * ju[u] + 1];
+            const float l = (sL[TRI(i, kk)] + sgu[u] * ss * wv[u]) / cc;
+            sL[TRI(i, kk)] = l;
+            wv[u] = cc * wv[u] - ss * l;
+          }
+        }
+        __syncthreads();
+      }
+      if (!sNch) break;
+    }
+#else
     for (int c = 0; c < k; c++) {
       for (int i = tid; i < NV; i += NT) sW1[i] = 0.f;
       __syncthreads();
@@ -504,6 +586,7 @@ woodbury_retry:
       }
       if (!sNch) break;
     }
+#endif
     if (!sNch) {  // (a downdate lost definiteness: refactor)
       refac = true;
       k = 0;
@@ -782,7 +865,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
   jc = max(1, min(_JC, left // 6)) if _CACHE else 1
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
-    f"#define NWARP {_NWARP}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n"
+    f"#define NWARP {_NWARP}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
