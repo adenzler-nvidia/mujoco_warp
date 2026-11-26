@@ -1143,6 +1143,7 @@ def nxn_broadphase_world_supported(m: Model, d: Data, enable_sleep: bool) -> boo
   return (
     _BP_WORLD
     and d.geom_xpos.device.is_cuda
+    and d.nworld >= d.geom_xpos.device.sm_count  # (one warp per world: fewer worlds leave SMs idle)
     and not enable_sleep
     and m.ngeom <= _BP_WORLD_MAXGEOM
     and m.nxn_geom_pair_filtered.shape[0] > 0
