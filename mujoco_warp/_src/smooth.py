@@ -1273,6 +1273,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
 
 # max shared floats per world of the fused kinematics + com + crb stage (48 KB)
 _POS_FUSED_MAX_SHARED = 12288
+_SIDE_QSM = __import__("os").environ.get("MJW_SIDE_QSM", "1") == "1"  # (qacc_smooth on the xfrc side stream)
 
 
 def position_fused_supported(m: Model, d: Data) -> bool:
@@ -1290,15 +1291,29 @@ def kinematics_com_crb(m: Model, d: Data):
   _launch_kinematics_fused(m, d, with_com=True)
   d._side_ft = None
   d._ftf_done = getattr(d, "_kin_ftf", False)
-  if getattr(d, "_kin_frc", False) and _SIDE_FT and d.qvel.device.is_cuda and not getattr(d, "_kin_ftf", False):
-    # J' xfrc_applied into qfrc_smooth on a side stream, concurrent with collision and the constraints (joined by
-    # forward._qfrc_smooth_launch before anything reads qfrc_smooth)
+  d._qsm_done = False
+  frc = getattr(d, "_kin_frc", False)
+  side_ft = frc and _SIDE_FT and d.qvel.device.is_cuda and not getattr(d, "_kin_ftf", False)
+  if frc:
+    from mujoco_warp._src import forward  # noqa: PLC0415
+
+    qsm = _SIDE_QSM and forward.qacc_smooth_chol_ok(m, d)
+  else:
+    qsm = False
+  if side_ft or qsm:
+    # J' xfrc_applied into qfrc_smooth, then qacc_smooth, on a side stream concurrent with collision and the
+    # constraints (joined by forward._qfrc_smooth_launch before anything reads qfrc_smooth)
+    from mujoco_warp._src import solver_fused  # noqa: PLC0415
     from mujoco_warp._src import support  # noqa: PLC0415
 
     side = _side_stream(d.qvel.device)
     with wp.ScopedStream(side, sync_enter=True):
-      support.xfrc_accumulate(m, d, d.qfrc_smooth)
+      if side_ft:
+        support.xfrc_accumulate(m, d, d.qfrc_smooth)
+      if qsm:
+        solver_fused.chol_solve_blocks(m, d, d.M, d.qacc_smooth, d.qfrc_smooth)
     d._side_ft = side
+    d._qsm_done = qsm
 
 
 @cache_kernel

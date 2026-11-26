@@ -168,6 +168,7 @@ _FBSIDE = os.environ.get("MJW_C_FBSIDE", "1") == "1"
 _FB_MB = os.environ.get("MJW_C_FB_MB", "1") == "1"
 _FB_LIST = os.environ.get("MJW_C_FB_LIST", "1") == "1"  # (persistent fallback kernels over a compact list)
 _FB_NB = int(os.environ.get("MJW_C_FB_NB", "32"))  # (their blocks)
+_FB_FIRST = os.environ.get("MJW_C_FB_FIRST", "1") == "1"  # (the native solve waits until the fallback is launched)
 
 
 _FB_SAFE = {}
@@ -1422,6 +1423,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       main = wp.get_stream(d.qacc.device)
       side = smooth._side_stream(d.qacc.device, 3)
       side.wait_stream(main)
+      ev_fb = None
       with wp.ScopedStream(side):
         if fbside and _FB_LIST:  # (a compact list: the persistent fallback kernels exit at once when it is empty)
           key4 = (id(d.qacc), "fbl")
@@ -1439,6 +1441,9 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
             from mujoco_warp._src import contact_cn  # noqa: PLC0415
 
             contact_cn.fallback_rows_list(m, d, lst, cnt, nb)
+          # the native solve starts after this point: the fallback's few blocks are dispatched first instead of
+          # after the native solve's last wave (where its worlds would be the critical path)
+          ev_fb = side.record_event() if _FB_FIRST else None
           solver_fused.solve_fused(m, d, order=False, persist=(lst, cnt, nb))
         else:
           wp.launch(_fb_mark, dim=d.nworld, inputs=[d.nefc, nr, hand[0], constraint.hand_slots(d)], outputs=[prefb, None, None])
@@ -1449,6 +1454,8 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
             contact_cn.fallback_rows(m, d, prefb, max_blocks=mb)
           solver_fused.solve_fused(m, d, worlds=prefb, order=False, max_blocks=mb)
 
+    if pre and ev_fb is not None:
+      wp.get_stream(d.qacc.device).wait_event(ev_fb)
     solver_cn.launch(
       m,
       d,

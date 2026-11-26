@@ -5323,24 +5323,34 @@ def _qfrc_smooth_launch(m: Model, d: Data, enable_sleep: bool):
   xfrc_accumulate(m, d, d.qfrc_smooth)
 
 
+def qacc_smooth_chol_ok(m: Model, d: Data) -> bool:
+  """Whether qacc_smooth is the one-warp block solve M^-1 qfrc_smooth (no factor kept, see _fwd_acceleration_solve)."""
+  return (
+    _WARP_CHOL
+    and not smooth.skip_qacc_smooth(m, d)
+    and m.opt.integrator != IntegratorType.DISCRETE
+    and m.opt.solver != SolverType.CG
+    and m.opt.noslip_iterations == 0
+    and not (m.opt.enableflags & EnableBit.SLEEP)
+    and not taped()
+    and solver_fused.chol_solve_blocks_supported(m, d)
+    and m.qLD_block_total == d.qLD.shape[1]
+  )
+
+
 def _fwd_acceleration_solve(m: Model, d: Data, enable_sleep: bool, factorize: bool):
-  if smooth.skip_qacc_smooth(m, d):
+  qsm_done = getattr(d, "_qsm_done", False)  # (already solved on the xfrc side stream: smooth.kinematics_com_crb)
+  d._qsm_done = False
+  if qsm_done or smooth.skip_qacc_smooth(m, d):
     return
   if m.opt.integrator == IntegratorType.DISCRETE:
     derivative.eff_solve(m, d, d.qacc_smooth)
   elif factorize:
-    # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
-    store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)
-    if (
-      _WARP_CHOL
-      and not store_factor
-      and not enable_sleep
-      and not taped()
-      and solver_fused.chol_solve_blocks_supported(m, d)
-      and m.qLD_block_total == d.qLD.shape[1]
-    ):
+    if qacc_smooth_chol_ok(m, d):
       solver_fused.chol_solve_blocks(m, d, d.M, d.qacc_smooth, d.qfrc_smooth)  # (one warp per block)
     else:
+      # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
+      store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)
       smooth.factor_solve_i(m, d, d.M, d.qLD, d.qLDiagInv, d.qacc_smooth, d.qfrc_smooth, store_factor=store_factor)
   else:
     smooth.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
