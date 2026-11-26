@@ -26,8 +26,10 @@ import warp as wp
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
-_LSF = os.environ.get("MJW_CN_LSF", "1") == "1"  # (the cost change inside the line search, as main)
-_CERT = os.environ.get("MJW_CN_CERT", "1") == "1"  # (MuJoCo C's warm-start convergence check)
+# experiment: the cost change inside the line search, as main (L40S mjlab G1 +1.8%, Blackwell neutral)
+_LSF = os.environ.get("MJW_CN_LSF", "0") == "1"
+# experiment: MuJoCo C's warm-start convergence check (L40S +0.5%, Blackwell -0.3%; few worlds start converged)
+_CERT = os.environ.get("MJW_CN_CERT", "0") == "1"
 _OVF = os.environ.get("MJW_CN_OVF", "1") == "1"  # (iteration overflow flags; 0: compiled out, experiment)
 # the solve's register cap (0: none; -1: 128; Warp 1.20's headers give 129, 2-3% slower on sm_89 and sm_120)
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
