@@ -4914,6 +4914,10 @@ def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
     return False, False
   if not (solver._FUSED and solver_fused.supported(m, d) and contact_fused_supported(m, d)):
     return False, False
+  from mujoco_warp._src import solver_cb  # noqa: PLC0415
+
+  if solver_cb.preferred(m, d):  # (its solve reads the generic contact rows)
+    return False, False
   if m.opt.cone != types.ConeType.PYRAMIDAL or info[1] > 3 or m.nv > 64:
     return False, False
   # efc.J readers after the solve: body transmissions, flex, noslip (sleep, discrete: no fused solver)
@@ -4923,6 +4927,11 @@ def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
   lean_env = os.environ.get("MJW_FUSED_HAND_LEAN")
   lean = (lean_env == "1" or (lean_env is None and smooth._LEAN)) and not m.nacttrnbody and not m.nflex
   lean = lean and m.opt.noslip_iterations == 0
+  # (models with rows the native solve can't take, e.g. equality: their fallback solve reads the contacts' efc.J;
+  # with records lean, myoarm's solve gave NaN)
+  from mujoco_warp._src import solver_c  # noqa: PLC0415
+
+  lean = lean and solver_c._fb_static_safe(m)
   return True, lean
 
 

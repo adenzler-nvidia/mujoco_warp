@@ -5497,7 +5497,9 @@ def solve(m: types.Model, d: types.Data):
       island.compute_island_mapping(m, d)
     return
 
-  if not taped() and solver_c.supported(m, d):
+  if _FUSED and solver_cb.preferred(m, d):
+    solver_cb.solve(m, d)
+  elif not taped() and solver_c.supported(m, d):
     solver_c.solve_c(m, d)
   elif _FUSED and not taped() and solver_fused.supported(m, d):
     solver_fused.solve_fused(m, d)

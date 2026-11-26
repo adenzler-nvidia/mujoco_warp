@@ -34,6 +34,7 @@ NJ_MAX = 256  # (rows per lane in registers: at most 8)
 _ON = os.environ.get("MJW_CB", "1") == "1"
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
+_PREFER = os.environ.get("MJW_CB_PREFER", "0") == "1"  # (experiment: models with rows the native solve can't take; myoarm +34%)
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "2"))  # (warps per world)
 _CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows taken by updates of the factor; more refactor)
 _UPD = os.environ.get("MJW_CB_UPD", "1") == "1"  # (rank-1 updates of the factor; 0: Woodbury)
@@ -743,10 +744,10 @@ if (tid == 0) A1(int, solver_niter_out, w) = niter;
 """
 
 
-def supported(m: types.Model, d: types.Data) -> bool:
+def supported(m: types.Model, d: types.Data, min_nv: int = _MIN_NV) -> bool:
   return (
     _ON
-    and _MIN_NV <= m.nv <= NV_MAX
+    and min_nv <= m.nv <= NV_MAX
     and d.njmax <= NJ_MAX
     and m.is_sparse
     and d.qacc.device.is_cuda
@@ -757,6 +758,16 @@ def supported(m: types.Model, d: types.Data) -> bool:
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
     and not m.opt.deterministic
   )
+
+
+def preferred(m: types.Model, d: types.Data) -> bool:
+  """Whether to solve here ahead of the native solve: the model has rows that solve can't take (equality, tendon,
+  ball-limit rows: every world would fall back), and contact rows then stay generic (constraint.hand_mode)."""
+  if not (_PREFER and supported(m, d, min_nv=1)):
+    return False
+  from mujoco_warp._src import solver_c  # noqa: PLC0415
+
+  return not solver_c._fb_static_safe(m)
 
 
 @cache_kernel
