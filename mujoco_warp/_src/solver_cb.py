@@ -38,7 +38,7 @@ _PREFER = os.environ.get("MJW_CB_PREFER", "0") == "1"  # (experiment: models wit
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "2"))  # (warps per world)
 _MINB = int(os.environ.get("MJW_CB_MINB", "0"))  # experiment: __launch_bounds__ min blocks (worlds) per SM
 _CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows taken by updates of the factor; more refactor)
-_UPAR = os.environ.get("MJW_CB_UPAR", "1") == "1"  # (rank-1 updates of separate blocks side by side)
+_UPAR = os.environ.get("MJW_CB_UPAR", "0") == "1"  # experiment (neutral on three_humanoids): side-by-side block updates
 _UPD = os.environ.get("MJW_CB_UPD", "1") == "1"  # (rank-1 updates of the factor; 0: Woodbury)
 _CACHE = os.environ.get("MJW_CB_CACHE", "0") == "1"  # (M and J entries in shared memory: fewer worlds per SM)
 _JC = int(os.environ.get("MJW_CB_JC", "1024"))  # (Jacobian entries cached per world; more: global reads)
