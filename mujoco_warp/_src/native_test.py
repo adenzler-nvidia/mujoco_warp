@@ -57,6 +57,39 @@ class NativeTest(parameterized.TestCase):
     self.assertEqual(d.nl.numpy()[0], mjd.nl)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=5e-3)
 
+  def test_large_solve_coupled_trees(self):
+    """Trees that touch (a stack of free boxes, 42 dofs) solve as one coupled system: as the generic solver."""
+    from mujoco_warp._src import solver_cb  # noqa: PLC0415
+
+    boxes = "".join(
+      f'<body pos="{0.05 * (i % 2)} 0 {0.099 + 0.199 * i}"><freejoint/><geom type="box" size=".1 .1 .1"/></body>'
+      for i in range(7)
+    )
+    mjm = mujoco.MjModel.from_xml_string(
+      f'<mujoco><option jacobian="sparse"/><worldbody><geom type="plane" size="5 5 .1"/>{boxes}</worldbody></mujoco>'
+    )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=2, nconmax=64, njmax=192)
+    on = solver_cb._ON
+    out = []
+    try:
+      solver_cb._ON = False
+      for _ in range(20):  # (the stack settles: every box touches the next)
+        mjw.step(m, d)
+      state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
+      for cb in (False, True):
+        solver_cb._ON = cb
+        for k, v in state.items():
+          getattr(d, k).assign(v)
+        mjw.forward(m, d)
+        out.append(d.qacc.numpy().copy())
+    finally:
+      solver_cb._ON = on
+    self.assertGreater(d.nacon.numpy()[0], 2 * 7)
+    np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
+
   def test_capture_first(self):
     """A step captured without an eager call first matches the eager step."""
     mjm = mujoco.MjModel.from_xml_string(_XML.format(jacobian="sparse"))
