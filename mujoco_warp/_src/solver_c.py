@@ -169,6 +169,7 @@ _FB_MB = os.environ.get("MJW_C_FB_MB", "1") == "1"
 _FB_LIST = os.environ.get("MJW_C_FB_LIST", "1") == "1"  # (persistent fallback kernels over a compact list)
 _FB_NB = int(os.environ.get("MJW_C_FB_NB", "32"))  # (their blocks)
 _FB_FIRST = os.environ.get("MJW_C_FB_FIRST", "1") == "1"  # (the native solve waits until the fallback is launched)
+_FB_MID = os.environ.get("MJW_C_FB_MID", "1") == "1"  # (experiment: the fallback chain between the order kernels)
 
 
 _FB_SAFE = {}
@@ -1456,7 +1457,9 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
         if not fb_zeroed:
           cnt.zero_()
         if mb_order:  # (the marks in the order's first kernel, the chain next to its second)
-          order = solver_fused._order(d, m, fb=marks, mid=_fallback_chain)
+          order = solver_fused._order(d, m, fb=marks, mid=_fallback_chain if _FB_MID else None)
+          if not _FB_MID:
+            _fallback_chain()
         else:
           side.wait_stream(main)
           with wp.ScopedStream(side):
