@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import dataclasses
 from typing import Optional, Tuple
 
 import warp as wp
@@ -5480,9 +5481,59 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
     sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
 
 
+def _arrays(obj, out):
+  for f in dataclasses.fields(obj):
+    v = getattr(obj, f.name, None)
+    if isinstance(v, wp.array):
+      out.append(v)
+    elif dataclasses.is_dataclass(v) and not isinstance(v, type):
+      _arrays(v, out)
+  return out
+
+
+def _prime_capture(fn, m: Model, d: Data) -> bool:
+  """On the first call inside a graph capture, runs fn once eagerly (capture paused, d restored after).
+
+  The fast paths keep persistent per-Data buffers that they allocate on first use; allocated inside a
+  capture they become graph allocations, re-allocated and re-zeroed on every launch.
+  """
+  dev = d.qpos.device
+  if getattr(d, "_primed", False) or not dev.is_cuda or not dev.is_capturing or not _FAST_PATHS:
+    return False
+  from warp._src.context import capture_pause  # noqa: PLC0415
+  from warp._src.context import capture_resume  # noqa: PLC0415
+
+  d._primed = True
+  graph = capture_pause(dev)
+  try:
+    arrays = _arrays(d, [])
+    snap = [wp.clone(a) for a in arrays]
+    private = {k: v for k, v in vars(d).items() if k.startswith("_")}
+    fn(m, d)
+    wp.synchronize_device(dev)
+    for a, b in zip(arrays, snap):
+      wp.copy(a, b)
+    for k in [k for k in vars(d) if k.startswith("_")]:  # (step-local flags back; buffers kept)
+      if k not in private and not isinstance(vars(d)[k], wp.array):
+        delattr(d, k)
+    for k, v in private.items():
+      setattr(d, k, v)
+    d._primed = True
+    wp.synchronize_device(dev)
+  finally:
+    capture_resume(graph, dev)
+  return True
+
+
+_FAST_PATHS = any(
+  __import__("os").environ.get(k) == "1" for k in ("MJW_FUSED", "MJW_KIN_FUSED", "MJW_CONTACT_FUSED", "MJW_WARP_CHOL")
+)
+
+
 @event_scope
 def forward(m: Model, d: Data):
   """Forward dynamics."""
+  _prime_capture(forward, m, d)
   _forward(m, d)
 
 
@@ -5495,6 +5546,7 @@ def discrete(m: Model, d: Data):
 @event_scope
 def step(m: Model, d: Data):
   """Advance simulation."""
+  _prime_capture(step, m, d)
   solver_fused._STEP = True
   solver_fused._TAIL_RESULT = None
   try:
