@@ -35,8 +35,9 @@ _ON = os.environ.get("MJW_CB", "1") == "1"
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
 _PREFER = os.environ.get("MJW_CB_PREFER", "0") == "1"  # (experiment: models with rows the native solve can't take; myoarm +34%)
-_NWARP = int(os.environ.get("MJW_CB_WARPS", "2"))  # (warps per world)
-_MINB = int(os.environ.get("MJW_CB_MINB", "0"))  # experiment: __launch_bounds__ min blocks (worlds) per SM
+_NWARP = int(os.environ.get("MJW_CB_WARPS", "4"))  # (warps per world)
+# worlds per SM the registers must allow (__launch_bounds__): as many as the shared memory does (-1: that estimate)
+_MINB = int(os.environ.get("MJW_CB_MINB", "-1"))
 _CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows taken by updates of the factor; more refactor)
 _UPAR = os.environ.get("MJW_CB_UPAR", "0") == "1"  # experiment (neutral on three_humanoids): side-by-side block updates
 _UPD = os.environ.get("MJW_CB_UPD", "1") == "1"  # (rank-1 updates of the factor; 0: Woodbury)
@@ -864,6 +865,10 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
   nmc = nm if 4 * nm <= min(4096, left // 3) and _CACHE else 1
   left -= 4 * nmc
   jc = max(1, min(_JC, left // 6)) if _CACHE else 1
+  # (100 KB shared per SM (sm_89, sm_120), 1 KB reserved per block; without the bound the compiler takes registers for
+  # fewer worlds than fit: three_humanoids 2300 vs 3270 us per step on RTX PRO 6000)
+  smem = 4 * (ntri + (12 + _NWARP) * nv + nmc) + 6 * jc + 4 * ((_CAP + 1) * (_CAP + 12) + 4 * _NWARP + 4)
+  minb = _MINB if _MINB >= 0 else min(65536 // (64 * nt), 100 * 1024 // (smem + 1024))
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define NWARP {_NWARP}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
@@ -923,7 +928,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
     module="unique",
     enable_backward=False,
     module_options={"fast_math": True},
-    launch_bounds=(32 * _NWARP, _MINB) if _MINB else None,
+    launch_bounds=(nt, minb) if minb > 0 else None,
   )
   def kernel(
     opt_tolerance: wp.array[float],
