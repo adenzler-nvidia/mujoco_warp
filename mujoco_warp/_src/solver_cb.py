@@ -34,6 +34,7 @@ _ON = os.environ.get("MJW_CB", "0") == "1"  # (experiment: off until it beats th
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "2"))  # (warps per world)
+_CAP = int(os.environ.get("MJW_CB_CAP", "4"))  # (changed rows folded into a solve by Woodbury; more refactor)
 _CACHE = os.environ.get("MJW_CB_CACHE", "0") == "1"  # (M and J entries in shared memory: fewer worlds per SM)
 _JC = int(os.environ.get("MJW_CB_JC", "1024"))  # (Jacobian entries cached per world; more: global reads)
 
@@ -56,13 +57,19 @@ const int w = wid;
 long long tp = clock64();
 #define PMARK(k) do { if (prof_out.data) { __syncthreads(); long long tn = clock64(); if (tid == 0) A2(long long, prof_out, w, k) += tn - tp; tp = tn; } } while (0)
 __shared__ float sL[NTRI];
-__shared__ float sV[8 * NV];
+__shared__ float sV[7 * NV];
+__shared__ float sY[NV];
 __shared__ float sJTFw[NWARP * NV];  // (J' f per warp: its rows without atomics)
 __shared__ int sF[NV];
 __shared__ float sID[NV];  // (1 / the factor's diagonal)
 __shared__ int sCS[NV], sCE[NV];  // (per column its envelope block's first and last column)
-__shared__ int sT;
+__shared__ int sT, sNch;
 __shared__ float sRed[4 * NWARP];
+__shared__ int sWr[CAP + 1], sWn[CAP + 1], sWa[CAP + 1];  // (the changed rows: index, entries, their start)
+__shared__ float sWs[CAP + 1], sWd[CAP + 1];  // (their sign and sqrt(D))
+__shared__ float sC[(CAP + 1) * (CAP + 1)];
+__shared__ int sZr[CAP + 1], sWz[CAP + 1], sNewc[CAP + 1];  // (cached Z columns' rows; per changed row its column)
+__shared__ float sZ[(CAP > 0 ? CAP : 1) * NV];
 __shared__ float sMv[NMC];  // (M's entries when they fit)
 __shared__ float sJv[JC];  // (the world's Jacobian entries when they fit)
 __shared__ short sJc[JC];
@@ -73,7 +80,7 @@ float* const GRAD = sV + 3 * NV;
 float* const P = sV + 4 * NV;
 float* const MP = sV + 5 * NV;
 float* const JTF = sV + 6 * NV;
-float* const Y = sV + 7 * NV;
+float* const Y = sY;
 auto wsum = [](float v) {
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(FULL, v, o);
   return v;
@@ -209,6 +216,96 @@ for (int t = 0; t < RT; t++) {
   }
 }
 
+// the envelope (each row's first nonzero column) from M and every row, active or not: fixed for this solve, so
+// the factor of one iteration's active set updates within it; and its independent blocks (a split at s where no
+// row from s on reaches left of s: decoupled trees, as islands), whose columns are factored in lockstep
+for (int i = tid; i < NV; i += NT) sF[i] = A1(int, M_first, i);
+__syncthreads();
+#pragma unroll
+for (int t = 0; t < RT; t++)
+  for (int q = 0; q < rn[t]; q++) atomicMin(&sF[JC_(ra[t] + q)], rcm[t]);
+__syncthreads();
+if (tid == 0) {
+  int mn = NV, cs = NV, len = 0, T = 0;
+  for (int i = NV - 1; i >= 0; i--) {  // (suffix minimum of the envelope: a split where it reaches i)
+    mn = min(mn, sF[i]);
+    sCS[i] = mn >= i ? 1 : 0;
+  }
+  for (int i = 0; i < NV; i++) {
+    if (sCS[i]) { cs = i; len = 0; }
+    sCS[i] = cs;
+    len++;
+    T = max(T, len);
+  }
+  for (int i = 0; i < NV; i++) sCE[i] = (i + 1 == NV || sCS[i + 1] != sCS[i]) ? i : -1;
+  for (int i = NV - 1, e = NV - 1; i >= 0; i--) {
+    if (sCE[i] >= 0) e = i;
+    sCE[i] = e;
+  }
+  sT = T;
+}
+__syncthreads();
+const int T = sT;
+int ucs[NDL], uce[NDL], ufi[NDL];
+#pragma unroll
+for (int u = 0; u < NDL; u++) {
+  const int i = tid + NT * u;
+  ucs[u] = i < NV ? sCS[i] : 0;
+  uce[u] = i < NV ? sCE[i] : 0;
+  ufi[u] = i < NV ? sF[i] : NV;
+}
+// L L' x = b (in place allowed), the envelope blocks in lockstep: forward (column-wise), then backward (column k of
+// L' is row k of L from its envelope start; block b's step t its column e_b - t)
+auto solve1 = [&](const float* bvec, float* xvec) {
+  float yv[NDL];
+#pragma unroll
+  for (int u = 0; u < NDL; u++) yv[u] = tid + NT * u < NV ? bvec[tid + NT * u] : 0.f;
+  __syncthreads();
+  for (int t = 0; t < T; t++) {
+#pragma unroll
+    for (int u = 0; u < NDL; u++) {
+      const int i = tid + NT * u;
+      if (i < NV && i == ucs[u] + t) {
+        yv[u] *= sID[i];
+        xvec[i] = yv[u];
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < NDL; u++) {
+      const int i = tid + NT * u;
+      const int kk = ucs[u] + t;
+      if (i < NV && kk < i && ufi[u] <= kk) yv[u] -= sL[TRI(i, kk)] * xvec[kk];
+    }
+    __syncthreads();
+  }
+  for (int t = 0; t < T; t++) {
+#pragma unroll
+    for (int u = 0; u < NDL; u++) {
+      const int i = tid + NT * u;
+      if (i < NV && i == uce[u] - t) {
+        yv[u] *= sID[i];
+        xvec[i] = yv[u];
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < NDL; u++) {
+      const int i = tid + NT * u;
+      const int kk = uce[u] - t;
+      if (i < NV && i < kk && kk >= ucs[u] && i >= sF[kk]) yv[u] -= sL[TRI(kk, i)] * xvec[kk];
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int u = 0; u < NDL; u++)
+    if (tid + NT * u < NV) xvec[tid + NT * u] = yv[u];
+  __syncthreads();
+};
+int fq[RT];  // (the rows quadratic in the current factor)
+#pragma unroll
+for (int t = 0; t < RT; t++) fq[t] = 0;
+
 int niter = 0, first = 1;
 float improvement = 0.f, alpha = 1.f;
 for (;;) {
@@ -257,149 +354,205 @@ for (;;) {
   if (opt_iterations == 0) break;
   PMARK(0);
 
-  // H = M + sum over quadratic rows D J' J, each row's envelope (its first nonzero column)
-  for (int e = tid; e < NTRI; e += NT) sL[e] = 0.f;
-  for (int i = tid; i < NV; i += NT) sF[i] = A1(int, M_first, i);
-  __syncthreads();
-  for (int k = tid; k < nM; k += NT) sL[A1(int, M_tri, k)] = MV(k);
-  __syncthreads();
-#pragma unroll
-  for (int t = 0; t < RT; t++) {  // (each warp its rows one at a time, the lanes over the row's entry pairs)
-    for (unsigned b = __ballot_sync(FULL, tid + NT * t < nefc && rs[t] == S_QUAD); b; b &= b - 1) {
-      const int l = __ffs(b) - 1;
-      const float D = __shfl_sync(FULL, rD[t], l);
-      const int cm = __shfl_sync(FULL, rcm[t], l);
-      const int n = __shfl_sync(FULL, rn[t], l), a = __shfl_sync(FULL, ra[t], l);
-      for (int q = lane; q < n; q += 32) atomicMin(&sF[JC_(a + q)], cm);
-      for (int pq = lane; pq < n * (n + 1) / 2; pq += 32) {
-        int pa = (int)((sqrtf((float)(8 * pq + 1)) - 1.f) * 0.5f);
-        if ((pa + 1) * (pa + 2) / 2 <= pq) pa++;
-        if (pa * (pa + 1) / 2 > pq) pa--;
-        const int pb = pq - pa * (pa + 1) / 2;
-        const int ca = JC_(a + pa), cb = JC_(a + pb);
-        const int e = ca >= cb ? TRI(ca, cb) : TRI(cb, ca);
-        const float v = D * JV(a + pa) * JV(a + pb);
-        if (NWARP == 1) sL[e] += v;
-        else atomicAdd(&sL[e], v);  // (other warps' rows may share the entry)
-      }
-      __syncwarp();
-    }
-  }
-  __syncthreads();
-  PMARK(1);
-
-  // the envelope's independent blocks: a split at s where no row from s on reaches left of s (decoupled trees, as
-  // islands); their columns are factored in lockstep, step t the column s_b + t of every block b
-  if (tid == 0) {
-    int mn = NV, cs = NV, len = 0, T = 0;
-    for (int i = NV - 1; i >= 0; i--) {  // (suffix minimum of the envelope: a split where it reaches i)
-      mn = min(mn, sF[i]);
-      sCS[i] = mn >= i ? 1 : 0;
-    }
-    for (int i = 0; i < NV; i++) {
-      if (sCS[i]) { cs = i; len = 0; }
-      sCS[i] = cs;
-      len++;
-      T = max(T, len);
-    }
-    for (int i = 0; i < NV; i++) sCE[i] = (i + 1 == NV || sCS[i + 1] != sCS[i]) ? i : -1;
-    for (int i = NV - 1, e = NV - 1; i >= 0; i--) {
-      if (sCE[i] >= 0) e = i;
-      sCE[i] = e;
-    }
-    sT = T;
-  }
-  __syncthreads();
-  const int T = sT;
-  int ucs[NDL], uce[NDL], ufi[NDL];
-  float usq[NDL];
-#pragma unroll
-  for (int u = 0; u < NDL; u++) {
-    const int i = tid + NT * u;
-    ucs[u] = i < NV ? sCS[i] : 0;
-    uce[u] = i < NV ? sCE[i] : 0;
-    ufi[u] = i < NV ? sF[i] : NV;
-    usq[u] = 0.f;
-  }
-  // Cholesky in place within the envelope, left-looking (column k from the finished columns); each row's owner
-  // keeps its sum of squares, so the pivot needs no reduction
-  for (int t = 0; t < T; t++) {
-#pragma unroll
-    for (int u = 0; u < NDL; u++) {  // the pivots of this step
-      const int i = tid + NT * u;
-      if (i < NV && i == ucs[u] + t) {
-        const float dkk = sqrtf(fmaxf(sL[TRI(i, i)] - usq[u], MINVAL));
-        sL[TRI(i, i)] = dkk;
-        sID[i] = 1.f / dkk;
-      }
-    }
+  // the rows whose quadratic state differs from the factor's: CAP of them or fewer are folded into the solve
+  // (Woodbury on the factored H), more refactor
+  int nch = 0;
+  if (!first) {
+    if (tid == 0) sNch = 0;
     __syncthreads();
 #pragma unroll
-    for (int u = 0; u < NDL; u++) {  // the rows below them
-      const int i = tid + NT * u;
-      const int k = ucs[u] + t;
-      if (i < NV && k < i && ufi[u] <= k) {
-        const float* Li = &sL[TRI(i, 0)];
-        const float* Lk = &sL[TRI(k, 0)];
-        float e0 = Li[k], e1 = 0.f, e2 = 0.f, e3 = 0.f;
-        int j = max(ufi[u], sF[k]);
-        for (; j + 3 < k; j += 4) {  // (four chains in flight)
-          e0 -= Li[j] * Lk[j];
-          e1 -= Li[j + 1] * Lk[j + 1];
-          e2 -= Li[j + 2] * Lk[j + 2];
-          e3 -= Li[j + 3] * Lk[j + 3];
+    for (int t = 0; t < RT; t++) {
+      const int r = tid + NT * t;
+      const int q = r < nefc && rs[t] == S_QUAD;
+      if (q != fq[t]) {
+        const int slot = atomicAdd(&sNch, 1);
+        if (slot < CAP) {
+          sWr[slot] = r;
+          sWs[slot] = q ? 1.f : -1.f;
+          sWd[slot] = sqrtf(rD[t]);
+          sWn[slot] = rn[t];
+          sWa[slot] = ra[t];
         }
-        for (; j < k; j++) e0 -= Li[j] * Lk[j];
-        const float v = ((e0 + e1) + (e2 + e3)) * sID[k];
-        sL[TRI(i, k)] = v;
-        usq[u] += v * v;
       }
     }
     __syncthreads();
+    nch = sNch;
+  }
+  bool refac = first || nch > CAP;
+  int k = refac ? 0 : nch;
+woodbury_retry:
+  if (refac) {
+    for (int z = tid; z < CAP; z += NT) sZr[z] = -1;
+    // H = M + sum over quadratic rows D J' J
+    for (int e = tid; e < NTRI; e += NT) sL[e] = 0.f;
+    __syncthreads();
+    for (int q = tid; q < nM; q += NT) sL[A1(int, M_tri, q)] = MV(q);
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < RT; t++) {  // (each warp its rows one at a time, the lanes over the row's entry pairs)
+      fq[t] = tid + NT * t < nefc && rs[t] == S_QUAD;
+      for (unsigned b = __ballot_sync(FULL, fq[t]); b; b &= b - 1) {
+        const int l = __ffs(b) - 1;
+        const float D = __shfl_sync(FULL, rD[t], l);
+        const int n = __shfl_sync(FULL, rn[t], l), a = __shfl_sync(FULL, ra[t], l);
+        for (int pq = lane; pq < n * (n + 1) / 2; pq += 32) {
+          int pa = (int)((sqrtf((float)(8 * pq + 1)) - 1.f) * 0.5f);
+          if ((pa + 1) * (pa + 2) / 2 <= pq) pa++;
+          if (pa * (pa + 1) / 2 > pq) pa--;
+          const int pb = pq - pa * (pa + 1) / 2;
+          const int ca = JC_(a + pa), cb = JC_(a + pb);
+          const int e = ca >= cb ? TRI(ca, cb) : TRI(cb, ca);
+          const float v = D * JV(a + pa) * JV(a + pb);
+          if (NWARP == 1) sL[e] += v;
+          else atomicAdd(&sL[e], v);  // (other warps' rows may share the entry)
+        }
+        __syncwarp();
+      }
+    }
+    __syncthreads();
+    PMARK(1);
+    // Cholesky in place within the envelope, left-looking (column k from the finished columns), the blocks in
+    // lockstep; each row's owner keeps its sum of squares, so the pivot needs no reduction
+    float usq[NDL];
+#pragma unroll
+    for (int u = 0; u < NDL; u++) usq[u] = 0.f;
+    for (int t = 0; t < T; t++) {
+#pragma unroll
+      for (int u = 0; u < NDL; u++) {  // the pivots of this step
+        const int i = tid + NT * u;
+        if (i < NV && i == ucs[u] + t) {
+          const float dkk = sqrtf(fmaxf(sL[TRI(i, i)] - usq[u], MINVAL));
+          sL[TRI(i, i)] = dkk;
+          sID[i] = 1.f / dkk;
+        }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int u = 0; u < NDL; u++) {  // the rows below them
+        const int i = tid + NT * u;
+        const int kk = ucs[u] + t;
+        if (i < NV && kk < i && ufi[u] <= kk) {
+          const float* Li = &sL[TRI(i, 0)];
+          const float* Lk = &sL[TRI(kk, 0)];
+          float e0 = Li[kk], e1 = 0.f, e2 = 0.f, e3 = 0.f;
+          int j = max(ufi[u], sF[kk]);
+          for (; j + 3 < kk; j += 4) {  // (four chains in flight)
+            e0 -= Li[j] * Lk[j];
+            e1 -= Li[j + 1] * Lk[j + 1];
+            e2 -= Li[j + 2] * Lk[j + 2];
+            e3 -= Li[j + 3] * Lk[j + 3];
+          }
+          for (; j < kk; j++) e0 -= Li[j] * Lk[j];
+          const float v = ((e0 + e1) + (e2 + e3)) * sID[kk];
+          sL[TRI(i, kk)] = v;
+          usq[u] += v * v;
+        }
+      }
+      __syncthreads();
+    }
+    if (prof_out.data && tid == 0) A2(long long, prof_out, w, 7) += 1;
+  } else if (prof_out.data && tid == 0) {
+    A2(long long, prof_out, w, 6) += k;
+  }
+  // the changed rows' Z = H^-1 U columns are kept while the factor is: only rows new to the set are solved for
+  int m = 0;
+  if (k > 0) {
+    if (tid == 0) {
+      int used_s = 0;
+      for (int c = 0; c < k; c++) {
+        sWz[c] = -1;
+        for (int z = 0; z < CAP; z++)
+          if (sZr[z] == sWr[c]) { sWz[c] = z; used_s |= 1 << z; }
+      }
+      int nn = 0;
+      for (int c = 0; c < k; c++)
+        if (sWz[c] < 0) {
+          int z = 0;
+          while (used_s >> z & 1) z++;  // (a slot no changed row holds: at most k <= CAP are held)
+          used_s |= 1 << z;
+          sZr[z] = sWr[c];
+          sWz[c] = z;
+          sNewc[nn++] = c;
+        }
+      for (int z = 0; z < CAP; z++)
+        if (!(used_s >> z & 1)) sZr[z] = -1;
+      sNch = nn;
+    }
+    __syncthreads();
+    m = sNch;
   }
   PMARK(2);
-  // L L' x = grad, the blocks in lockstep: forward (column-wise), then backward
+  // y = H^-1 grad, then the new changed rows' Z = H^-1 sqrt(D) J' (one solve each, kept while the factor is)
+  solve1(GRAD, Y);
+  for (int j = 0; j < m; j++) {
+    const int c = sNewc[j];
+    float* const zc = &sZ[sWz[c] * NV];
+    for (int i = tid; i < NV; i += NT) zc[i] = 0.f;
+    __syncthreads();
+    for (int q = tid; q < sWn[c]; q += NT) zc[JC_(sWa[c] + q)] = sWd[c] * JV(sWa[c] + q);
+    __syncthreads();
+    solve1(zc, zc);
+  }
   float yv[NDL];
 #pragma unroll
-  for (int u = 0; u < NDL; u++) {
-    const int i = tid + NT * u;
-    yv[u] = i < NV ? GRAD[i] : 0.f;
-  }
-  for (int t = 0; t < T; t++) {
+  for (int u = 0; u < NDL; u++) yv[u] = tid + NT * u < NV ? Y[tid + NT * u] : 0.f;
+  if (k > 0) {
+    // x = y - Z (S + U' Z)^-1 U' y, S the changed rows' signs (+1 entering, -1 leaving)
+    __syncthreads();
+    for (int e = tid; e < k * (k + 1); e += NT) {  // (C row-major k x k, then U' y; sparse dots over u's support)
+      const int ci = e < k * k ? e / k : e - k * k;
+      const float* zc = e < k * k ? &sZ[sWz[e % k] * NV] : Y;
+      float sacc = 0.f;
+      for (int q = 0; q < sWn[ci]; q++) sacc += JV(sWa[ci] + q) * zc[JC_(sWa[ci] + q)];
+      sacc *= sWd[ci];
+      if (e < k * k && e % k == ci) sacc += sWs[ci];
+      sC[e] = sacc;
+    }
+    __syncthreads();
+    if (tid == 0) {  // (Gaussian elimination with partial pivoting on the k x k capacitance)
+      float* C = sC;
+      float* rr = sC + k * k;
+      int ok = 1;
+      for (int c = 0; c < k && ok; c++) {
+        int pr = c;
+        for (int rw = c + 1; rw < k; rw++)
+          if (fabsf(C[rw * k + c]) > fabsf(C[pr * k + c])) pr = rw;
+        if (fabsf(C[pr * k + c]) < 1.0e-6f) { ok = 0; break; }
+        if (pr != c) {
+          for (int j = 0; j < k; j++) { const float x = C[c * k + j]; C[c * k + j] = C[pr * k + j]; C[pr * k + j] = x; }
+          const float x = rr[c]; rr[c] = rr[pr]; rr[pr] = x;
+        }
+        const float ip = 1.f / C[c * k + c];
+        for (int rw = c + 1; rw < k; rw++) {
+          const float f = C[rw * k + c] * ip;
+          for (int j = c; j < k; j++) C[rw * k + j] -= f * C[c * k + j];
+          rr[rw] -= f * rr[c];
+        }
+      }
+      if (ok)
+        for (int c = k - 1; c >= 0; c--) {
+          float x = rr[c];
+          for (int j = c + 1; j < k; j++) x -= C[c * k + j] * rr[j];
+          rr[c] = x / C[c * k + c];
+        }
+      sNch = ok;
+    }
+    __syncthreads();
+    if (!sNch) {  // (ill-conditioned: refactor)
+      refac = true;
+      k = 0;
+      __syncthreads();
+      goto woodbury_retry;
+    }
 #pragma unroll
     for (int u = 0; u < NDL; u++) {
       const int i = tid + NT * u;
-      if (i < NV && i == ucs[u] + t) {
-        yv[u] *= sID[i];
-        Y[i] = yv[u];
+      if (i < NV) {
+        float x = yv[u];
+        for (int c = 0; c < k; c++) x -= sZ[sWz[c] * NV + i] * sC[k * k + c];
+        yv[u] = x;
       }
     }
-    __syncthreads();
-#pragma unroll
-    for (int u = 0; u < NDL; u++) {
-      const int i = tid + NT * u;
-      const int k = ucs[u] + t;
-      if (i < NV && k < i && ufi[u] <= k) yv[u] -= sL[TRI(i, k)] * Y[k];
-    }
-  }
-  // backward: column k of L' is row k of L from its envelope start; block b's step t its column e_b - t
-  for (int t = 0; t < T; t++) {
-#pragma unroll
-    for (int u = 0; u < NDL; u++) {
-      const int i = tid + NT * u;
-      if (i < NV && i == uce[u] - t) {
-        yv[u] *= sID[i];
-        Y[i] = yv[u];
-      }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int u = 0; u < NDL; u++) {
-      const int i = tid + NT * u;
-      const int k = uce[u] - t;
-      if (i < NV && i < k && k >= ucs[u] && i >= sF[k]) yv[u] -= sL[TRI(k, i)] * Y[k];
-    }
-    __syncthreads();
   }
   float dec = 0.f, sn = 0.f;
 #pragma unroll
@@ -551,13 +704,13 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
   rt = (njmax + nt - 1) // nt
   ntri = nv * (nv + 1) // 2
   # shared budget (48 KB static): the factor, the vectors, then M's entries and the Jacobian entries if they fit
-  left = 48 * 1024 - 4 * (ntri + (10 + _NWARP) * nv) - 512
+  left = 48 * 1024 - 4 * (ntri + (10 + _NWARP + 2 * _CAP) * nv) - 512
   nmc = nm if 4 * nm <= min(4096, left // 3) and _CACHE else 1
   left -= 4 * nmc
   jc = max(1, min(_JC, left // 6)) if _CACHE else 1
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
-    f"#define NWARP {_NWARP}\n"
+    f"#define NWARP {_NWARP}\n#define CAP {_CAP}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
