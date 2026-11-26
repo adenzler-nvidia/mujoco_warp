@@ -1385,23 +1385,28 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   # heaviest worlds first when they take several waves (solver_fused._order)
   waves = d.nworld / max(1, 8 * d.qacc.device.sm_count)
-  order = None
   pre_o = getattr(d, "_pre_order", None)
   d._pre_order = None
   stale = _ORDER and waves > _ORDER_WAVES and _ORDER_STALE and d.nefc.device.is_cuda and _NATIVE and m.nv <= 40
-  if stale:  # (the order from the previous substep's rows and iterations, computed off the critical path below)
-    key3 = (id(d.qacc), "ord")
-    if key3 not in _FALLBACK or _FALLBACK[key3][0] is not d.qacc:
-      buf = wp.empty(d.nworld, dtype=int, device=d.qacc.device)
-      wp.launch(_iota, dim=d.nworld, outputs=[buf])
-      _FALLBACK[key3] = (d.qacc, buf)
-    order = _FALLBACK[key3][1]
-  elif pre_o is not None:  # (computed next to the contact rows: join it)
-    order, side_po = pre_o
-    wp.get_stream(d.qacc.device).wait_stream(side_po)
-  elif _ORDER and waves > _ORDER_WAVES:
-    order = solver_fused._order(d, m)
-  if _NATIVE and m.nv <= 40:  # (the factorization's tail block in registers; 6-bit dofs in the row map)
+
+  def _world_order():
+    if stale:  # (the order from the previous substep's rows and iterations, computed off the critical path below)
+      key3 = (id(d.qacc), "ord")
+      if key3 not in _FALLBACK or _FALLBACK[key3][0] is not d.qacc:
+        buf = wp.empty(d.nworld, dtype=int, device=d.qacc.device)
+        wp.launch(_iota, dim=d.nworld, outputs=[buf])
+        _FALLBACK[key3] = (d.qacc, buf)
+      return _FALLBACK[key3][1]
+    if pre_o is not None:  # (computed next to the contact rows: join it)
+      wp.get_stream(d.qacc.device).wait_stream(pre_o[1])
+      return pre_o[0]
+    if _ORDER and waves > _ORDER_WAVES:
+      return solver_fused._order(d, m)
+    return None
+
+  native = _NATIVE and m.nv <= 40
+  order = None if native else _world_order()  # (native: after the fallback chain is launched, which it overlaps)
+  if native:  # (the factorization's tail block in registers; 6-bit dofs in the row map)
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
     # worlds with more rows than the native solve holds: solved concurrently on a side stream (the native solve
@@ -1454,6 +1459,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
             contact_cn.fallback_rows(m, d, prefb, max_blocks=mb)
           solver_fused.solve_fused(m, d, worlds=prefb, order=False, max_blocks=mb)
 
+    order = _world_order()
     if pre and ev_fb is not None:
       wp.get_stream(d.qacc.device).wait_event(ev_fb)
     solver_cn.launch(
