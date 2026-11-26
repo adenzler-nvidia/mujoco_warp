@@ -1470,6 +1470,164 @@ def _velocity_fused(nbody: int, nv: int, gravity: bool, write_all: bool = True):
   return kernel
 
 
+@cache_kernel
+def _post_fused(nbody: int, gravity: bool):
+  """rne_postconstraint's tree passes (cacc, body forces, cfrc_int) in one kernel, one 32-lane block per world."""
+  NBODY = nbody
+  NBK = (nbody + 31) // 32
+  vbi = wp.types.vector(length=NBK, dtype=int)
+  vin = wp.types.matrix(shape=(NBK, 10), dtype=float)
+  vsv = wp.types.matrix(shape=(NBK, 6), dtype=float)
+  O_CACC = 0
+  O_CFRC = O_CACC + 6 * nbody
+  O_CINT = O_CFRC + 6 * nbody
+  NSH = O_CINT + 6 * nbody
+
+  @wp.func_native(f"__shared__ float buf[{NSH}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sh(op: int, i: int, v: float) -> float: ...
+
+  @wp.func
+  def sh6(i: int) -> wp.spatial_vector:
+    return wp.spatial_vector(
+      sh(0, i, 0.0), sh(0, i + 1, 0.0), sh(0, i + 2, 0.0), sh(0, i + 3, 0.0), sh(0, i + 4, 0.0), sh(0, i + 5, 0.0)
+    )
+
+  @wp.func
+  def sh6w(i: int, v: wp.spatial_vector):
+    for k in range(6):
+      sh(1, i + k, v[k])
+
+  @wp.func_native("__syncwarp();")
+  def syncwarp(): ...
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_gravity: wp.array[wp.vec3],
+    body_parentid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_subtreenum: wp.array[int],
+    body_depth: wp.array[int],
+    nlevel: int,
+    # Data in:
+    qvel_in: wp.array2d[float],
+    qacc_in: wp.array2d[float],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cdof_dot_in: wp.array2d[wp.spatial_vector],
+    cinert_in: wp.array2d[vec10],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    cfrc_ext_in: wp.array2d[wp.spatial_vector],
+    # Data out:
+    cacc_out: wp.array2d[wp.spatial_vector],
+    cfrc_int_out: wp.array2d[wp.spatial_vector],
+  ):
+    worldid, lane = wp.tid()
+    o_lev = vbi()
+    o_pid = vbi()
+    o_cinert = vin()
+    o_cvel = vsv()
+    o_ext = vsv()
+    # each body's own acceleration terms first, all bodies at once (the loads off the level chain)
+    for kk in range(wp.static(NBK)):
+      bodyid = lane + 32 * kk
+      o_lev[kk] = -1
+      if bodyid > 0 and bodyid < NBODY:
+        o_lev[kk] = body_depth[bodyid]
+        o_pid[kk] = body_parentid[bodyid]
+        dcacc = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        dofadr = body_dofadr[bodyid]
+        for j in range(body_dofnum[bodyid]):
+          dcacc += cdof_dot_in[worldid, dofadr + j] * qvel_in[worldid, dofadr + j]
+          dcacc += cdof_in[worldid, dofadr + j] * qacc_in[worldid, dofadr + j]
+        sh6w(O_CFRC + 6 * bodyid, dcacc)  # (O_CFRC: free until the forces)
+        o_cinert[kk] = cinert_in[worldid, bodyid]
+        o_cvel[kk] = cvel_in[worldid, bodyid]
+        o_ext[kk] = cfrc_ext_in[worldid, bodyid]
+
+    if lane == 0:
+      cacc0 = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+      if wp.static(gravity):
+        cacc0 = wp.spatial_vector(wp.vec3(0.0), -opt_gravity[worldid % opt_gravity.shape[0]])
+      sh6w(O_CACC, cacc0)
+      cacc_out[worldid, 0] = cacc0
+    syncwarp()
+
+    # accelerations down the tree (as _cacc_branch with flg_acc)
+    for lev in range(1, nlevel):
+      for kk in range(wp.static(NBK)):
+        if o_lev[kk] == lev:
+          bodyid = lane + 32 * kk
+          cacc = sh6(O_CACC + 6 * o_pid[kk]) + sh6(O_CFRC + 6 * bodyid)
+          sh6w(O_CACC + 6 * bodyid, cacc)
+      syncwarp()
+    for bodyid in range(lane + 1, NBODY, 32):
+      cacc_out[worldid, bodyid] = sh6(O_CACC + 6 * bodyid)
+    syncwarp()
+
+    # body forces (as _cfrc with flg_cfrc_ext), their subtree sums (as _cfrc_subtree, _cfrc_world)
+    for kk in range(wp.static(NBK)):
+      bodyid = lane + 32 * kk
+      if bodyid < NBODY:
+        frc = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        if bodyid > 0:
+          cinert = o_cinert[kk]
+          cvel = o_cvel[kk]
+          frc = math.inert_vec(cinert, sh6(O_CACC + 6 * bodyid))
+          frc += math.motion_cross_force(cvel, math.inert_vec(cinert, cvel))
+          frc -= o_ext[kk]
+        sh6w(O_CFRC + 6 * bodyid, frc)
+    syncwarp()
+    for bodyid in range(lane + 1, NBODY, 32):
+      frc = sh6(O_CFRC + 6 * bodyid)
+      for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+        frc += sh6(O_CFRC + 6 * j)
+      sh6w(O_CINT + 6 * bodyid, frc)
+      cfrc_int_out[worldid, bodyid] = frc
+    syncwarp()
+    if lane == 0:
+      frc = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+      rootid = int(1)
+      while rootid < NBODY:
+        frc += sh6(O_CINT + 6 * rootid)
+        rootid += body_subtreenum[rootid]
+      cfrc_int_out[worldid, 0] = frc
+
+  return kernel
+
+
+def _post_fused_launch(m: Model, d: Data) -> bool:
+  """rne_postconstraint's cacc and cfrc_int passes as _post_fused, if it takes the model."""
+  if not _KIN_FUSED or m.nbody > _KIN_FUSED_MAX_BODY or not d.qpos.device.is_cuda or taped():
+    return False
+  if 18 * m.nbody * 4 > _POS_FUSED_MAX_SHARED:
+    return False
+  _, _, nlevel, body_depth = _kin_levels(m)
+  wp.launch_tiled(
+    _post_fused(m.nbody, not (m.opt.disableflags & DisableBit.GRAVITY)),
+    dim=d.nworld,
+    inputs=[
+      m.opt.gravity,
+      m.body_parentid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.body_subtreenum,
+      body_depth,
+      nlevel,
+      d.qvel,
+      d.qacc,
+      d.cdof,
+      d.cdof_dot,
+      d.cinert,
+      d.cvel,
+      d.cfrc_ext,
+    ],
+    outputs=[d.cacc, d.cfrc_int],
+    block_dim=32,
+  )
+  return True
+
+
 def velocity_fused_supported(m: Model, d: Data) -> bool:
   """Whether fwd_velocity computes com_vel and rne in one fused kernel."""
   if not _KIN_FUSED or m.nbody > _KIN_FUSED_MAX_BODY or not d.qpos.device.is_cuda or taped():
@@ -3846,6 +4004,9 @@ def rne_postconstraint(m: Model, d: Data):
       outputs=[d.cfrc_ext],
     )
 
+  if _post_fused_launch(m, d):
+    return
+
   # forward pass over bodies: compute cacc, cfrc_int
   _rne_cacc_world(m, d)
   _rne_cacc_forward(m, d, flg_acc=True)
@@ -6038,12 +6199,132 @@ def _subtree_momentum_world(
   subtree_angmom_out[worldid, 0] = angmom
 
 
+@cache_kernel
+def _subtree_vel_fused(nbody: int):
+  """subtree_vel's three kernels in one, one 32-lane block per world (body momenta in shared memory)."""
+  NBODY = nbody
+  NBK = (nbody + 31) // 32
+  O_MOM = 0
+  O_XIP = 6 * nbody
+  NSH = 9 * nbody
+
+  @wp.func_native(f"__shared__ float buf[{NSH}]; if (op == 1) buf[i] = v; return buf[i];")
+  def sh(op: int, i: int, v: float) -> float: ...
+
+  @wp.func_native("__syncwarp();")
+  def syncwarp(): ...
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_rootid: wp.array[int],
+    body_mass: wp.array2d[float],
+    body_inertia: wp.array2d[wp.vec3],
+    body_subtreemass: wp.array2d[float],
+    body_subtreenum: wp.array[int],
+    # Data in:
+    xipos_in: wp.array2d[wp.vec3],
+    xiquat_in: wp.array2d[wp.quat],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    # Data out:
+    subtree_linvel_out: wp.array2d[wp.vec3],
+    subtree_angmom_out: wp.array2d[wp.vec3],
+  ):
+    worldid, lane = wp.tid()
+    body_mass_id = worldid % body_mass.shape[0]
+    body_inertia_id = worldid % body_inertia.shape[0]
+    subtreemass_id = worldid % body_subtreemass.shape[0]
+    # per-body momenta (as _subtree_vel_forward)
+    for kk in range(wp.static(NBK)):
+      bodyid = lane + 32 * kk
+      if bodyid < NBODY:
+        cvel = cvel_in[worldid, bodyid]
+        ang = wp.spatial_top(cvel)
+        lin = wp.spatial_bottom(cvel)
+        xipos = xipos_in[worldid, bodyid]
+        ximat = math.quat_to_mat(xiquat_in[worldid, bodyid])
+        lin -= wp.cross(xipos - subtree_com_in[worldid, body_rootid[bodyid]], ang)
+        dv = wp.transpose(ximat) @ ang
+        inertia = body_inertia[body_inertia_id, bodyid]
+        dv[0] *= inertia[0]
+        dv[1] *= inertia[1]
+        dv[2] *= inertia[2]
+        a = ximat @ dv
+        p = body_mass[body_mass_id, bodyid] * lin
+        for k in range(3):
+          sh(1, O_MOM + 6 * bodyid + k, a[k])
+          sh(1, O_MOM + 6 * bodyid + 3 + k, p[k])
+          sh(1, O_XIP + 3 * bodyid + k, xipos[k])
+    syncwarp()
+    # subtree sums (as _subtree_momentum)
+    for bodyid in range(lane + 1, NBODY, 32):
+      com = subtree_com_in[worldid, bodyid]
+      linmom = wp.vec3(0.0)
+      angmom = wp.vec3(0.0)
+      for j in range(bodyid, bodyid + body_subtreenum[bodyid]):
+        p = wp.vec3(sh(0, O_MOM + 6 * j + 3, 0.0), sh(0, O_MOM + 6 * j + 4, 0.0), sh(0, O_MOM + 6 * j + 5, 0.0))
+        a = wp.vec3(sh(0, O_MOM + 6 * j, 0.0), sh(0, O_MOM + 6 * j + 1, 0.0), sh(0, O_MOM + 6 * j + 2, 0.0))
+        x = wp.vec3(sh(0, O_XIP + 3 * j, 0.0), sh(0, O_XIP + 3 * j + 1, 0.0), sh(0, O_XIP + 3 * j + 2, 0.0))
+        linmom += p
+        angmom += a + wp.cross(x - com, p)
+      linvel = linmom / wp.max(MJ_MINVAL, body_subtreemass[subtreemass_id, bodyid])
+      subtree_linvel_out[worldid, bodyid] = linvel
+      subtree_angmom_out[worldid, bodyid] = angmom
+      if bodyid == body_rootid[bodyid]:  # (the roots' values for the world body, in the free momentum slots)
+        for k in range(3):
+          sh(1, O_XIP + 3 * bodyid + k, linvel[k])
+          sh(1, O_MOM + 6 * bodyid + k, angmom[k])
+    syncwarp()
+    # world body (as _subtree_momentum_world)
+    if lane == 0:
+      linmom = wp.vec3(sh(0, O_MOM + 3, 0.0), sh(0, O_MOM + 4, 0.0), sh(0, O_MOM + 5, 0.0))
+      rootid = int(1)
+      while rootid < NBODY:
+        lv = wp.vec3(sh(0, O_XIP + 3 * rootid, 0.0), sh(0, O_XIP + 3 * rootid + 1, 0.0), sh(0, O_XIP + 3 * rootid + 2, 0.0))
+        linmom += lv * wp.max(MJ_MINVAL, body_subtreemass[subtreemass_id, rootid])
+        rootid += body_subtreenum[rootid]
+      linvel = linmom / wp.max(MJ_MINVAL, body_subtreemass[subtreemass_id, 0])
+      com = subtree_com_in[worldid, 0]
+      angmom = wp.vec3(sh(0, O_MOM, 0.0), sh(0, O_MOM + 1, 0.0), sh(0, O_MOM + 2, 0.0))
+      rootid = int(1)
+      while rootid < NBODY:
+        lv = wp.vec3(sh(0, O_XIP + 3 * rootid, 0.0), sh(0, O_XIP + 3 * rootid + 1, 0.0), sh(0, O_XIP + 3 * rootid + 2, 0.0))
+        am = wp.vec3(sh(0, O_MOM + 6 * rootid, 0.0), sh(0, O_MOM + 6 * rootid + 1, 0.0), sh(0, O_MOM + 6 * rootid + 2, 0.0))
+        dv = (lv - linvel) * body_subtreemass[subtreemass_id, rootid]
+        angmom += am + wp.cross(subtree_com_in[worldid, rootid] - com, dv)
+        rootid += body_subtreenum[rootid]
+      subtree_linvel_out[worldid, 0] = linvel
+      subtree_angmom_out[worldid, 0] = angmom
+
+  return kernel
+
+
 def subtree_vel(m: Model, d: Data):
   """Computes subtree linear velocity and angular momentum.
 
   Sums each body's linear and angular momentum over its subtree, taking the angular momentum
   about the subtree center of mass.
   """
+  if _KIN_FUSED and m.nbody <= _KIN_FUSED_MAX_BODY and d.qpos.device.is_cuda and not taped():
+    wp.launch_tiled(
+      _subtree_vel_fused(m.nbody),
+      dim=d.nworld,
+      inputs=[
+        m.body_rootid,
+        m.body_mass,
+        m.body_inertia,
+        m.body_subtreemass,
+        m.body_subtreenum,
+        d.xipos,
+        d.xiquat,
+        d.subtree_com,
+        d.cvel,
+      ],
+      outputs=[d.subtree_linvel, d.subtree_angmom],
+      block_dim=32,
+    )
+    return
   body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
   wp.launch(
     _subtree_vel_forward,
