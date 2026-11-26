@@ -2252,6 +2252,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     or np.any(mjm.opt.wind)
     or mjm.nflex
     or mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE  # (the free-body gyro, eff_build)
+    or mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_IMPLICIT  # (the rne derivative)
     or (  # (implicit_free_body)
       mjm.opt.integrator in (mujoco.mjtIntegrator.mjINT_IMPLICIT, mujoco.mjtIntegrator.mjINT_IMPLICITFAST)
       and m.body_freeadr.size > 0
