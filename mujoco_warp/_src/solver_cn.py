@@ -214,6 +214,7 @@ static_assert(KCAP * KCAP + KCAP <= 72, "capacitance scratch");
 #define HJW {HJW}
 #define LS_MAX {LS_MAX}
 #define OVF_IT {OVF_IT}
+#define NOISE_EPS 9.5367432e-7f  // (solver._ALPHA_NOISE_EPS: 8 float32 eps)
 #define OVF_LS {OVF_LS}
 #define WARMSTART {WARMSTART}
 #define RUN_QS {RUN_QS}
@@ -367,6 +368,32 @@ auto piece = [](float x, float D, float f, int kind, float& ds, float& dd) {{
   ds = D * x; dd = D;
   return S_QUAD;
 }};
+// cost(x0 + dx) - cost(x0) without float32 cancellation (solver._eval_frictionloss_cost_diff, _eval_pt_direct_shifted)
+auto dcost = [](float x0, float dx, float D, float f, int kind) {{
+  const float x = x0 + dx;
+  if (kind == 1) {{
+    const float rf = f / fmaxf(D, MINVAL);
+    const bool q0 = -rf < x0 && x0 < rf, q1 = -rf < x && x < rf;
+    if (q0 && q1) return 0.5f * D * dx * (x + x0);
+    if (x0 <= -rf && x <= -rf) return -f * dx;
+    if (x0 >= rf && x >= rf) return f * dx;
+    if (q0) {{
+      const float gap = x >= rf ? rf - x0 : rf + x0;
+      return (x >= rf ? f * dx : -f * dx) - 0.5f * D * gap * gap;
+    }}
+    if (q1) {{
+      const float ax = fabsf(x);
+      if (x * x0 >= 0.f) {{
+        const float gap = rf - ax;
+        return (x0 >= rf ? f * dx : -f * dx) + 0.5f * D * gap * gap;
+      }}
+      return -(f * (fabsf(x0) - rf) + 0.5f * D * (rf - ax) * (rf + ax));
+    }}
+    return (x >= rf ? f : -f) * (x + x0);
+  }}
+  if (x >= 0.f) return x0 < 0.f ? -0.5f * D * x0 * x0 : 0.f;
+  return x0 < 0.f ? 0.5f * D * dx * (x + x0) : 0.5f * D * x * x;
+}};
 auto cost = [](float x, float D, float f, int kind) {{
   if (kind == 1) {{
     float rf = f / fmaxf(D, MINVAL);
@@ -418,6 +445,8 @@ if (nefc > NR || ncw > hncs) {{  // (solver_c._fb_mark's predicate)
 }}
 #endif
 const float tol = opt_tolerance.data[w % opt_tolerance.shape[0]];
+const float ls_tol = opt_ls_tolerance.data[w % opt_ls_tolerance.shape[0]];
+const int lsmax = min(LS_MAX, max(1, opt_ls_iterations));
 auto kind = [&](int r) {{ return r < ne ? 0 : (r < ne + nf ? 1 : 2); }};
 // (MJW_CN_FLR: the frictionloss loaded for friction rows only)
 #if FLRK
@@ -2236,10 +2265,11 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #endif
     MARK(3);
   }}
-  float dec = 0.f;
-  if (i0 < NV) {{ sV[V_P + i0] = -x0; dec += sV[V_GRAD + i0] * x0; }}
-  if (i1 < NV) {{ sV[V_P + i1] = -x1; dec += sV[V_GRAD + i1] * x1; }}
+  float dec = 0.f, sn = 0.f;
+  if (i0 < NV) {{ sV[V_P + i0] = -x0; dec += sV[V_GRAD + i0] * x0; sn += x0 * x0; }}
+  if (i1 < NV) {{ sV[V_P + i1] = -x1; dec += sV[V_GRAD + i1] * x1; sn += x1 * x1; }}
   const float decrement = wsum(dec);
+  const float snorm = sqrtf(wsum(sn));
   MARK(4);
   if (UNI(!first && scale * 0.5f * decrement < tol)) {{ WHY(5); break; }}
   first = 0;
@@ -2301,6 +2331,10 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   // kept every row on its piece
   float alpha_ls = 0.f, a_lo = 0.f, a_hi = 1.0e30f, d0 = 0.f;
   int zprev = 0, newton = 0;
+  // (solver._linesearch's stop: the slope within tol * ls_tolerance * |p| / scale, or its rounding noise)
+  const float gtol = tol * ls_tol * snorm / scale;
+  float gtol_acc = gtol;
+  int nev = 0;
 #if LSC
   // (no evaluation at alpha 0: the zones there are the stored ones, the slope is -decrement, and for the Newton
   // direction of this zone set the curvature is +decrement: the first trial is alpha 1)
@@ -2325,7 +2359,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #else
   for (int k = 0; k <= LS_MAX; k++) {{
 #endif
-    float fd = 0.f, fdd = 0.f;
+    float fd = 0.f, fdd = 0.f, fa = 0.f;
     int z = 0;
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
@@ -2336,6 +2370,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
         int s = piece(rx[t] + alpha_ls * rj[t], rD[t], FLR(r, kr), kr, ds, dd);
         z |= s << (3 * t);
         fd += ds * rj[t];
+        fa += fabsf(ds * rj[t]);
         fdd += dd * rj[t] * rj[t];
 #if LSC & 2
         zs[t] = s;
@@ -2349,17 +2384,20 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #endif
       break;
     }}
-    if (k == LS_MAX) {{
+    if (++nev > lsmax) {{  // (as solver._linesearch: ls_iterations evaluations without convergence)
       if (OVF_LS && lane == 0) atomicOr(&overflow_io.data[w], OVF_LS);
       break;
     }}
     fd = wsum(fd) + qa1 + 2.f * qa2 * alpha_ls;
     fdd = wsum(fdd) + 2.f * qa2;
+    if (nev == 1) {{  // (the slope sums' float32 rounding noise, as solver._linesearch's: below it is not descent)
+      gtol_acc = fmaxf(gtol, NOISE_EPS * (wsum(fa) + fabsf(qa1) + fabsf(2.f * qa2 * alpha_ls)));
+    }}
     if (k == 0) {{
       d0 = fd;
       if (UNI(d0 >= 0.f)) break;
     }}
-    if (UNI(fabsf(fd) <= 1.0e-7f * fabsf(d0))) break;
+    if (UNI(fabsf(fd) < gtol_acc)) break;
     if (fd < 0.f) a_lo = alpha_ls;
     else a_hi = alpha_ls;
     float nx = alpha_ls - FDIV_(fd, fmaxf(fdd, MINVAL));
@@ -2380,7 +2418,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     if (r >= ne && r < nefc) {{
       int kr = kind(r);
       float fl = FLR(r, kr);
-      dc += cost(rx[t] + alpha_ls * rj[t], rD[t], fl, kr) - cost(rx[t], rD[t], fl, kr);
+      dc += dcost(rx[t], alpha_ls * rj[t], rD[t], fl, kr);
 #if LSC & 4
       float ds4, dd4;
       zn4[t] = piece(rx[t] + alpha_ls * rj[t], rD[t], fl, kr, ds4, dd4);
@@ -2820,6 +2858,8 @@ def _solve_cn(
     wid: int,
     opt_tolerance: wp.array[float],
     opt_iterations: int,
+    opt_ls_tolerance: wp.array[float],
+    opt_ls_iterations: int,
     tri_madr: wp.array[int],
     Mg: wp.array2d[float],
     M_in: wp.array2d[float],
@@ -2927,6 +2967,8 @@ def _solve_cn(
   def kernel(
     opt_tolerance: wp.array[float],
     opt_iterations: int,
+    opt_ls_tolerance: wp.array[float],
+    opt_ls_iterations: int,
     tri_madr: wp.array[int],
     Mg: wp.array2d[float],
     M_in: wp.array2d[float],
@@ -3028,6 +3070,8 @@ def _solve_cn(
       wid,
       opt_tolerance,
       opt_iterations,
+      opt_ls_tolerance,
+      opt_ls_iterations,
       tri_madr,
       Mg,
       M_in,
@@ -3247,6 +3291,8 @@ def launch(
   cn_args = [
     m.opt.tolerance,
     m.opt.iterations,
+    m.opt.ls_tolerance,
+    m.opt.ls_iterations,
     m._tri_madr,
     _mg(m, d),
     d.M,
