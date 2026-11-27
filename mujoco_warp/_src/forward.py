@@ -5498,12 +5498,16 @@ def _prime_capture(fn, m: Model, d: Data) -> bool:
   capture they become graph allocations, re-allocated and re-zeroed on every launch.
   """
   dev = d.qpos.device
-  if getattr(d, "_primed", False) or not dev.is_cuda or not dev.is_capturing or not _FAST_PATHS:
+  key = "_primed_" + fn.__name__
+  if getattr(d, key, False) or not dev.is_cuda or not _FAST_PATHS:
+    return False
+  if not dev.is_capturing:  # (an eager call allocates them: no copy of Data and eager step inside the capture)
+    setattr(d, key, True)
     return False
   from warp._src.context import capture_pause  # noqa: PLC0415
   from warp._src.context import capture_resume  # noqa: PLC0415
 
-  d._primed = True
+  setattr(d, key, True)
   graph = capture_pause(dev)
   try:
     arrays = _arrays(d, [])
@@ -5518,7 +5522,7 @@ def _prime_capture(fn, m: Model, d: Data) -> bool:
         delattr(d, k)
     for k, v in private.items():
       setattr(d, k, v)
-    d._primed = True
+    setattr(d, key, True)
     wp.synchronize_device(dev)
   finally:
     capture_resume(graph, dev)
