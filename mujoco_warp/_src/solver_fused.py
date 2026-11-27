@@ -1959,7 +1959,7 @@ def _solve_fused(
         t0 = mark(prof_out, w, lane, 6, t0)
         improvement = impr_ls
         alpha = alpha_ls
-        if improvement <= 0.0:
+        if not (improvement > 0.0):  # (also NaN)
           alpha = 0.0
           improvement = 0.0
         for i in range(lane, NV, 32):

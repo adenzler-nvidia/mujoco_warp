@@ -1104,7 +1104,7 @@ woodbury_retry:
   }
   improvement = -(bsum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls);
   alpha = alpha_ls;
-  if (improvement <= 0.f) {
+  if (!(improvement > 0.f)) {  // (also NaN: a world that blew up stops instead of iterating to the limit)
     alpha = 0.f;
     improvement = 0.f;
   }

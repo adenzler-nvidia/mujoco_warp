@@ -2455,7 +2455,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   }}
   improvement = -(wsum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls);
   alpha = alpha_ls;
-  if (improvement <= 0.f) {{
+  if (!(improvement > 0.f)) {{  // (also NaN)
     alpha = 0.f;
     improvement = 0.f;
   }}

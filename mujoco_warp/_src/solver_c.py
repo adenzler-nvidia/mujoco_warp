@@ -1295,7 +1295,7 @@ def _solve_c(nv: int, njmax: int, nr: int, hk: int, ncs: int, warmstart: bool, r
           dc += cost(xv + alpha_ls * jv, dv, fl, kr) - cost(xv, dv, fl, kr)
       improvement = -(_warp_sum(dc) + qa1 * alpha_ls + qa2 * alpha_ls * alpha_ls)
       alpha = alpha_ls
-      if improvement <= 0.0:
+      if not (improvement > 0.0):  # (also NaN)
         alpha = 0.0
         improvement = 0.0
       t0 = mark(prof_out, w, lane, 6, t0)

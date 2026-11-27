@@ -227,6 +227,24 @@ class NativeTest(parameterized.TestCase):
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(out[1][1], out[0][1])
 
+  @parameterized.parameters(("pyramidal", 8), ("elliptic", 8), ("pyramidal", 4))
+  def test_blown_up_world_stops(self, cone, nbox):
+    """A world whose state blew up (non-finite line search) stops at once instead of iterating to the limit."""
+    boxes = "".join(f'<body pos="{0.3 * i} 0 .099"><freejoint/><geom type="box" size=".1 .1 .1"/></body>' for i in range(nbox))
+    mjm = mujoco.MjModel.from_xml_string(
+      f'<mujoco><option cone="{cone}" jacobian="sparse"/><worldbody><geom type="plane" size="5 5 .1"/>{boxes}'
+      "</worldbody></mujoco>"
+    )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=2, nconmax=64, njmax=128)
+    qvel = np.zeros((2, mjm.nv), np.float32)
+    qvel[1] = 3.0e18
+    d.qvel.assign(qvel)
+    mjw.forward(m, d)
+    self.assertLess(d.solver_niter.numpy()[1], mjm.opt.iterations)
+
   def test_capture_first(self):
     """A step captured without an eager call first matches the eager step."""
     mjm = mujoco.MjModel.from_xml_string(_XML.format(jacobian="sparse"))
