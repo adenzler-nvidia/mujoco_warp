@@ -29,13 +29,19 @@ from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import taped
 
-NV_MAX = 128
-NJ_MAX = 256  # (rows per lane in registers: at most 8)
+NV_MAX = int(os.environ.get("MJW_CB_NV_MAX", "160"))
+NJ_MAX = int(os.environ.get("MJW_CB_NJ_MAX", "1024"))  # (rows per lane in registers: at most 4 with 8 warps)
 _ON = os.environ.get("MJW_CB", "1") == "1"
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
 _PREFER = os.environ.get("MJW_CB_PREFER", "0") == "1"  # (experiment: models with rows the native solve can't take; myoarm +34%)
-_NWARP = int(os.environ.get("MJW_CB_WARPS", "4"))  # (warps per world)
+_NWARP = int(os.environ.get("MJW_CB_WARPS", "0"))  # (warps per world; 0: _nwarp)
+
+
+def _nwarp(njmax: int) -> int:
+  """Warps per world: 4, 8 above 256 rows (each lane keeps its rows in registers: at most 4 then)."""
+  return _NWARP or (8 if njmax > 256 else 4)
+
 # worlds per SM the registers must allow (__launch_bounds__): as many as the shared memory does (-1: that estimate)
 _MINB = int(os.environ.get("MJW_CB_MINB", "-1"))
 _CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows taken by updates of the factor; more refactor)
@@ -1176,21 +1182,22 @@ def preferred(m: types.Model, d: types.Data) -> bool:
 
 @cache_kernel
 def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bool, envcap: int, ell: bool, dense: bool):
-  nt = 32 * _NWARP
+  nwarp = _nwarp(njmax)
+  nt = 32 * nwarp
   rt = (njmax + nt - 1) // nt
   ntri = nv * (nv + 1) // 2
   # shared budget (48 KB static): the factor, the vectors, then M's entries and the Jacobian entries if they fit
-  left = 48 * 1024 - 4 * (envcap + (11 + _NWARP + 2 * _CAP) * nv) - 512
+  left = 48 * 1024 - 4 * (envcap + (11 + nwarp + 2 * _CAP) * nv) - 512
   nmc = nm if 4 * nm <= min(4096, left // 3) and _CACHE else 1
   left -= 4 * nmc
   jc = max(1, min(_JC, left // 6)) if _CACHE else 1
   # (100 KB shared per SM (sm_89, sm_120), 1 KB reserved per block; without the bound the compiler takes registers for
   # fewer worlds than fit: three_humanoids 2300 vs 3270 us per step on RTX PRO 6000)
-  smem = 4 * (envcap + (13 + _NWARP) * nv + nmc + 8 * (_CAP + 1) + 4 * _NWARP + 4 + 4 * njmax * ell) + 6 * jc  # (a lower bound)
+  smem = 4 * (envcap + (13 + nwarp) * nv + nmc + 8 * (_CAP + 1) + 4 * nwarp + 4 + 4 * njmax * ell) + 6 * jc  # (a lower bound)
   minb = _MINB if _MINB >= 0 else min(65536 // (80 * nt), 100 * 1024 // (smem + 1024))  # (>= 80 registers)
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
-    f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {_NWARP}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
+    f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
@@ -1454,5 +1461,5 @@ def solve(m: types.Model, d: types.Data):
       scr,
       PROF,
     ],
-    block_dim=32 * _NWARP,
+    block_dim=32 * _nwarp(d.njmax),
   )
