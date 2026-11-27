@@ -562,7 +562,7 @@ def _cb_elliptic_model(mjm: mujoco.MjModel) -> bool:
     and o.solver == mujoco.mjtSolver.mjSOL_NEWTON
     and o.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
     and o.integrator != mujoco.mjtIntegrator.mjINT_DISCRETE
-    and mjm.nv <= int(env.get("MJW_CB_NV_MAX", "128"))
+    and mjm.nv <= int(env.get("MJW_CB_NV_MAX", "160"))
     and not (o.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
   )
 

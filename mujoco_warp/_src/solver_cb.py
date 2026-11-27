@@ -29,8 +29,8 @@ from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import taped
 
-NV_MAX = int(os.environ.get("MJW_CB_NV_MAX", "128"))
-NJ_MAX = int(os.environ.get("MJW_CB_NJ_MAX", "256"))  # (more: 8 warps per world, <= 4 rows per lane; aloha_clutter -20% L40S, +50% RTX PRO 6000)
+NV_MAX = int(os.environ.get("MJW_CB_NV_MAX", "160"))
+NJ_MAX = int(os.environ.get("MJW_CB_NJ_MAX", "1024"))  # (rows per lane in registers: at most 4 with 8 warps)
 _ON = os.environ.get("MJW_CB", "1") == "1"
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
