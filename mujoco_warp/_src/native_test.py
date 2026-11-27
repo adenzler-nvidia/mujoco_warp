@@ -188,6 +188,45 @@ class NativeTest(parameterized.TestCase):
       smooth._LEAN = on
     np.testing.assert_allclose(out[1], out[0], rtol=1e-4, atol=1e-5)
 
+  @parameterized.parameters("dense", "sparse")
+  def test_large_solve_elliptic(self, jacobian):
+    """Elliptic cones (condim 3, 4 and 6) in solver_cb: the generic solver's qacc and iterations."""
+    from mujoco_warp._src import solver_cb  # noqa: PLC0415
+
+    boxes = "".join(
+      f'<body pos="{0.3 * i} {0.02 * i} {0.099 + 0.2 * (i % 2)}"><freejoint/>'
+      f'<geom type="box" size=".1 .1 .1" condim="{(3, 4, 6)[i % 3]}" friction="1 .02 .01"/></body>'
+      for i in range(5)
+    )
+    mjm = mujoco.MjModel.from_xml_string(
+      f'<mujoco><option cone="elliptic" impratio="5" jacobian="{jacobian}"/><worldbody>'
+      f'<geom type="plane" size="5 5 .1"/>{boxes}</worldbody></mujoco>'
+    )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=4, nconmax=64, njmax=128)
+    d.qvel.assign(np.random.default_rng(0).normal(scale=0.05, size=(4, mjm.nv)).astype(np.float32))
+    self.assertTrue(solver_cb.supported(m, d))
+    on = solver_cb._ON
+    out = []
+    try:
+      solver_cb._ON = False
+      for _ in range(10):
+        mjw.step(m, d)
+      state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
+      for cb in (False, True):
+        solver_cb._ON = cb
+        for k, v in state.items():
+          getattr(d, k).assign(v)
+        mjw.forward(m, d)
+        out.append((d.qacc.numpy().copy(), d.solver_niter.numpy().copy()))
+    finally:
+      solver_cb._ON = on
+    self.assertGreater(d.nefc.numpy().min(), 10)
+    np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
+    np.testing.assert_array_equal(out[1][1], out[0][1])
+
   def test_capture_first(self):
     """A step captured without an eager call first matches the eager step."""
     mjm = mujoco.MjModel.from_xml_string(_XML.format(jacobian="sparse"))

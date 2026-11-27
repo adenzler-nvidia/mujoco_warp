@@ -547,9 +547,24 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
 
 def is_sparse(mjm: mujoco.MjModel) -> bool:
   if mjm.opt.jacobian == mujoco.mjtJacobian.mjJAC_AUTO:
-    return mjm.nv > 32 or _native_rows_model(mjm)
+    return mjm.nv > 32 or _native_rows_model(mjm) or _cb_elliptic_model(mjm)
   else:
     return bool(mujoco.mj_isSparse(mjm))
+
+
+def _cb_elliptic_model(mjm: mujoco.MjModel) -> bool:
+  """Whether solver_cb takes the elliptic-cone model: it reads sparse rows' entries (dense rows cost it 3x in H)."""
+  env = os.environ
+  o = mjm.opt
+  return bool(
+    env.get("MJW_FUSED") == "1"
+    and env.get("MJW_CB", "1") == "1"
+    and o.solver == mujoco.mjtSolver.mjSOL_NEWTON
+    and o.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
+    and o.integrator != mujoco.mjtIntegrator.mjINT_DISCRETE
+    and mjm.nv <= 128
+    and not (o.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
+  )
 
 
 def _native_rows_model(mjm: mujoco.MjModel) -> bool:
