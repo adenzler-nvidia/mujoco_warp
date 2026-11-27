@@ -1388,6 +1388,7 @@ def _m_aux(m: types.Model):
   return _M_AUX[key][1], _M_AUX[key][2]
 
 
+_SCR = {}  # id(d.qacc): (d.qacc, the factor's global scratch)
 PROF = None  # (cycles per phase and world: zones, H, factor, solve, LS setup + search, update)
 
 
@@ -1403,9 +1404,12 @@ def solve(m: types.Model, d: types.Data):
     m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d), envcap, ell, not m.is_sparse
   )
   ntri = m.nv * (m.nv + 1) // 2
-  scr = getattr(d, "_cb_L", None)
-  if envcap < ntri and (scr is None or scr.shape != (d.nworld, ntri)):
-    scr = d._cb_L = wp.empty((d.nworld, ntri), dtype=float, device=d.qacc.device)
+  scr = None
+  if envcap < ntri:  # (kept off Data: its array set stays the one put_data made)
+    key = id(d.qacc)
+    if key not in _SCR or _SCR[key][0] is not d.qacc or _SCR[key][1].shape != (d.nworld, ntri):
+      _SCR[key] = (d.qacc, wp.empty((d.nworld, ntri), dtype=float, device=d.qacc.device))
+    scr = _SCR[key][1]
   wp.launch_tiled(
     kernel,
     dim=d.nworld,
@@ -1447,7 +1451,7 @@ def solve(m: types.Model, d: types.Data):
       d.qfrc_constraint,
       d.solver_niter,
       d.overflow,
-      scr if envcap < ntri else None,
+      scr,
       PROF,
     ],
     block_dim=32 * _NWARP,
