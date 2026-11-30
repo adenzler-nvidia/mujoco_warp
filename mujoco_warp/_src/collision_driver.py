@@ -1078,7 +1078,10 @@ _BP_WORLD = __import__("os").environ.get("MJW_BP_WORLD", "1") == "1"
 _BP_WORLD_TPB = int(__import__("os").environ.get("MJW_BP_TPB", "128"))  # threads (one block) per world
 _BP_WORLD_MAXGEOM = 256
 # (more pairs: the per-(world, pair) kernel; aloha_pot's 9154 pairs 689 vs 776 us on L40S, three_humanoids' 1566 143 vs 71)
-_BP_WORLD_MAXPAIR = int(__import__("os").environ.get("MJW_BP_MAXPAIR", "4096"))
+_BP_WORLD_MAXPAIR = int(__import__("os").environ.get("MJW_BP_MAXPAIR", "2047"))
+# (fewer pairs: main's kernel; the block-per-world setup costs more than a few pairs: myoarm's 62 pairs 26 vs 61 us,
+# franka_emika_panda's 3 5 vs 63 us)
+_BP_WORLD_MINPAIR = int(__import__("os").environ.get("MJW_BP_MINPAIR", "128"))
 
 
 @wp.func_native("return __ballot_sync(0xffffffffu, p);")
@@ -1148,7 +1151,7 @@ def nxn_broadphase_world_supported(m: Model, d: Data, enable_sleep: bool) -> boo
     and d.nworld >= d.geom_xpos.device.sm_count  # (one warp per world: fewer worlds leave SMs idle)
     and not enable_sleep
     and m.ngeom <= _BP_WORLD_MAXGEOM
-    and 0 < m.nxn_geom_pair_filtered.shape[0] <= _BP_WORLD_MAXPAIR
+    and _BP_WORLD_MINPAIR <= m.nxn_geom_pair_filtered.shape[0] <= _BP_WORLD_MAXPAIR
   )
 
 
@@ -1842,7 +1845,8 @@ def _contact_surfacevel(
 # the world boxes of the oriented boxes, planes) and keeps the survivors as per-world candidates, which then get
 # main's filter and pair output: most pairs are rejected without loading or rotating anything per pair
 _BP_SAPW = os.environ.get("MJW_BP_SAPW", "1") == "1"
-_BP_SAPW_MINPAIR = int(os.environ.get("MJW_BP_SAPW_MINPAIR", "4097"))
+# (above the per-world kernel's range: sharpa_wave's 2528 pairs 155 vs 204 us, three_humanoids' 1566 131 vs 103)
+_BP_SAPW_MINPAIR = int(os.environ.get("MJW_BP_SAPW_MINPAIR", "2048"))
 _BP_SAPW_TPB = 256
 _BP_SAPW_WPB = int(os.environ.get("MJW_BP_SAPW_WPB", "1"))  # (worlds per block: 4 measured slower on aloha_pot)
 
