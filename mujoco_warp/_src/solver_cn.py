@@ -1066,7 +1066,7 @@ unsigned dlr[HK / 4];
 #endif
 // a contact's rows from its record's frame rows (normal, tangents): pyramid edges n +- mu t, or (DIR) the rows
 #if DIR
-#define JV_OUT(m, un, u1, u2) do {{ const int _r0 = (int)(m).x, _nr = (int)(m).y; JVW(_r0, un); if (_nr > 1) {{ JVW(_r0 + 1, u1); JVW(_r0 + 2, u2); }} }} while (0)
+#define JV_OUT(m, un, u1, u2) do {{ const int _r0 = (int)(m).x, _nr = (int)(m).y; JVW(_r0, un); if (_nr > 1) JVW(_r0 + 1, u1); if (_nr > 2) JVW(_r0 + 2, u2); }} while (0)
 #else
 #define JV_OUT(m, un, u1, u2) do {{ const int _r0 = (int)(m).x, _nr = (int)(m).y; const float _u1 = (u1) * (m).z, _u2 = (u2) * (m).w; \
   JVW(_r0, (un) + _u1); if (_nr > 1) JVW(_r0 + 1, (un) - _u1); if (_nr > 2) JVW(_r0 + 2, (un) + _u2); if (_nr > 3) JVW(_r0 + 3, (un) - _u2); }} while (0)

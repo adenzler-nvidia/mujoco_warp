@@ -62,6 +62,8 @@ def _rows_kernel(sparse: bool):
     hcone_out: wp.array2d[wp.vec4],
   ):
     w, r = wp.tid()
+    if r == 0 and nefc_in[w] > efc_type_in.shape[1]:  # (rows past njmax dropped, e.g. a truncated cone: the fallback)
+      wp.atomic_add(hcount_out, w, ncs + 1)
     if r >= wp.min(nefc_in[w], efc_type_in.shape[1]):
       return
     t = efc_type_in[w, r]
@@ -110,6 +112,8 @@ def _rows_kernel(sparse: bool):
         ntot = dim
         fr = contact_friction_in[oid]
         meta = wp.vec4(float(r), 3.0, fr[0], fr[1])
+    if r + ntot > wp.min(nefc_in[w], efc_type_in.shape[1]):  # (a cone cut by njmax: its world falls back)
+      return
     # the rows' support: the union of their entries
     mask = wp.uint64(0)
     for i in range(ntot):
