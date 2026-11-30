@@ -5499,7 +5499,7 @@ def _prime_capture(fn, m: Model, d: Data) -> bool:
   """
   dev = d.qpos.device
   key = "_primed_" + fn.__name__
-  if getattr(d, key, False) or not dev.is_cuda or not _FAST_PATHS:
+  if getattr(d, key, False) or not dev.is_cuda or not _FAST_PATHS or not _PRIME:
     return False
   if not dev.is_capturing:  # (an eager call allocates them: no copy of Data and eager step inside the capture)
     setattr(d, key, True)
@@ -5510,7 +5510,9 @@ def _prime_capture(fn, m: Model, d: Data) -> bool:
   setattr(d, key, True)
   graph = capture_pause(dev)
   try:
-    arrays = _arrays(d, [])
+    # (not the contacts and constraint rows: every step rebuilds them, and they are most of Data's memory)
+    skip = {id(a) for a in _arrays(d.contact, []) + _arrays(d.efc, [])}
+    arrays = [a for a in _arrays(d, []) if id(a) not in skip]
     snap = [wp.clone(a) for a in arrays]
     private = {k: v for k, v in vars(d).items() if k.startswith("_")}
     fn(m, d)
@@ -5523,12 +5525,14 @@ def _prime_capture(fn, m: Model, d: Data) -> bool:
     for k, v in private.items():
       setattr(d, k, v)
     setattr(d, key, True)
+    del snap
     wp.synchronize_device(dev)
   finally:
     capture_resume(graph, dev)
   return True
 
 
+_PRIME = __import__("os").environ.get("MJW_PRIME", "1") == "1"
 _FAST_PATHS = any(
   __import__("os").environ.get(k) == "1" for k in ("MJW_FUSED", "MJW_KIN_FUSED", "MJW_CONTACT_FUSED", "MJW_WARP_CHOL")
 )

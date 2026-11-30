@@ -1291,11 +1291,24 @@ def _convex_scratch_dims(m: Model, collision_table: list[tuple[GeomType, GeomTyp
   return ncollision, epa_iterations, use_multiccd, npolygonmax, nmeshdegmax
 
 
+_SCRATCH = {}
+
+
 def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_table: list[tuple[GeomType, GeomType]]):
   """Allocates EPA and multiccd scratch arrays on ctx for convex_narrowphase."""
   ncollision, epa_iterations, _, npolygonmax, nmeshdegmax = _convex_scratch_dims(m, collision_table)
   if ncollision == 0:
     return
+  # (the scratch persists per Data outside graph capture: a capture-paused first step (forward._prime_capture) can't
+  # free its temporaries until the capture ends, so per-step scratch added to the graph's memory)
+  dev = d.contact.dist.device
+  key = (id(d.contact.dist), d.naccdmax, epa_iterations, npolygonmax, nmeshdegmax)
+  cached = _SCRATCH.get(key)
+  if cached is not None and cached[0] is d.contact.dist:
+    for k, v in cached[1].items():
+      setattr(ctx, k, v)
+    return
+  before = set(vars(ctx))
 
   ctx.nccd = wp.empty(len(GeomType) * (len(GeomType) + 1) // 2, dtype=int)
   ctx.epa_vert = wp.empty(shape=(d.naccdmax, 10 + 2 * epa_iterations), dtype=wp.vec3)
@@ -1316,6 +1329,8 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   ctx.multiccd_endvert = wp.empty(shape=(d.naccdmax, nmeshdegmax), dtype=wp.vec3)
   ctx.multiccd_face1 = wp.empty(shape=(d.naccdmax, npolygonmax), dtype=wp.vec3)
   ctx.multiccd_face2 = wp.empty(shape=(d.naccdmax, npolygonmax), dtype=wp.vec3)
+  if not wp.get_device(dev).is_capturing:
+    _SCRATCH[key] = (d.contact.dist, {k: v for k, v in vars(ctx).items() if k not in before or k.startswith(("epa_", "multiccd_", "nccd"))})
 
 
 @event_scope
