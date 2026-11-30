@@ -2158,6 +2158,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         bits |= 1 << int(mjm.body_dofadr[b] + k)
       dmask[b] = np.uint64(bits)
   m._body_dofmask = wp.array(dmask, dtype=wp.uint64)
+  # (sensor._sensor_tactile_sensor: a thread group per world and tactile sensor)
+  m._tactile_sensorid = wp.array(np.nonzero(mjm.sensor_type == mujoco.mjtSensor.mjSENS_TACTILE)[0].astype(np.int32), dtype=int)
   # experiment: per geom pair (g1, g2) its contact's static handles (contact_cw): geom bodies, weld bodies, their
   # roots, the explicit pair (-1: none), the support mask (xor of the chains) and body2's chain; 12 ints, 16-byte rows
   # experiment (kin_cn SSK): crb's subtree sums as lane-uniform op lists, tasks (body, float pair) packed onto 32 lanes

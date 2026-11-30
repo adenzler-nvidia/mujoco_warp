@@ -1683,50 +1683,94 @@ def sensor_vel(m: Model, d: Data):
       ],
     )
 
-    wp.launch(
-      _sensor_tactile,
-      dim=(d.nworld, m.nsensortaxel),
-      inputs=[
-        m.body_rootid,
-        m.body_weldid,
-        m.oct_child,
-        m.oct_aabb,
-        m.oct_coeff,
-        m.geom_type,
-        m.geom_bodyid,
-        m.geom_dataid,
-        m.geom_size,
-        m.mesh_vertadr,
-        m.mesh_vertnum,
-        m.mesh_octadr,
-        m.mesh_normaladr,
-        m.mesh_normalnum,
-        m.mesh_vert,
-        m.mesh_normal,
-        m.mesh_pos,
-        m.mesh_quat,
-        m.sensor_objid,
-        m.sensor_refid,
-        m.sensor_dim,
-        m.sensor_adr,
-        m.sensor_cutoff,
-        m.plugin,
-        m.plugin_attr,
-        m.geom_plugin_index,
-        m.weld_tactile_id,
-        m.taxel_vertadr,
-        m.taxel_sensorid,
-        d.geom_xpos,
-        d.geom_xquat,
-        d.subtree_com,
-        d.cvel,
-        weld_geom_count,
-        weld_geom_list,
-      ],
-      outputs=[
-        d.sensordata,
-      ],
-    )
+    if _TACT_BLK > 0 and getattr(m, "_tactile_sensorid", None) is not None:
+      wp.launch(
+        _sensor_tactile_sensor,
+        dim=(d.nworld, m._tactile_sensorid.shape[0], _TACT_BLK),
+        inputs=[
+          m.body_rootid,
+          m.body_weldid,
+          m.oct_child,
+          m.oct_aabb,
+          m.oct_coeff,
+          m.geom_type,
+          m.geom_bodyid,
+          m.geom_dataid,
+          m.geom_size,
+          m.mesh_vertadr,
+          m.mesh_vertnum,
+          m.mesh_octadr,
+          m.mesh_normaladr,
+          m.mesh_normalnum,
+          m.mesh_vert,
+          m.mesh_normal,
+          m.mesh_pos,
+          m.mesh_quat,
+          m.sensor_objid,
+          m.sensor_refid,
+          m.sensor_dim,
+          m.sensor_adr,
+          m.sensor_cutoff,
+          m.plugin,
+          m.plugin_attr,
+          m.geom_plugin_index,
+          m.weld_tactile_id,
+          m._tactile_sensorid,
+          d.geom_xpos,
+          d.geom_xquat,
+          d.subtree_com,
+          d.cvel,
+          _TACT_BLK,
+          weld_geom_count,
+          weld_geom_list,
+        ],
+        outputs=[d.sensordata],
+      )
+    else:
+      wp.launch(
+        _sensor_tactile,
+        dim=(d.nworld, m.nsensortaxel),
+        inputs=[
+          m.body_rootid,
+          m.body_weldid,
+          m.oct_child,
+          m.oct_aabb,
+          m.oct_coeff,
+          m.geom_type,
+          m.geom_bodyid,
+          m.geom_dataid,
+          m.geom_size,
+          m.mesh_vertadr,
+          m.mesh_vertnum,
+          m.mesh_octadr,
+          m.mesh_normaladr,
+          m.mesh_normalnum,
+          m.mesh_vert,
+          m.mesh_normal,
+          m.mesh_pos,
+          m.mesh_quat,
+          m.sensor_objid,
+          m.sensor_refid,
+          m.sensor_dim,
+          m.sensor_adr,
+          m.sensor_cutoff,
+          m.plugin,
+          m.plugin_attr,
+          m.geom_plugin_index,
+          m.weld_tactile_id,
+          m.taxel_vertadr,
+          m.taxel_sensorid,
+          d.geom_xpos,
+          d.geom_xquat,
+          d.subtree_com,
+          d.cvel,
+          weld_geom_count,
+          weld_geom_list,
+        ],
+        outputs=[
+          d.sensordata,
+        ],
+      )
 
   _eval_sensor_contact(m, d, m.sensor_contact_vel_adr)
 
@@ -2414,6 +2458,140 @@ def _sensor_tactile(
   if has_frame:
     sensordata_out[worldid, sensor_adr[sensor_id] + 1 * ncon + vertid] = tang1_acc
     sensordata_out[worldid, sensor_adr[sensor_id] + 2 * ncon + vertid] = tang2_acc
+
+
+_TACT_BLK = int(__import__("os").environ.get("MJW_TACT_BLK", "64"))  # (threads per world and sensor; 0: per taxel)
+
+
+@wp.kernel(enable_backward=False)
+def _sensor_tactile_sensor(
+  # Model:
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  oct_child: wp.array[vec8i],
+  oct_aabb: wp.array2d[wp.vec3],
+  oct_coeff: wp.array[vec8],
+  geom_type: wp.array[int],
+  geom_bodyid: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  mesh_vertadr: wp.array[int],
+  mesh_vertnum: wp.array[int],
+  mesh_octadr: wp.array[int],
+  mesh_normaladr: wp.array[int],
+  mesh_normalnum: wp.array[int],
+  mesh_vert: wp.array[wp.vec3],
+  mesh_normal: wp.array[wp.vec3],
+  mesh_pos: wp.array[wp.vec3],
+  mesh_quat: wp.array[wp.quat],
+  sensor_objid: wp.array[int],
+  sensor_refid: wp.array[int],
+  sensor_dim: wp.array[int],
+  sensor_adr: wp.array[int],
+  sensor_cutoff: wp.array[float],
+  plugin: wp.array[int],
+  plugin_attr: wp.array[vec_pluginattr],
+  geom_plugin_index: wp.array[int],
+  weld_tactile_id: wp.array[int],
+  tactile_sensorid: wp.array[int],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cvel_in: wp.array2d[wp.spatial_vector],
+  # In:
+  blk: int,
+  weld_geom_count_in: wp.array2d[int],
+  weld_geom_list_in: wp.array3d[int],
+  # Data out:
+  sensordata_out: wp.array2d[float],
+):
+  """_sensor_tactile with a thread group per world and sensor: its frames once, taxels strided."""
+  worldid, sid, lane = wp.tid()
+  sensor_id = tactile_sensorid[sid]
+  mesh_id = sensor_objid[sensor_id]
+  geom_id = sensor_refid[sensor_id]
+  parent_weld = body_weldid[geom_bodyid[geom_id]]
+  tactile_idx = weld_tactile_id[parent_weld]
+  ncon = mesh_vertnum[mesh_id]
+  nchannel = sensor_dim[sensor_id] // ncon
+  adr = sensor_adr[sensor_id]
+  vadr = mesh_vertadr[mesh_id]
+
+  geom_count = int(0)
+  if tactile_idx >= 0:
+    geom_count = weld_geom_count_in[worldid, tactile_idx]
+  if geom_count == 0:  # (no contacts: zeros, as MuJoCo C mju_zero)
+    for k in range(lane, nchannel * ncon, blk):
+      sensordata_out[worldid, adr + k] = 0.0
+    return
+
+  sensor_mat = math.quat_to_mat(geom_xquat_in[worldid, geom_id])
+  sensor_pos = geom_xpos_in[worldid, geom_id]
+  has_frame = (mesh_normalnum[mesh_id] == 3 * ncon) and (nchannel >= 3)
+  cvel_sensor = cvel_in[worldid, parent_weld]
+  com_sensor = subtree_com_in[worldid, body_rootid[parent_weld]]
+  cutoff = sensor_cutoff[sensor_id]
+  max_geoms = wp.min(geom_count, MJ_MAXCONPAIR)
+
+  for vertid in range(lane, ncon, blk):
+    for c in range(nchannel):
+      sensordata_out[worldid, adr + c * ncon + vertid] = 0.0
+    pos = mesh_vert[vertid + vadr]
+    xpos = sensor_mat @ pos + sensor_pos
+    offset = int(0)
+    if has_frame:
+      offset = mesh_normaladr[mesh_id] + 3 * vertid
+    vel_sensor = _transform_spatial(cvel_sensor, xpos - com_sensor)
+
+    max_depth = float(0.0)
+    tang1_acc = float(0.0)
+    tang2_acc = float(0.0)
+    for g in range(max_geoms):
+      geom = weld_geom_list_in[worldid, tactile_idx, g]
+      if geom < 0 or geom == geom_id:
+        continue
+      contact_type = geom_type[geom]
+      other_dataid = geom_dataid[worldid % geom_dataid.shape[0], geom]
+      if contact_type == GeomType.MESH and mesh_octadr[other_dataid] == -1:
+        continue
+      body = geom_bodyid[geom]
+      tmp = xpos - geom_xpos_in[worldid, geom]
+      lpos = wp.transpose(math.quat_to_mat(geom_xquat_in[worldid, geom])) @ tmp
+      plugin_id = geom_plugin_index[geom]
+      if contact_type == GeomType.SDF and plugin_id != -1 and other_dataid >= 0:
+        lpos = math.rot_vec_quat(lpos, mesh_quat[other_dataid]) + mesh_pos[other_dataid]
+      plugin_attributes, plugin_index, volume_data, mesh_data = get_sdf_params(
+        oct_child,
+        oct_aabb,
+        oct_coeff,
+        mesh_octadr,
+        plugin,
+        plugin_attr,
+        contact_type,
+        geom_size[worldid % geom_size.shape[0], geom],
+        plugin_id,
+        other_dataid,
+      )
+      depth = wp.min(sdf(contact_type, lpos, plugin_attributes, plugin_index, volume_data, mesh_data), 0.0)
+      if depth >= 0.0:
+        continue
+      if -depth > max_depth:
+        max_depth = -depth
+      if has_frame:
+        vel_other = _transform_spatial(cvel_in[worldid, body], xpos - subtree_com_in[worldid, body_rootid[body]])
+        vel_rel_geom = wp.transpose(sensor_mat) @ (vel_sensor - vel_other)
+        tang1_acc += wp.abs(wp.dot(vel_rel_geom, mesh_normal[offset + 1]))
+        tang2_acc += wp.abs(wp.dot(vel_rel_geom, mesh_normal[offset + 2]))
+
+    if cutoff > 0.0:
+      max_depth = wp.clamp(max_depth, -cutoff, cutoff)
+      tang1_acc = wp.clamp(tang1_acc, -cutoff, cutoff)
+      tang2_acc = wp.clamp(tang2_acc, -cutoff, cutoff)
+    sensordata_out[worldid, adr + vertid] = max_depth
+    if has_frame:
+      sensordata_out[worldid, adr + ncon + vertid] = tang1_acc
+      sensordata_out[worldid, adr + 2 * ncon + vertid] = tang2_acc
 
 
 @wp.func
