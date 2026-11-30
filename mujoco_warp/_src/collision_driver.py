@@ -1837,6 +1837,339 @@ def _contact_surfacevel(
   )
 
 
+# per-world broadphase for many geom pairs (MJW_BP_SAPW): one block per world computes each geom's frame and world box
+# once in shared memory, tests every listed pair against the filter's necessary conditions there (bounding spheres,
+# the world boxes of the oriented boxes, planes) and keeps the survivors as per-world candidates, which then get
+# main's filter and pair output: most pairs are rejected without loading or rotating anything per pair
+_BP_SAPW = os.environ.get("MJW_BP_SAPW", "1") == "1"
+_BP_SAPW_MINPAIR = int(os.environ.get("MJW_BP_SAPW_MINPAIR", "4097"))
+_BP_SAPW_TPB = 256
+_BP_SAPW_WPB = int(os.environ.get("MJW_BP_SAPW_WPB", "1"))  # (worlds per block: 4 measured slower on aloha_pot)
+
+_SAPW_SRC = r"""
+#define A1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+#define A2(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
+#define A3f(a, i, j, k) (*(float*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1] + (size_t)(k) * (a).strides[2]))
+// WPB worlds per block (the pair list read once for them); per world and geom, as 16-byte entries (one shared load
+// each): origin and bounding radius + margin + gap (sP; planes: -1 - margin - gap), the world box of its oriented box
+// with the margin + gap and a rounding slack (center sB0, half extents sB1; planes: sB0 its normal)
+__shared__ float4 sP[WPB * NG], sB0[WPB * NG];
+#if BOX
+__shared__ float4 sB1[WPB * NG];
+#endif
+__shared__ int sCnt[WPB];
+const int tid = threadIdx.x;
+const int nw = geom_xpos.shape[0];
+if (tid < WPB) sCnt[tid] = 0;
+for (int t = tid; t < WPB * NG; t += NT) {
+  const int k = t / NG, g = t - k * NG, w = wid * WPB + k;
+  if (w >= nw) continue;
+  const int rid = w % geom_rbound.shape[0], mid = w % geom_margin.shape[0], gid = w % geom_gap.shape[0];
+  const int aid = w % geom_aabb.shape[0];
+  const float* p = &A2(float, geom_xpos, w, g);
+  const float* q = &A2(float, geom_xquat, w, g);  // (w, x, y, z)
+  const float qw = q[0], qx = q[1], qy = q[2], qz = q[3];
+  const float R[9] = {1.f - 2.f * (qy * qy + qz * qz), 2.f * (qx * qy - qw * qz), 2.f * (qx * qz + qw * qy),
+                      2.f * (qx * qy + qw * qz), 1.f - 2.f * (qx * qx + qz * qz), 2.f * (qy * qz - qw * qx),
+                      2.f * (qx * qz - qw * qy), 2.f * (qy * qz + qw * qx), 1.f - 2.f * (qx * qx + qy * qy)};
+  const float r = A2(float, geom_rbound, rid, g);
+  const float marg = A2(float, geom_margin, mid, g) + A2(float, geom_gap, gid, g);
+  sP[t] = make_float4(p[0], p[1], p[2], r == 0.f ? -1.f - marg : (r + marg) * (1.f + 1e-4f) + 1e-6f);
+  if (r == 0.f) { sB0[t] = make_float4(R[2], R[5], R[8], 0.f); continue; }
+#if BOX
+  const float* ac = &A3f(geom_aabb, aid, g, 0);
+  const float* as = &A3f(geom_aabb, aid, g, 1);
+  float c[3], h[3];
+  for (int k2 = 0; k2 < 3; k2++) {
+    c[k2] = p[k2] + R[3 * k2] * ac[0] + R[3 * k2 + 1] * ac[1] + R[3 * k2 + 2] * ac[2];
+    h[k2] = fabsf(R[3 * k2]) * as[0] + fabsf(R[3 * k2 + 1]) * as[1] + fabsf(R[3 * k2 + 2]) * as[2] + marg;
+    h[k2] += 1e-4f * (fabsf(c[k2]) + h[k2]) + 1e-6f;
+  }
+  sB0[t] = make_float4(c[0], c[1], c[2], 0.f);
+  sB1[t] = make_float4(h[0], h[1], h[2], 0.f);
+#endif
+}
+__syncthreads();
+const int cap = cand_out.shape[1];
+for (int e = tid; e < packed.shape[0]; e += NT) {
+  const int pk = A1(int, packed, e);  // (geom1 | geom2 << 11 | explicit or sensor pair << 22)
+  const int g0 = pk & 2047, h0 = (pk >> 11) & 2047;
+  for (int k = 0; k < WPB; k++) {
+    const int w = wid * WPB + k;
+    if (w >= nw) break;
+    const int g = k * NG + g0, h = k * NG + h0;
+    if (!(pk >> 22)) {  // (explicit and sensor pairs: always to the filter)
+      const float4 a = sP[g], b = sP[h];
+      const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+      if (a.w < 0.f || b.w < 0.f) {
+        if (PLANE && !(a.w < 0.f && b.w < 0.f)) {  // (_plane_filter: distance along the plane's normal)
+          const float4 n = sB0[a.w < 0.f ? g : h];
+          const float sgn = a.w < 0.f ? -1.f : 1.f;  // (other minus plane)
+          const float d = sgn * (dx * n.x + dy * n.y + dz * n.z);
+          const float bound = a.w < 0.f ? b.w + (-1.f - a.w) : a.w + (-1.f - b.w);
+          if (d > bound * (1.f + 1e-4f) + 1e-4f * fabsf(d) + 1e-6f) continue;
+        }
+      } else {
+        if (SPH) {
+          const float bd = a.w + b.w + 1e-4f * (fabsf(dx) + fabsf(dy) + fabsf(dz));
+          if (dx * dx + dy * dy + dz * dz > bd * bd) continue;
+        }
+#if BOX
+        const float4 c1 = sB0[g], c2 = sB0[h], h1 = sB1[g], h2 = sB1[h];
+        if (fabsf(c1.x - c2.x) > h1.x + h2.x || fabsf(c1.y - c2.y) > h1.y + h2.y || fabsf(c1.z - c2.z) > h1.z + h2.z) continue;
+#endif
+      }
+    }
+    const int slot = atomicAdd(&sCnt[k], 1);
+    if (slot < cap) A2(int, cand_out, w, slot) = e;
+  }
+}
+__syncthreads();
+if (tid < WPB && wid * WPB + tid < nw) A1(int, count_out, wid * WPB + tid) = sCnt[tid] <= cap ? sCnt[tid] : -1;
+"""
+
+
+def _sapw_wpb(ngeom: int) -> int:
+  """Worlds per block (MJW_BP_SAPW_WPB), as many as fit 40 KB of shared memory."""
+  return max(1, min(_BP_SAPW_WPB, 40 * 1024 // (48 * ngeom)))
+
+
+@cache_kernel
+def _sapw_candidates(ngeom: int, bp_filter: int):
+  box = bool(bp_filter & (BroadphaseFilter.AABB | BroadphaseFilter.OBB))
+  src = (
+    f"#define NG {ngeom}\n#define NT {_BP_SAPW_TPB}\n#define WPB {_sapw_wpb(ngeom)}\n#define SPH {int(bool(bp_filter & BroadphaseFilter.SPHERE))}\n"
+    f"#define PLANE {int(bool(bp_filter & BroadphaseFilter.PLANE))}\n#define BOX {int(box)}\n"
+  ) + _SAPW_SRC
+
+  @wp.func_native(src)
+  def scan(
+    wid: int,
+    packed: wp.array[int],
+    geom_aabb: wp.array3d[wp.vec3],
+    geom_rbound: wp.array2d[float],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    geom_xpos: wp.array2d[wp.vec3],
+    geom_xquat: wp.array2d[wp.quat],
+    cand_out: wp.array2d[int],
+    count_out: wp.array[int],
+  ): ...
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    packed: wp.array[int],
+    geom_aabb: wp.array3d[wp.vec3],
+    geom_rbound: wp.array2d[float],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    geom_xpos: wp.array2d[wp.vec3],
+    geom_xquat: wp.array2d[wp.quat],
+    cand_out: wp.array2d[int],
+    count_out: wp.array[int],
+  ):
+    wid, lane = wp.tid()
+    scan(wid, packed, geom_aabb, geom_rbound, geom_margin, geom_gap, geom_xpos, geom_xquat, cand_out, count_out)
+
+  return kernel
+
+
+@cache_kernel
+def _sapw_filter(
+  opt_broadphase_filter: int,
+  ngeom_aabb: int,
+  ngeom_rbound: int,
+  ngeom_margin: int,
+  ngeom_gap: int,
+  npair_margin: int,
+  npair_gap: int,
+  enable_sleep: bool,
+  incremental: bool,
+  check_woke: bool,
+):
+  """_nxn_broadphase's filter and output on each world's candidates (all its listed pairs if it had too many)."""
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    geom_type: wp.array[int],
+    geom_bodyid: wp.array[int],
+    geom_aabb: wp.array3d[wp.vec3],
+    geom_rbound: wp.array2d[float],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    nxn_geom_pair: wp.array[wp.vec2i],
+    nxn_pairid: wp.array[wp.vec2i],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    body_awake_in: wp.array2d[int],
+    naconmax_in: int,
+    # In:
+    cand_in: wp.array2d[int],
+    count_in: wp.array[int],
+    body_awake_prev_in: wp.array2d[int],
+    woke_in: wp.array[int],
+    # Data out:
+    ncollision_out: wp.array[int],
+    # Out:
+    collision_pair_out: wp.array[wp.vec2i],
+    collision_pairid_out: wp.array[wp.vec2i],
+    collision_worldid_out: wp.array[int],
+  ):
+    worldid, slot = wp.tid()
+    if wp.static(check_woke):
+      if woke_in[0] == 0:
+        return
+    n = count_in[worldid]
+    cap = cand_in.shape[1]
+    nlist = nxn_geom_pair.shape[0]
+    e = slot
+    while e < wp.where(n < 0, nlist, n):
+      elementid = wp.where(n < 0, e, cand_in[worldid, wp.min(e, cap - 1)])
+      e += wp.where(n < 0, cap, nlist + cap)
+      geom = nxn_geom_pair[elementid]
+      geom1 = geom[0]
+      geom2 = geom[1]
+      if wp.static(enable_sleep):
+        if wp.static(_skip_sleep_pair(incremental))(geom_bodyid, body_awake_in, body_awake_prev_in, worldid, geom1, geom2):
+          continue
+      pairid = nxn_pairid[elementid]
+      if (
+        wp.static(
+          _broadphase_filter(
+            opt_broadphase_filter, ngeom_aabb, ngeom_rbound, ngeom_margin, ngeom_gap, npair_margin, npair_gap
+          )
+        )(
+          geom_aabb,
+          geom_rbound,
+          geom_margin,
+          geom_gap,
+          pair_margin,
+          pair_gap,
+          geom_xpos_in,
+          geom_xquat_in,
+          geom1,
+          geom2,
+          pairid[0],
+          worldid,
+        )
+        or pairid[1] >= 0
+      ):
+        _add_geom_pair(
+          naconmax_in,
+          geom1,
+          geom2,
+          geom_type[geom1],
+          geom_type[geom2],
+          worldid,
+          pairid,
+          ncollision_out,
+          collision_pair_out,
+          collision_pairid_out,
+          collision_worldid_out,
+        )
+
+  return kernel
+
+
+_SAPW_BUF = {}
+_SAPW_PACK = {}
+
+
+@wp.kernel
+def _sapw_pack(pairs: wp.array[wp.vec2i], pairids: wp.array[wp.vec2i], packed: wp.array[int]):
+  e = wp.tid()
+  pid = pairids[e]
+  packed[e] = pairs[e][0] | (pairs[e][1] << 11) | (wp.where(pid[0] >= 0 or pid[1] >= 0, 1, 0) << 22)
+
+
+def _sapw_cap(m: Model) -> int:
+  return min(m.nxn_geom_pair_filtered.shape[0], max(4 * m.ngeom, 256))
+
+
+def sap_world_supported(m: Model, d: Data) -> bool:
+  return (
+    _BP_SAPW
+    and d.geom_xpos.device.is_cuda
+    and m.nxn_geom_pair_filtered.shape[0] >= _BP_SAPW_MINPAIR
+    and m.ngeom <= 2048
+    and m.geom_dataid.shape[0] <= 1
+  )
+
+
+def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: bool, awake_prev_in, woke):
+  cap = _sapw_cap(m)
+  key = id(d.geom_xpos)
+  if key not in _SAPW_BUF or _SAPW_BUF[key][0] is not d.geom_xpos or _SAPW_BUF[key][1].shape[1] != cap:
+    dev = d.geom_xpos.device
+    _SAPW_BUF[key] = (d.geom_xpos, wp.empty((d.nworld, cap), dtype=int, device=dev), wp.empty(d.nworld, dtype=int, device=dev))
+  cand, count = _SAPW_BUF[key][1:]
+  pkey = id(m.nxn_pairid_filtered)
+  if pkey not in _SAPW_PACK or _SAPW_PACK[pkey][0] is not m.nxn_pairid_filtered:
+    dev = d.geom_xpos.device
+    packed = wp.empty(m.nxn_geom_pair_filtered.shape[0], dtype=int, device=dev)
+    wp.launch(_sapw_pack, dim=packed.shape[0], inputs=[m.nxn_geom_pair_filtered, m.nxn_pairid_filtered], outputs=[packed])
+    _SAPW_PACK[pkey] = (m.nxn_pairid_filtered, packed)
+  packed = _SAPW_PACK[pkey][1]
+  wp.launch_tiled(
+    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter)),
+    dim=(d.nworld + _sapw_wpb(m.ngeom) - 1) // _sapw_wpb(m.ngeom),
+    inputs=[
+      packed,
+      m.geom_aabb,
+      m.geom_rbound,
+      m.geom_margin,
+      m.geom_gap,
+      d.geom_xpos,
+      d.geom_xquat,
+    ],
+    outputs=[cand, count],
+    block_dim=_BP_SAPW_TPB,
+  )
+  check_woke = incremental and (woke is not None)
+  woke_in = woke if woke is not None else d.nacon
+  kernel = _sapw_filter(
+    m.opt.broadphase_filter,
+    m.geom_aabb.shape[0],
+    m.geom_rbound.shape[0],
+    m.geom_margin.shape[0],
+    m.geom_gap.shape[0],
+    m.pair_margin.shape[0],
+    m.pair_gap.shape[0],
+    enable_sleep,
+    incremental,
+    check_woke,
+  )
+  wp.launch(
+    kernel,
+    dim=(d.nworld, cap),
+    inputs=[
+      m.geom_type,
+      m.geom_bodyid,
+      m.geom_aabb,
+      m.geom_rbound,
+      m.geom_margin,
+      m.geom_gap,
+      m.pair_margin,
+      m.pair_gap,
+      m.nxn_geom_pair_filtered,
+      m.nxn_pairid_filtered,
+      d.geom_xpos,
+      d.geom_xquat,
+      d.body_awake,
+      d.naconmax,
+      cand,
+      count,
+      awake_prev_in,
+      woke_in,
+    ],
+    outputs=[d.ncollision, ctx.collision_pair, ctx.collision_pairid, ctx.collision_worldid],
+  )
+
+
 @event_scope
 def nxn_broadphase(
   m: Model,
@@ -1967,6 +2300,9 @@ def nxn_broadphase(
 
   if nxn_broadphase_world_supported(m, d, enable_sleep):
     _launch_world()
+    return
+  if sap_world_supported(m, d):
+    _launch_sap_world(m, d, ctx, enable_sleep, incremental, awake_prev_in, woke)
     return
 
   check_woke = incremental and (woke is not None)
