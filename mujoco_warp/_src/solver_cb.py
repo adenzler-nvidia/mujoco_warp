@@ -1157,8 +1157,9 @@ if (tid == 0) A1(int, solver_niter_out, w) = niter;
 def supported(m: types.Model, d: types.Data, min_nv: int = _MIN_NV) -> bool:
   return (
     _ON
-    # (elliptic cones: no native or fused solve takes them, so any size and dense Jacobians too)
-    and (1 if m.opt.cone == types.ConeType.ELLIPTIC else min_nv) <= m.nv <= NV_MAX
+    # (smaller elliptic models stay with the generic solver: upstream's sharpa_wave (34 dofs) 1.26M -> 1.00M steps/s
+    # and aloha_pot (23) 2.59M -> 2.44M here on RTX PRO 4500)
+    and min_nv <= m.nv <= NV_MAX
     and d.njmax <= NJ_MAX
     and (m.is_sparse or m.opt.cone == types.ConeType.ELLIPTIC)
     and d.qacc.device.is_cuda

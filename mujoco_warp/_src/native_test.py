@@ -196,7 +196,7 @@ class NativeTest(parameterized.TestCase):
     boxes = "".join(
       f'<body pos="{0.3 * i} {0.02 * i} {0.099 + 0.2 * (i % 2)}"><freejoint/>'
       f'<geom type="box" size=".1 .1 .1" condim="{(3, 4, 6)[i % 3]}" friction="1 .02 .01"/></body>'
-      for i in range(5)
+      for i in range(8)
     )
     mjm = mujoco.MjModel.from_xml_string(
       f'<mujoco><option cone="elliptic" impratio="5" jacobian="{jacobian}"/><worldbody>'
