@@ -27,6 +27,7 @@ from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver_c
 from mujoco_warp._src import solver_cb
+from mujoco_warp._src import solver_ce
 from mujoco_warp._src import solver_fused
 from mujoco_warp._src import support
 from mujoco_warp._src import types
@@ -5497,7 +5498,9 @@ def solve(m: types.Model, d: types.Data):
       island.compute_island_mapping(m, d)
     return
 
-  if _FUSED and solver_cb.preferred(m, d):
+  if _FUSED and solver_ce.supported(m, d):
+    solver_ce.solve(m, d)
+  elif _FUSED and solver_cb.preferred(m, d):
     solver_cb.solve(m, d)
   elif not taped() and solver_c.supported(m, d):
     solver_c.solve_c(m, d)

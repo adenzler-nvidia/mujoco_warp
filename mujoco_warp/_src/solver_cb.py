@@ -42,6 +42,7 @@ def _nwarp(njmax: int) -> int:
   """Warps per world: 4, 8 above 256 rows (each lane keeps its rows in registers: at most 4 then)."""
   return _NWARP or (8 if njmax > 256 else 4)
 
+
 # worlds per SM the registers must allow (__launch_bounds__): as many as the shared memory does (-1: that estimate)
 _MINB = int(os.environ.get("MJW_CB_MINB", "-1"))
 _CAP = int(os.environ.get("MJW_CB_CAP", "8"))  # (changed rows taken by updates of the factor; more refactor)
@@ -69,6 +70,7 @@ _SRC = r"""
 #define NOISE_EPS 9.5367432e-7f
 const int tid = threadIdx.x, lane = tid & 31, wrp = tid >> 5;
 const int w = wid;
+if (world_mask.data && !A1(int, world_mask, w)) return;  // (solver_ce: only the native solve's fallback worlds)
 long long tp = clock64();
 #define PMARK(k) do { if (prof_out.data) { __syncthreads(); long long tn = clock64(); if (tid == 0) A2(long long, prof_out, w, k) += tn - tp; tp = tn; } } while (0)
 __shared__ float sLe[ENVCAP];  // (the factor when its envelope fits, else L_scr)
@@ -1034,6 +1036,8 @@ woodbury_retry:
   const float gtol = tol * ls_tol * snorm / scale;
   float gtol_acc = gtol;
   float alpha_ls = 1.f, a_lo = 0.f, a_hi = 1.0e30f;
+  float wprev = 1.0e30f, f_lo = 0.f, f_hi = 0.f;
+  int side = 0;
   int zprev = 0, newton = 1, nev = 0;
 #pragma unroll
   for (int t = 0; t < RT; t++) {
@@ -1082,11 +1086,20 @@ woodbury_retry:
     fdd = f3.y + 2.f * qa2;
     if (nev == 1) gtol_acc = fmaxf(gtol, NOISE_EPS * (f3.z + fabsf(qa1) + fabsf(2.f * qa2 * alpha_ls)));
     if (fabsf(fd) < gtol_acc) break;
-    if (fd < 0.f) a_lo = alpha_ls;
-    else a_hi = alpha_ls;
+    if (fd < 0.f) { a_lo = alpha_ls; f_lo = fd; f_hi *= side < 0 ? 0.5f : 1.f; side = -1; }
+    else { a_hi = alpha_ls; f_hi = fd; f_lo *= side > 0 ? 0.5f : 1.f; side = 1; }
     float nx = alpha_ls - fd / fmaxf(fdd, MINVAL);
     newton = nx > a_lo && nx < a_hi;
-    if (!newton) nx = a_hi < 1.0e29f ? 0.5f * (a_lo + a_hi) : 2.f * fmaxf(alpha_ls, 1.0e-6f);
+    // (curved cone zones: Newton can stall at one end of the bracket; when the last step did not halve it,
+    // regula falsi on the bracket's slopes, Illinois-weighted)
+    if (ELL && __syncthreads_or(curved) && a_hi < 1.0e29f && a_hi - a_lo > 0.5f * wprev) {
+      newton = 0;
+      const float sx = a_lo - f_lo * (a_hi - a_lo) / fmaxf(f_hi - f_lo, MINVAL);
+      if (sx > a_lo && sx < a_hi) nx = sx;
+      else nx = 0.5f * (a_lo + a_hi);
+    } else if (!newton) nx = a_hi < 1.0e29f ? 0.5f * (a_lo + a_hi) : 2.f * fmaxf(alpha_ls, 1.0e-6f);
+    wprev = a_hi < 1.0e29f ? a_hi - a_lo : 1.0e30f;
+    if (ELL && nx == alpha_ls) break;  // (the bracket below float resolution, e.g. at a sharp cone zone change)
     zprev = z;
     alpha_ls = nx;
   }
@@ -1258,6 +1271,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
     solver_niter_out: wp.array[int],
     overflow_io: wp.array[int],
     L_scr: wp.array2d[float],
+    world_mask: wp.array[int],
     prof_out: wp.array2d[wp.int64],
   ): ...
 
@@ -1310,6 +1324,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
     solver_niter_out: wp.array[int],
     overflow_io: wp.array[int],
     L_scr: wp.array2d[float],
+    world_mask: wp.array[int],
     prof_out: wp.array2d[wp.int64],
   ):
     wid, lane = wp.tid()
@@ -1357,6 +1372,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
       solver_niter_out,
       overflow_io,
       L_scr,
+      world_mask,
       prof_out,
     )
 
@@ -1400,7 +1416,7 @@ _SCR = {}  # id(d.qacc): (d.qacc, the factor's global scratch)
 PROF = None  # (cycles per phase and world: zones, H, factor, solve, LS setup + search, update)
 
 
-def solve(m: types.Model, d: types.Data):
+def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None):
   from mujoco_warp._src import smooth  # noqa: PLC0415
 
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
@@ -1460,6 +1476,7 @@ def solve(m: types.Model, d: types.Data):
       d.solver_niter,
       d.overflow,
       scr,
+      worlds,
       PROF,
     ],
     block_dim=32 * _nwarp(d.njmax),

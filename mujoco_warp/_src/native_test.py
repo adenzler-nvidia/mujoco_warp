@@ -227,6 +227,46 @@ class NativeTest(parameterized.TestCase):
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(out[1][1], out[0][1])
 
+  @parameterized.parameters(64, 4)
+  def test_native_solve_elliptic(self, ncs):
+    """Elliptic condim-3 cones in the native solve (and its fallback worlds, ncs=4): the generic solver's qacc."""
+    from mujoco_warp._src import solver_ce  # noqa: PLC0415
+
+    boxes = "".join(
+      f'<body pos="{0.3 * i} {0.02 * i} {0.099 + 0.2 * (i % 2)}"><freejoint/><geom type="box" size=".1 .1 .1"/></body>'
+      for i in range(5)
+    )
+    mjm = mujoco.MjModel.from_xml_string(
+      '<mujoco><option cone="elliptic" impratio="5" jacobian="sparse"/><worldbody>'
+      f'<geom type="plane" size="5 5 .1"/>{boxes}</worldbody></mujoco>'
+    )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=4, nconmax=64, njmax=128)
+    d.qvel.assign(np.random.default_rng(0).normal(scale=0.05, size=(4, mjm.nv)).astype(np.float32))
+    if not solver_ce.supported(m, d):
+      self.skipTest("native solve off")
+    on, n0 = solver_ce._ON, solver_ce.NCS
+    out = []
+    try:
+      solver_ce._ON = False
+      for _ in range(10):
+        mjw.step(m, d)
+      state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
+      solver_ce.NCS = ncs
+      for ce in (False, True):
+        solver_ce._ON = ce
+        for k, v in state.items():
+          getattr(d, k).assign(v)
+        mjw.forward(m, d)
+        out.append((d.qacc.numpy().copy(), d.solver_niter.numpy().copy()))
+    finally:
+      solver_ce._ON, solver_ce.NCS = on, n0
+    self.assertGreater(d.nefc.numpy().min(), 10)
+    np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
+    np.testing.assert_array_equal(out[1][1], out[0][1])
+
   @parameterized.parameters(("pyramidal", 8), ("elliptic", 8), ("pyramidal", 4))
   def test_blown_up_world_stops(self, cone, nbox):
     """A world whose state blew up (non-finite line search) stops at once instead of iterating to the limit."""
@@ -255,9 +295,7 @@ class NativeTest(parameterized.TestCase):
       f'<freejoint/><geom {kinds[i % 3]} margin="{0.01 * (i % 2)}"/></body>'
       for i in range(110)
     )
-    mjm = mujoco.MjModel.from_xml_string(
-      f'<mujoco><worldbody><geom type="plane" size="5 5 .1"/>{bodies}</worldbody></mujoco>'
-    )
+    mjm = mujoco.MjModel.from_xml_string(f'<mujoco><worldbody><geom type="plane" size="5 5 .1"/>{bodies}</worldbody></mujoco>')
     mjd = mujoco.MjData(mjm)
     mujoco.mj_forward(mjm, mjd)
     m = mjw.put_model(mjm)

@@ -145,6 +145,8 @@ _SRC = r"""
 #define ROT {ROT}
 #define DUMMYW {DUMMYW}
 #define LSC {LSC}
+#define ELL {ELL}
+#define S_CONE {S_CONE}
 #define CONVX {CONVX}
 #define PWARP {PWARP}
 #define NRS {NRS}
@@ -592,6 +594,136 @@ auto prefetch_records = [&]() {{
   __syncwarp();
 }}
 #endif
+#if ELL
+// elliptic cones (solver._eval_constraint, _cone_virtual_row, _eval_elliptic_shifted): a contact's record holds its
+// frame rows r0 (normal), r0 + 1, r0 + 2 (tangents), META (r0, rows, friction1, friction2); mu = friction1 impratio^-1/2
+const float IMPR = opt_impratio_invsqrt.data[w % opt_impratio_invsqrt.shape[0]];
+auto sdiv = [](float a, float b) {{ return a / (b != 0.f ? b : MINVAL); }};
+// a row's zone and force at the rows' current J qacc - aref
+auto ell_row = [&](int r, int c, float x, float D, float& f) {{
+  const float4 m = META(c);
+  const int r0 = (int)m.x;
+  if ((int)m.y < 3) {{ float ds, dd; const int z = piece(x, D, 0.f, 2, ds, dd); f = -ds; return z; }}
+  const float mu = m.z * IMPR;
+  const float u1 = JARR(r0 + 1) * m.z, u2 = JARR(r0 + 2) * m.w;
+  const float TT = u1 * u1 + u2 * u2;
+  const float N = JARR(r0) * mu, T = TT <= 0.f ? 0.f : sqrtf(TT);
+  if (N >= mu * T || (T <= 0.f && N >= 0.f)) {{ f = 0.f; return S_SAT; }}
+  if (mu * N + T <= 0.f || (T <= 0.f && N < 0.f)) {{ f = -D * x; return S_QUAD; }}
+  const float fn = -sdiv(DR(r0), mu * mu * (1.f + mu * mu)) * (N - mu * T) * mu;
+  if (r == r0) f = fn;
+  else {{ const float fr = r == r0 + 1 ? m.z : m.w; f = -sdiv(fn, T) * (JARR(r) * fr * fr); }}
+  return S_CONE;
+}};
+// the contact's Hessian block in its frame rows (symmetric 3 x 3: k0 C00, k1 C01, k2 C11, k3 C02, k4 C22, k5 C12)
+auto ell_block = [&](int c, float* k) {{
+  const float4 m = META(c);
+  const int r0 = (int)m.x;
+  for (int j = 0; j < 6; j++) k[j] = 0.f;
+  const int z = ZGET(r0);
+  if ((int)m.y < 3) {{ if (z == S_QUAD) k[0] = DR(r0); return; }}
+  if (z == S_QUAD) {{ k[0] = DR(r0); k[2] = DR(r0 + 1); k[4] = DR(r0 + 2); return; }}
+  if (z != S_CONE) return;
+  const float mu = m.z * IMPR, mu2 = mu * mu, x0 = JARR(r0);
+  const float fr[3] = {{0.f, m.z, m.w}};
+  float u[3] = {{0.f, JARR(r0 + 1) * m.z, JARR(r0 + 2) * m.w}};
+  const float dm = sdiv(DR(r0), mu2 * (1.f + mu2));
+  if (dm == 0.f) return;
+  const float tn = fmaxf(sqrtf(u[1] * u[1] + u[2] * u[2]), MINVAL), it = sdiv(1.f, tn);
+  u[1] *= it; u[2] *= it;
+  const float uu = u[1] * u[1] + u[2] * u[2];
+  const float sc = mu2 * (1.f - x0 * it);
+  const float rr = sqrtf(uu);
+  float v[3] = {{0.f, rr > 0.f ? u[1] / rr : 1.f, rr > 0.f ? u[2] / rr : 0.f}};
+  v[1] += v[1] >= 0.f ? 1.f : -1.f;
+  const float vv = v[1] * v[1] + v[2] * v[2];
+  for (int sl = 0; sl < 3; sl++) {{
+    float cf[3], wt;
+    if (sl == 0) {{
+      cf[0] = mu; cf[1] = -mu * u[1] * fr[1]; cf[2] = -mu * u[2] * fr[2];
+      wt = dm;
+    }} else {{
+      const int col = sl == 2 ? 1 : 2;
+      wt = sl == 2 ? dm * sc * (1.f - uu) : dm * sc;
+      const float scl = -2.f * v[col] / vv;
+      cf[0] = 0.f;
+      cf[1] = (scl * v[1] + (col == 1 ? 1.f : 0.f)) * fr[1];
+      cf[2] = (scl * v[2] + (col == 2 ? 1.f : 0.f)) * fr[2];
+    }}
+    k[0] += wt * cf[0] * cf[0]; k[1] += wt * cf[0] * cf[1]; k[2] += wt * cf[1] * cf[1];
+    k[3] += wt * cf[0] * cf[2]; k[4] += wt * cf[2] * cf[2]; k[5] += wt * cf[1] * cf[2];
+  }}
+}};
+// the line search for a contact (its first row): cost(a) - cost(0), slope, curvature at a; zone at a in st
+auto ell_ls = [&](int c, float a, int& st) {{
+  const float4 m = META(c);
+  const int r0 = (int)m.x;
+  const float mu = m.z * IMPR;
+  float q0 = 0.f, q1 = 0.f, q2 = 0.f;
+  for (int j = 0; j < 3; j++) {{
+    const float x = JARR(r0 + j), jv = JVR(r0 + j), D = DR(r0 + j);
+    q0 += 0.5f * x * x * D; q1 += jv * D * x; q2 += 0.5f * jv * jv * D;
+  }}
+  const float u0 = JARR(r0) * mu, v0 = JVR(r0) * mu;
+  const float ua = JARR(r0 + 1) * m.z, va = JVR(r0 + 1) * m.z, ub = JARR(r0 + 2) * m.w, vb = JVR(r0 + 2) * m.w;
+  const float uu = ua * ua + ub * ub, uv = ua * va + ub * vb, vvv = va * va + vb * vb;
+  const float dt_ = ub * va - ua * vb;
+  const float det = dt_ * dt_;
+  float vn = 0.f, upar = 0.f, ups = uu;
+  if (vvv > 0.f) {{ vn = sqrtf(vvv); upar = uv / vn; ups = det / vvv; }}
+  const float dm = DR(r0) / (mu * mu * (1.f + mu * mu));
+  // reference at 0 (_eval_elliptic_reference)
+  int st0;
+  float T0 = 0.f, rr0 = 0.f, cost0 = 0.f;
+  const float uu0 = upar * upar + ups;
+  if (uu0 <= 0.f) st0 = u0 < 0.f ? S_QUAD : S_SAT;
+  else {{
+    T0 = sqrtf(uu0);
+    if (u0 >= mu * T0) st0 = S_SAT;
+    else if (mu * u0 + T0 <= 0.f) st0 = S_QUAD;
+    else {{ rr0 = u0 - mu * T0; st0 = S_CONE; }}
+  }}
+  cost0 = st0 == S_QUAD ? q0 : (st0 == S_CONE ? 0.5f * dm * rr0 * rr0 : 0.f);
+  // shifted (_eval_elliptic_shifted)
+  const float N = u0 + a * v0, wpar = upar + a * vn, Tsqr = wpar * wpar + ups;
+  auto quadr = [&]() {{
+    const float aq2 = a * q2;
+    float cst = a * (aq2 + q1);
+    if (st0 == S_CONE) {{ const float b = mu * u0 + T0; cst += 0.5f * dm * b * b; }}
+    else if (st0 == S_SAT) cst = 0.5f * dm * (1.f + mu * mu) * (N * N + fmaxf(Tsqr, 0.f));
+    return make_float3(cst, 2.f * aq2 + q1, 2.f * q2);
+  }};
+  if (Tsqr <= 0.f) {{
+    if (N < 0.f) {{ st = S_QUAD; return quadr(); }}
+  }} else {{
+    const float T = sqrtf(Tsqr);
+    if (N >= mu * T) {{
+    }} else if (mu * N + T <= 0.f) {{
+      st = S_QUAD;
+      return quadr();
+    }} else {{
+      const float Ti = 1.f / T, T1 = wpar * vn * Ti, T2 = (ups / Tsqr) * (vn * vn * Ti);
+      const float r = N - mu * T, r1 = v0 - mu * T1;
+      float cst;
+      if (st0 == S_CONE) {{
+        const float Td = a * vn * (upar + wpar) / (T + T0), rd = a * v0 - mu * Td;
+        cst = 0.5f * dm * rd * (2.f * rr0 + rd);
+      }} else if (st0 == S_QUAD) {{
+        const float aq2 = a * q2, b = mu * N + T;
+        cst = a * (aq2 + q1) - 0.5f * dm * b * b;
+      }} else {{
+        cst = 0.5f * dm * r * r;
+      }}
+      st = S_CONE;
+      return make_float3(cst, dm * r * r1, dm * (r1 * r1 - r * mu * T2));
+    }}
+  }}
+  st = S_SAT;
+  return make_float3(-cost0, 0.f, 0.f);
+}};
+// an elliptic contact's first row / any of its rows (slot >= 0 with 3 rows)
+#define ELLC(r) (sMap[r] >= 0 && (int)META(sMap[r]).y >= 3)
+#endif
 // rows: contact rows by their record's slot, the others must have one Jacobian entry
 int bad = nefc > NR || ncw > hncs;
 if (!bad) {{
@@ -792,6 +924,13 @@ unsigned dlr[HK / 4];
   }}
 }}
 #endif
+// a contact's rows from its record's frame rows (normal, tangents): pyramid edges n +- mu t, or (ELL) the frame rows
+#if ELL
+#define JV_OUT(m, un, u1, u2) do {{ const int _r0 = (int)(m).x, _nr = (int)(m).y; JVW(_r0, un); if (_nr > 1) {{ JVW(_r0 + 1, u1); JVW(_r0 + 2, u2); }} }} while (0)
+#else
+#define JV_OUT(m, un, u1, u2) do {{ const int _r0 = (int)(m).x, _nr = (int)(m).y; const float _u1 = (u1) * (m).z, _u2 = (u2) * (m).w; \
+  JVW(_r0, (un) + _u1); if (_nr > 1) JVW(_r0 + 1, (un) - _u1); if (_nr > 2) JVW(_r0 + 2, (un) + _u2); if (_nr > 3) JVW(_r0 + 3, (un) - _u2); }} while (0)
+#endif
 auto rows_jv = [&](int off) {{  // J v for every row into sJv
 #if JVG  // 8 lanes per contact over its support entries (coalesced record loads), sums by shuffles in the group
   const int jg = lane / JVL, jl = lane % JVL;
@@ -824,13 +963,7 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
       u2 += __shfl_xor_sync(FULL, u2, o);
     }}
     if (c < ncw && jl == 0) {{
-      int r0 = (int)m.x, nr = (int)m.y;
-      u1 *= m.z;
-      u2 *= m.w;
-      JVW(r0, un + u1);
-      if (nr > 1) JVW(r0 + 1, un - u1);
-      if (nr > 2) JVW(r0 + 2, un + u2);
-      if (nr > 3) JVW(r0 + 3, un - u2);
+      JV_OUT(m, un, u1, u2);
     }}
   }}
 #elif JV4 && HK % 4 == 0
@@ -878,13 +1011,7 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
         u2 += e.x * v[0] + e.y * v[1] + e.z * v[2] + e.w * v[3];
       }}
     }}
-    int r0 = (int)m.x, nr = (int)m.y;
-    u1 *= m.z;
-    u2 *= m.w;
-    JVW(r0, un + u1);
-    if (nr > 1) JVW(r0 + 1, un - u1);
-    if (nr > 2) JVW(r0 + 2, un + u2);
-    if (nr > 3) JVW(r0 + 3, un - u2);
+    JV_OUT(m, un, u1, u2);
   }}
 #else
   for (int c = lane; c < ncw; c += 32) {{
@@ -905,13 +1032,7 @@ auto rows_jv = [&](int off) {{  // J v for every row into sJv
       u1 += J[HK + k] * v;
       u2 += J[2 * HK + k] * v;
     }}
-    int r0 = (int)m.x, nr = (int)m.y;
-    u1 *= m.z;
-    u2 *= m.w;
-    JVW(r0, un + u1);
-    if (nr > 1) JVW(r0 + 1, un - u1);
-    if (nr > 2) JVW(r0 + 2, un + u2);
-    if (nr > 3) JVW(r0 + 3, un - u2);
+    JV_OUT(m, un, u1, u2);
   }}
 #endif
   for (int r = lane; r < nefc; r += 32)
@@ -1002,6 +1123,9 @@ int zvalid = 0, c_chg = 0, c_nchg = 0;
 unsigned c_qf = 0u;
 #endif
 unsigned h0q = 0u;  // (CAP: bit t, row lane + 32 t quadratic in the factored H)
+#if ELL
+int fcone = 0;  // (the factored H has cone blocks)
+#endif
 float id0 = 1.f, id1 = 1.f;
 float improvement = 0.f, alpha = 1.f;
 #if ROT
@@ -1038,15 +1162,30 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     zvalid = 0;
   }} else
 #endif
+#if ELL
+  int ncone_ = 0;
+#endif
   for (int r = lane; r < nefc; r += 32) {{
     float ds, dd;
     const int kr = kind(r);
-    int z = piece(JARR(r), DR(r), FLR(r, kr), kr, ds, dd);
+    int z;
+#if ELL
+    if (sMap[r] >= 0) {{
+      float f;
+      z = ell_row(r, sMap[r], JARR(r), DR(r), f);
+      ds = -f;
+      ncone_ |= z == S_CONE;
+    }} else
+#endif
+    z = piece(JARR(r), DR(r), FLR(r, kr), kr, ds, dd);
     if (z != ZGET(r)) {{ chg = 1; nchg++; }}
     if ((z == S_QUAD) != (ZGET(r) == S_QUAD)) qf |= 1u << (r >> 5);
     ZSET(r, z);
     JVW(r, -ds);
   }}
+#if ELL
+  const int ncone = __any_sync(FULL, ncone_);
+#endif
   const int changed = __any_sync(FULL, chg);
   for (int i = lane; i < NV; i += 32) sV[V_JTF + i] = 0.f;
   __syncwarp();
@@ -1242,9 +1381,15 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       float4 m = META(hc);
       int r0 = (int)m.x, nr = (int)m.y;
       float f0 = JVR(r0), f1 = nr > 1 ? JVR(r0 + 1) : 0.f, f2 = nr > 2 ? JVR(r0 + 2) : 0.f, f3 = nr > 3 ? JVR(r0 + 3) : 0.f;
+#if ELL
+      g0 = f0;
+      g1 = f1;
+      g2 = f2;
+#else
       g0 = f0 + f1 + f2 + f3;
       g1 = m.z * (f0 - f1);
       g2 = m.w * (f2 - f3);
+#endif
       unsigned long long hm = MASK(hc);
       glo = (unsigned)hm;
       ghi = (unsigned)(hm >> 32);
@@ -1351,6 +1496,17 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       nq += __popc(qb[t]);
     }}
     if (nq > KCAP) refactor = 1;
+#if ELL  // (cone blocks move with every step, and contact rows change as frame blocks: refactor)
+    {{
+      int cch = 0;
+#pragma unroll
+      for (int t = 0; t < RT; t++) {{
+        const int r = lane + 32 * t;
+        if (((df >> t) & 1u) && sMap[r] >= 0) cch = 1;
+      }}
+      if (__any_sync(FULL, cch) || ncone || fcone) refactor = 1;
+    }}
+#endif
     if (!refactor && nq > 0) {{
 #if PROF  // (slots 20, 21, 22: the vectors, the forward solves, the capacitance)
 #define CSUB(sl) do {{ __syncwarp(); long long _t = clock64(); if (lane == 0) prof_out.data[(size_t)w * prof_out.shape[1] + (sl)] += _t - tc; tc = _t; }} while (0)
@@ -1612,6 +1768,9 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       __syncwarp();
     }}
     if (refactor) h0q = cq;  // (the refactorization below factors the current zones' H)
+#if ELL
+    if (refactor) fcone = ncone;
+#endif
   }}
   if (UNI(refactor)) {{
 #elif UPD
@@ -1758,8 +1917,23 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     for (int hc0 = 0; hc0 < ncw; hc0 += 32) {{
       int hc = hc0 + lane;
       float k0 = 0.f, k1 = 0.f, k2 = 0.f, k3 = 0.f, k4 = 0.f;
+#if ELL
+      float k5 = 0.f;
+#else
+      const float k5 = 0.f;
+#endif
       unsigned long long hm = 0ull;
+#if ELL
       if (hc < ncw) {{
+        float kk[6];
+        ell_block(hc, kk);
+        k0 = kk[0]; k1 = kk[1]; k2 = kk[2]; k3 = kk[3]; k4 = kk[4]; k5 = kk[5];
+        hm = MASK(hc);
+      }}
+      if (0) {{
+#else
+      if (hc < ncw) {{
+#endif
         float4 m = META(hc);
         int r0 = (int)m.x, nr = (int)m.y;
         float d0 = ZGET(r0) == S_QUAD ? DR(r0) : 0.f;
@@ -1807,6 +1981,11 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
           gm &= gm - 1;
           float q0 = __shfl_sync(FULL, k0, ci), q1 = __shfl_sync(FULL, k1, ci), q2 = __shfl_sync(FULL, k2, ci);
           float q3 = __shfl_sync(FULL, k3, ci), q4 = __shfl_sync(FULL, k4, ci);
+#if ELL
+          const float q5 = __shfl_sync(FULL, k5, ci);  // (the tangents' coupling: 0 for pyramids)
+#else
+          const float q5 = 0.f;
+#endif
           const float* J = HJ + (hc0 + ci) * 3 * HK;
 #if HSET && HSHFL
 #if !PREFETCH
@@ -1829,7 +2008,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
             if (32 * s >= nset) break;  // (uniform)
             int b = (rSet[s] >> 24) & 31;
             float jb0 = __shfl_sync(FULL, cjn, b), jb1 = __shfl_sync(FULL, cj1, b), jb2 = __shfl_sync(FULL, cj2, b);
-            float g0 = q0 * jb0 + q1 * jb1 + q3 * jb2, g1 = q1 * jb0 + q2 * jb1, g2 = q3 * jb0 + q4 * jb2;
+            float g0 = q0 * jb0 + q1 * jb1 + q3 * jb2, g1 = q1 * jb0 + q2 * jb1 + q5 * jb2, g2 = q3 * jb0 + q5 * jb1 + q4 * jb2;
 #pragma unroll
             for (int t = 0; t < 3; t++) {{
               int a = (rSet[s] >> (8 * t)) & 255;
@@ -1852,8 +2031,8 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
             sGJ[2 * HK + k] = j2;
 #if !HSET
             sGJ[3 * HK + k] = q0 * jn + q1 * j1 + q3 * j2;
-            sGJ[4 * HK + k] = q1 * jn + q2 * j1;
-            sGJ[5 * HK + k] = q3 * jn + q4 * j2;
+            sGJ[4 * HK + k] = q1 * jn + q2 * j1 + q5 * j2;
+            sGJ[5 * HK + k] = q3 * jn + q5 * j1 + q4 * j2;
 #endif
           }}
           __syncwarp();
@@ -1870,7 +2049,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
             int b = rSet[s] >> 24;
             if (b < nsup) {{
               float jb0 = sGJ[b], jb1 = sGJ[HK + b], jb2 = sGJ[2 * HK + b];
-              float g0 = q0 * jb0 + q1 * jb1 + q3 * jb2, g1 = q1 * jb0 + q2 * jb1, g2 = q3 * jb0 + q4 * jb2;
+              float g0 = q0 * jb0 + q1 * jb1 + q3 * jb2, g1 = q1 * jb0 + q2 * jb1 + q5 * jb2, g2 = q3 * jb0 + q5 * jb1 + q4 * jb2;
 #pragma unroll
               for (int t = 0; t < 3; t++) {{
                 int a = (rSet[s] >> (8 * t)) & 255;
@@ -2337,6 +2516,8 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   // exact line search: 1-D Newton with bisection fallback on the bracket, stopping when a Newton step
   // kept every row on its piece
   float alpha_ls = 0.f, a_lo = 0.f, a_hi = 1.0e30f, d0 = 0.f;
+  float wprev = 1.0e30f, f_lo = 0.f, f_hi = 0.f;
+  int side = 0;
   int zprev = 0, newton = 0;
   // (solver._linesearch's stop: the slope within tol * ls_tolerance * |p| / scale, or its rounding noise)
   const float gtol = tol * ls_tol * snorm / scale;
@@ -2370,7 +2551,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   for (int k = 0; k <= LS_MAX; k++) {{
 #endif
     float fd = 0.f, fdd = 0.f, fa = 0.f;
-    int z = 0;
+    int z = 0, curved = 0;
 #if LSF
     dcl = 0.f;
     alpha_ev = alpha_ls;
@@ -2378,6 +2559,20 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
       int r = lane + 32 * t;
+#if ELL
+      if (r < nefc && ELLC(r)) {{  // (a contact's cost on its first row; not piecewise quadratic in the cone zone)
+        if ((int)META(sMap[r]).x == r) {{
+          int st;
+          const float3 e = ell_ls(sMap[r], alpha_ls, st);
+          z |= st << (3 * t);
+          curved |= st == S_CONE;
+          fd += e.y;
+          fa += fabsf(e.y);
+          fdd += e.z;
+        }}
+        continue;
+      }}
+#endif
       if (r >= ne && r < nefc) {{
         float ds, dd;
         const int kr = kind(r);
@@ -2395,7 +2590,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #endif
       }}
     }}
-    if (__all_sync(FULL, newton && z == zprev)) {{
+    if (__all_sync(FULL, newton && z == zprev && !curved)) {{
 #if CONVX
       ls_acc1 = k == k0 && k0 == 1;  // (alpha 1 kept every row on its piece: the zone set's exact minimizer)
 #endif
@@ -2415,11 +2610,20 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       if (UNI(d0 >= 0.f)) break;
     }}
     if (UNI(fabsf(fd) < gtol_acc)) break;
-    if (fd < 0.f) a_lo = alpha_ls;
-    else a_hi = alpha_ls;
+    if (fd < 0.f) {{ a_lo = alpha_ls; f_lo = fd; f_hi *= side < 0 ? 0.5f : 1.f; side = -1; }}
+    else {{ a_hi = alpha_ls; f_hi = fd; f_lo *= side > 0 ? 0.5f : 1.f; side = 1; }}
     float nx = alpha_ls - FDIV_(fd, fmaxf(fdd, MINVAL));
     newton = nx > a_lo && nx < a_hi;
-    if (!newton) nx = a_hi < 1.0e29f ? 0.5f * (a_lo + a_hi) : 2.f * fmaxf(alpha_ls, 1.0e-6f);
+    // (curved cone zones: Newton can stall at one end of the bracket; when the last step did not halve it,
+    // regula falsi on the bracket's slopes, Illinois-weighted)
+    if (ELL && __any_sync(FULL, curved) && a_hi < 1.0e29f && a_hi - a_lo > 0.5f * wprev) {{
+      newton = 0;
+      const float sx = a_lo - f_lo * (a_hi - a_lo) / fmaxf(f_hi - f_lo, MINVAL);
+      if (sx > a_lo && sx < a_hi) nx = sx;
+      else nx = 0.5f * (a_lo + a_hi);
+    }} else if (!newton) nx = a_hi < 1.0e29f ? 0.5f * (a_lo + a_hi) : 2.f * fmaxf(alpha_ls, 1.0e-6f);
+    wprev = a_hi < 1.0e29f ? a_hi - a_lo : 1.0e30f;
+    if (ELL && UNI(nx == alpha_ls)) break;  // (the bracket below float resolution, e.g. at a sharp cone zone change)
     zprev = z;
     alpha_ls = nx;
   }}
@@ -2436,6 +2640,15 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #pragma unroll
   for (int t = 0; t < RT; t++) {{
     int r = lane + 32 * t;
+#if ELL
+    if (r < nefc && ELLC(r)) {{
+      if ((int)META(sMap[r]).x == r) {{
+        int st;
+        dc += ell_ls(sMap[r], alpha_ls, st).x;
+      }}
+      continue;
+    }}
+#endif
     if (r >= ne && r < nefc) {{
       int kr = kind(r);
       float fl = FLR(r, kr);
@@ -2559,6 +2772,14 @@ int* ST = ROW(int, efc_state_out, w);
 float* FO = ROW(float, efc_force_out, w);
 for (int r = lane; r < nefc; r += 32) {{
   float ds, dd;
+#if ELL
+  if (sMap[r] >= 0) {{
+    float f;
+    ST[r] = ell_row(r, sMap[r], JARR(r), DR(r), f);
+    FO[r] = f;
+    continue;
+  }}
+#endif
   ST[r] = piece(JARR(r), DR(r), FL[r], kind(r), ds, dd);
   FO[r] = -ds;
 }}
@@ -2726,9 +2947,14 @@ def _solve_cn(
   pwarp: int = 0,
   pw_stride: int = 0,
   nrs: int = 0,
+  ell: bool = False,
   layout: tuple = (),
 ):
-  """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none."""
+  """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none.
+
+  ell: elliptic cones (solver_ce): records of frame rows; no contact rows, geometry or warmstart J q variants."""
+  assert not (ell and (crows or jtf2 or qj0 or tail)), "solver_cn ELL: frame-row records only"
+
   npair = hk * (hk + 1) // 2
   nh = min(nv, 32)
   nt = nv - nh
@@ -2791,7 +3017,7 @@ def _solve_cn(
     NR=nr,
     RT=nr // 32,
     UPD=int((_UPD >= 0 or _STALE > 0) and _CAP <= 0),
-    CAP=int(_CAP > 0),
+    CAP=int(_CAP > 0 or ell),  # (ELL: its refactor rule lives there)
     KCAP=max(_CAP, 1),
     CAPDISP=int(os.environ.get("MJW_CN_CAPDISP", "2")),
     STALE=_STALE,
@@ -2815,12 +3041,12 @@ def _solve_cn(
     FLRK=int(os.environ.get("MJW_CN_FLR", "1") == "1"),
     QSR=int(os.environ.get("MJW_CN_QSR", "1") == "1"),
     MV3=int(os.environ.get("MJW_CN_MV3", "7")),  # (1: full unroll, k > 1: unroll k)
-    ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0),  # (+0.5%)
+    ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0 and not ell),  # (+0.5%)
     DUMMYW=int(_DUMMYW),
-    LSC=int(os.environ.get("MJW_CN_LSC", "1")),
-    CONVX=int(
-      os.environ.get("MJW_CN_CONVX", "1") == "1" and os.environ.get("MJW_CN_LSC", "1") != "0"
-    ),  # (bit 0: start at alpha 1, bit 1: carry the zones: +2-4%)
+    LSC=0 if ell else int(os.environ.get("MJW_CN_LSC", "1")),
+    CONVX=int(os.environ.get("MJW_CN_CONVX", "1") == "1" and os.environ.get("MJW_CN_LSC", "1") != "0" and not ell),
+    ELL=int(ell),
+    S_CONE=int(types.ConstraintState.CONE.value),  # (bit 0: start at alpha 1, bit 1: carry the zones: +2-4%)
     PWARP=pwarp,
     NRS=nrs if nrs else nr,
     PW_STRIDE=pw_stride,
@@ -3255,16 +3481,19 @@ def launch(
   order,
   prof=None,
   pre=False,
+  ell=False,
 ):
   from mujoco_warp._src import constraint  # noqa: PLC0415
 
-  crows = constraint.crows_active(m, d)
-  hgeo = constraint.contact_geo(m, d) if getattr(d, "_hgeo_ok", False) else None  # (this step's contact rows wrote it)
+  crows = constraint.crows_active(m, d) and not ell
+  hgeo = (
+    constraint.contact_geo(m, d) if getattr(d, "_hgeo_ok", False) and not ell else None
+  )  # (this step's contact rows wrote it)
   # (the slots' dof bytes in the records' unused second half, written at init)
-  dofs = _DOFS and constraint.contact_hand(m, d) is not None and _HK_OF(m) % 4 == 0 and _HK_OF(m) <= 32
-  hjq = constraint.contact_jq0(m, d) if (getattr(d, "_hjq_ok", False) and not run_qacc_smooth) else None
+  dofs = _DOFS and not ell and constraint.contact_hand(m, d) is not None and _HK_OF(m) % 4 == 0 and _HK_OF(m) <= 32
+  hjq = constraint.contact_jq0(m, d) if (getattr(d, "_hjq_ok", False) and not run_qacc_smooth and not ell) else None
   hconid, hab = (constraint.crows_buffers(d)[i] if crows else None for i in (0, 3))
-  tail, tail_in = _tail(m, d, fallback, any_fallback)
+  tail, tail_in = _tail(m, d, fallback, any_fallback) if not ell else (0, [None] * 21)
   warmout = warm_out_ok(m, d) and not tail
   qprev = None
   if warmout and _WEXT != 0.0:
@@ -3302,8 +3531,9 @@ def launch(
     pre,
     *_pw_config(m, d, nr, hk, sparsem),
     nrs,
+    ell,
   )
-  pwarp = cn_fac[-3]
+  pwarp = cn_fac[-4]
   pw_ctr = None
   if pwarp:
     key = (id(d.qacc), "pwq")
@@ -3394,15 +3624,21 @@ def launch(
 
     kernel = _solve_cn(*cn_fac, kin_cn.layout_of(kernel, cn_args))
   if pwarp:  # (one block of pwarp warps per SM, dynamic shared memory for their slices)
-    dev = d.qacc.device
-    nbytes = pwarp * cn_fac[-2]
-    hooks = kernel.module.load(dev, block_dim=32 * pwarp).get_kernel_hooks(kernel)  # (the launch's block size)
-    if hooks.forward_smem_bytes != nbytes:
-      from warp._src.context import runtime  # noqa: PLC0415
+    from warp._src.context import runtime  # noqa: PLC0415
 
-      if not runtime.core.wp_cuda_configure_kernel_shared_memory(hooks.forward, nbytes):
+    dev = d.qacc.device
+    while True:
+      nbytes = pwarp * cn_fac[-3]
+      hooks = kernel.module.load(dev, block_dim=32 * pwarp).get_kernel_hooks(kernel)  # (the launch's block size)
+      if hooks.forward_smem_bytes == nbytes or runtime.core.wp_cuda_configure_kernel_shared_memory(hooks.forward, nbytes):
+        hooks.forward_smem_bytes = nbytes
+        break
+      if pwarp <= 1:
         raise RuntimeError(f"solver_cn: {nbytes} bytes of dynamic shared memory")
-      hooks.forward_smem_bytes = nbytes
+      # (the kernel's static shared memory leaves less: one warp fewer)
+      pwarp -= 1
+      cn_fac = (*cn_fac[:-4], pwarp, *cn_fac[-3:])
+      kernel = _solve_cn(*cn_fac)
     wp.launch_tiled(kernel, dim=dev.sm_count * _PW_BLOCKS, inputs=cn_args, block_dim=32 * pwarp)
     return
   wp.launch_tiled(kernel, dim=d.nworld, inputs=cn_args, block_dim=64 if _DUMMYW else 32)
