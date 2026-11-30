@@ -146,6 +146,7 @@ _SRC = r"""
 #define DUMMYW {DUMMYW}
 #define LSC {LSC}
 #define ELL {ELL}
+#define DIR {DIR}  // (records of rows as they are (solver_ce): no pyramid edges)
 #define S_CONE {S_CONE}
 #define CONVX {CONVX}
 #define PWARP {PWARP}
@@ -594,81 +595,146 @@ auto prefetch_records = [&]() {{
   __syncwarp();
 }}
 #endif
+#if DIR
+// a record of rows as they are: its quadratic rows' D on the diagonal (k0 C00, k2 C11, k4 C22)
+auto dir_block = [&](int c, float* k) {{
+  const float4 m = META(c);
+  const int r0 = (int)m.x, nr = (int)m.y;
+  for (int j = 0; j < 6; j++) k[j] = 0.f;
+  for (int j = 0; j < 3; j++)
+    if (j < nr && ZGET(r0 + j) == S_QUAD) k[2 * j] = DR(r0 + j);
+}};
+#endif
 #if ELL
-// elliptic cones (solver._eval_constraint, _cone_virtual_row, _eval_elliptic_shifted): a contact's record holds its
-// frame rows r0 (normal), r0 + 1, r0 + 2 (tangents), META (r0, rows, friction1, friction2); mu = friction1 impratio^-1/2
+// elliptic cones (solver._eval_constraint, _cone_virtual_row, _eval_elliptic_shifted): a contact's head record
+// holds its frame rows r0 (normal), r0 + 1, r0 + 2 (tangents), META (r0, 3, friction1, friction2); condim 4 / 6:
+// the rows past 3 in a continuation record (META (r0 + 3, n - 3, -2, head slot)) on the same support, HCONE of the
+// head (friction3..5, continuation slot or -1); mu = friction1 impratio^-1/2
 const float IMPR = opt_impratio_invsqrt.data[w % opt_impratio_invsqrt.shape[0]];
+#define HCONE(c) AT(const float4, hcone_in, w, c)
+#define ISCONE(c) (META(c).z >= 0.f && (int)META(c).y >= 3)
+#define ISCONT(c) (META(c).z == -2.f)
 auto sdiv = [](float a, float b) {{ return a / (b != 0.f ? b : MINVAL); }};
+// the cone's rows and their frictions (fr[i - 1]: row r0 + i)
+auto cone_of = [&](int c, int& r0, float* fr) {{
+  const float4 m = META(c), h = HCONE(c);
+  r0 = (int)m.x;
+  fr[0] = m.z; fr[1] = m.w; fr[2] = h.x; fr[3] = h.y; fr[4] = h.z;
+  return 3 + (h.w >= 0.f ? (int)META((int)h.w).y : 0);
+}};
 // a row's zone and force at the rows' current J qacc - aref
 auto ell_row = [&](int r, int c, float x, float D, float& f) {{
-  const float4 m = META(c);
-  const int r0 = (int)m.x;
-  if ((int)m.y < 3) {{ float ds, dd; const int z = piece(x, D, 0.f, 2, ds, dd); f = -ds; return z; }}
-  const float mu = m.z * IMPR;
-  const float u1 = JARR(r0 + 1) * m.z, u2 = JARR(r0 + 2) * m.w;
-  const float TT = u1 * u1 + u2 * u2;
+  if (ISCONT(c)) c = (int)META(c).w;
+  if (!ISCONE(c)) {{ float ds, dd; const int kr = kind(r); const int z = piece(x, D, FLR(r, kr), kr, ds, dd); f = -ds; return z; }}
+  int r0;
+  float fr[5];
+  const int n = cone_of(c, r0, fr);
+  const float mu = fr[0] * IMPR;
+  float TT = 0.f;
+  for (int i = 1; i < n; i++) {{ const float u = JARR(r0 + i) * fr[i - 1]; TT += u * u; }}
   const float N = JARR(r0) * mu, T = TT <= 0.f ? 0.f : sqrtf(TT);
   if (N >= mu * T || (T <= 0.f && N >= 0.f)) {{ f = 0.f; return S_SAT; }}
   if (mu * N + T <= 0.f || (T <= 0.f && N < 0.f)) {{ f = -D * x; return S_QUAD; }}
   const float fn = -sdiv(DR(r0), mu * mu * (1.f + mu * mu)) * (N - mu * T) * mu;
   if (r == r0) f = fn;
-  else {{ const float fr = r == r0 + 1 ? m.z : m.w; f = -sdiv(fn, T) * (JARR(r) * fr * fr); }}
+  else {{ const float fi = fr[r - r0 - 1]; f = -sdiv(fn, T) * (JARR(r) * fi * fi); }}
   return S_CONE;
 }};
-// the contact's Hessian block in its frame rows (symmetric 3 x 3: k0 C00, k1 C01, k2 C11, k3 C02, k4 C22, k5 C12)
-auto ell_block = [&](int c, float* k) {{
-  const float4 m = META(c);
-  const int r0 = (int)m.x;
-  for (int j = 0; j < 6; j++) k[j] = 0.f;
-  const int z = ZGET(r0);
-  if ((int)m.y < 3) {{ if (z == S_QUAD) k[0] = DR(r0); return; }}
-  if (z == S_QUAD) {{ k[0] = DR(r0); k[2] = DR(r0 + 1); k[4] = DR(r0 + 2); return; }}
-  if (z != S_CONE) return;
-  const float mu = m.z * IMPR, mu2 = mu * mu, x0 = JARR(r0);
-  const float fr[3] = {{0.f, m.z, m.w}};
-  float u[3] = {{0.f, JARR(r0 + 1) * m.z, JARR(r0 + 2) * m.w}};
-  const float dm = sdiv(DR(r0), mu2 * (1.f + mu2));
+// the cone's virtual Hessian rows (_cone_virtual_row): coefficients over its rows cf[slot][row], weights ws[slot]
+auto cone_vrows = [&](int n, float mu, float D0, float x0, const float* u, float tt, const float* fr, float* cf, float* ws) {{
+#pragma unroll
+  for (int sl = 0; sl < 6; sl++) {{
+    ws[sl] = 0.f;
+#pragma unroll
+    for (int j = 0; j < 6; j++) cf[sl * 6 + j] = 0.f;
+  }}
+  const float mu2 = mu * mu, dm = sdiv(D0, mu2 * (1.f + mu2));
   if (dm == 0.f) return;
-  const float tn = fmaxf(sqrtf(u[1] * u[1] + u[2] * u[2]), MINVAL), it = sdiv(1.f, tn);
-  u[1] *= it; u[2] *= it;
-  const float uu = u[1] * u[1] + u[2] * u[2];
+  const float t = fmaxf(sqrtf(tt), MINVAL), it = sdiv(1.f, t);
+  float uh[6], uu = 0.f;
+#pragma unroll
+  for (int j = 1; j < 6; j++) {{ uh[j] = u[j] * it; uu += uh[j] * uh[j]; }}
   const float sc = mu2 * (1.f - x0 * it);
+  cf[0 * 6 + 0] = mu;
+#pragma unroll
+  for (int j = 1; j < 6; j++) cf[0 * 6 + j] = j < n ? -mu * uh[j] * fr[j - 1] : 0.f;
+  ws[0] = dm;
+  // Householder reflector mapping e_1 to -+u/|u| (e_1 if u = 0)
   const float rr = sqrtf(uu);
-  float v[3] = {{0.f, rr > 0.f ? u[1] / rr : 1.f, rr > 0.f ? u[2] / rr : 0.f}};
+  float v[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+  if (rr > 0.f) {{
+#pragma unroll
+    for (int j = 1; j < 6; j++) v[j] = uh[j] / rr;
+  }} else v[1] = 1.f;
   v[1] += v[1] >= 0.f ? 1.f : -1.f;
-  const float vv = v[1] * v[1] + v[2] * v[2];
-  for (int sl = 0; sl < 3; sl++) {{
-    float cf[3], wt;
-    if (sl == 0) {{
-      cf[0] = mu; cf[1] = -mu * u[1] * fr[1]; cf[2] = -mu * u[2] * fr[2];
-      wt = dm;
-    }} else {{
-      const int col = sl == 2 ? 1 : 2;
-      wt = sl == 2 ? dm * sc * (1.f - uu) : dm * sc;
-      const float scl = -2.f * v[col] / vv;
-      cf[0] = 0.f;
-      cf[1] = (scl * v[1] + (col == 1 ? 1.f : 0.f)) * fr[1];
-      cf[2] = (scl * v[2] + (col == 2 ? 1.f : 0.f)) * fr[2];
+  float vv = 0.f;
+#pragma unroll
+  for (int j = 1; j < 6; j++) vv += v[j] * v[j];
+  const float ivv = -2.f / vv;
+#pragma unroll
+  for (int sl = 1; sl < 6; sl++) {{
+    if (sl < n) {{
+      const int col = sl == n - 1 ? 1 : sl + 1;
+      ws[sl] = sl == n - 1 ? dm * sc * (1.f - uu) : dm * sc;
+      float vc = 0.f;
+#pragma unroll
+      for (int j = 1; j < 6; j++) vc = j == col ? v[j] : vc;
+      const float scl = ivv * vc;
+#pragma unroll
+      for (int j = 1; j < 6; j++) cf[sl * 6 + j] = j < n ? (scl * v[j] + (j == col ? 1.f : 0.f)) * fr[j - 1] : 0.f;
     }}
-    k[0] += wt * cf[0] * cf[0]; k[1] += wt * cf[0] * cf[1]; k[2] += wt * cf[1] * cf[1];
-    k[3] += wt * cf[0] * cf[2]; k[4] += wt * cf[2] * cf[2]; k[5] += wt * cf[1] * cf[2];
   }}
 }};
-// the line search for a contact (its first row): cost(a) - cost(0), slope, curvature at a; zone at a in st
-auto ell_ls = [&](int c, float a, int& st) {{
-  const float4 m = META(c);
-  const int r0 = (int)m.x;
-  const float mu = m.z * IMPR;
+// the cone's Hessian state: u (tangents scaled), TT, and the zone of its normal row
+auto cone_u = [&](int r0, int n, const float* fr, float* u) {{
+  float tt = 0.f;
+  u[0] = 0.f;
+  for (int j = 1; j < 6; j++) {{ u[j] = j < n ? JARR(r0 + j) * fr[j - 1] : 0.f; tt += u[j] * u[j]; }}
+  return tt;
+}};
+// the record's Hessian block in its rows (symmetric 3 x 3: k0 C00, k1 C01, k2 C11, k3 C02, k4 C22, k5 C12); cones of
+// condim 4 / 6 in their cone zone: zero here, cone_hess adds them
+auto ell_block = [&](int c, float* k) {{
+  if (!ISCONE(c)) {{ dir_block(c, k); return; }}
+  for (int j = 0; j < 6; j++) k[j] = 0.f;
+  int r0;
+  float fr[5];
+  const int n = cone_of(c, r0, fr);
+  const int z = ZGET(r0);
+  if (z == S_QUAD) {{ k[0] = DR(r0); k[2] = DR(r0 + 1); k[4] = DR(r0 + 2); return; }}
+  if (z != S_CONE || n > 3) return;
+  const float mu = fr[0] * IMPR;
+  float u[6], cf[36], ws[6];
+  const float tt = cone_u(r0, n, fr, u);
+  cone_vrows(3, mu, DR(r0), JARR(r0), u, tt, fr, cf, ws);
+#pragma unroll
+  for (int sl = 0; sl < 3; sl++) {{
+    const float wt = ws[sl];
+    k[0] += wt * cf[sl * 6 + 0] * cf[sl * 6 + 0]; k[1] += wt * cf[sl * 6 + 0] * cf[sl * 6 + 1]; k[2] += wt * cf[sl * 6 + 1] * cf[sl * 6 + 1];
+    k[3] += wt * cf[sl * 6 + 0] * cf[sl * 6 + 2]; k[4] += wt * cf[sl * 6 + 2] * cf[sl * 6 + 2]; k[5] += wt * cf[sl * 6 + 1] * cf[sl * 6 + 2];
+  }}
+}};
+// the line search for a cone (its first row): its terms along the direction (ell_pre, once per search), then
+// cost(a) - cost(0), slope, curvature at a and the zone at a in st (ell_eval)
+struct EllC {{ float mu, q1, q2, u0, v0, upar, vn, ups, dm, T0, rr0, cost0; int st0; }};
+auto ell_pre = [&](int c, EllC& e) {{
+  int r0;
+  float fr[5];
+  const int n = cone_of(c, r0, fr);
+  const float mu = fr[0] * IMPR;
   float q0 = 0.f, q1 = 0.f, q2 = 0.f;
-  for (int j = 0; j < 3; j++) {{
+  for (int j = 0; j < n; j++) {{
     const float x = JARR(r0 + j), jv = JVR(r0 + j), D = DR(r0 + j);
     q0 += 0.5f * x * x * D; q1 += jv * D * x; q2 += 0.5f * jv * jv * D;
   }}
   const float u0 = JARR(r0) * mu, v0 = JVR(r0) * mu;
-  const float ua = JARR(r0 + 1) * m.z, va = JVR(r0 + 1) * m.z, ub = JARR(r0 + 2) * m.w, vb = JVR(r0 + 2) * m.w;
-  const float uu = ua * ua + ub * ub, uv = ua * va + ub * vb, vvv = va * va + vb * vb;
-  const float dt_ = ub * va - ua * vb;
-  const float det = dt_ * dt_;
+  float ut[5], vt[5], uu = 0.f, uv = 0.f, vvv = 0.f, det = 0.f;
+  for (int j = 1; j < n; j++) {{
+    const float uj = JARR(r0 + j) * fr[j - 1], vj = JVR(r0 + j) * fr[j - 1];
+    for (int k = 0; k < j - 1; k++) {{ const float djk = uj * vt[k] - ut[k] * vj; det += djk * djk; }}
+    ut[j - 1] = uj; vt[j - 1] = vj;
+    uu += uj * uj; uv += uj * vj; vvv += vj * vj;
+  }}
   float vn = 0.f, upar = 0.f, ups = uu;
   if (vvv > 0.f) {{ vn = sqrtf(vvv); upar = uv / vn; ups = det / vvv; }}
   const float dm = DR(r0) / (mu * mu * (1.f + mu * mu));
@@ -684,6 +750,13 @@ auto ell_ls = [&](int c, float a, int& st) {{
     else {{ rr0 = u0 - mu * T0; st0 = S_CONE; }}
   }}
   cost0 = st0 == S_QUAD ? q0 : (st0 == S_CONE ? 0.5f * dm * rr0 * rr0 : 0.f);
+  e.mu = mu; e.q1 = q1; e.q2 = q2; e.u0 = u0; e.v0 = v0; e.upar = upar; e.vn = vn; e.ups = ups; e.dm = dm;
+  e.T0 = T0; e.rr0 = rr0; e.cost0 = cost0; e.st0 = st0;
+}};
+auto ell_eval = [&](const EllC& e, float a, int& st) {{
+  const float mu = e.mu, q1 = e.q1, q2 = e.q2, u0 = e.u0, v0 = e.v0, upar = e.upar, vn = e.vn, ups = e.ups;
+  const float dm = e.dm, T0 = e.T0, rr0 = e.rr0, cost0 = e.cost0;
+  const int st0 = e.st0;
   // shifted (_eval_elliptic_shifted)
   const float N = u0 + a * v0, wpar = upar + a * vn, Tsqr = wpar * wpar + ups;
   auto quadr = [&]() {{
@@ -721,8 +794,67 @@ auto ell_ls = [&](int c, float a, int& st) {{
   st = S_SAT;
   return make_float3(-cost0, 0.f, 0.f);
 }};
-// an elliptic contact's first row / any of its rows (slot >= 0 with 3 rows)
-#define ELLC(r) (sMap[r] >= 0 && (int)META(sMap[r]).y >= 3)
+auto ell_ls = [&](int c, float a, int& st) {{
+  EllC e;
+  ell_pre(c, e);
+  return ell_eval(e, a, st);
+}};
+// cones of condim 4 / 6 in their cone zone: H += sum_s w_s v_s v_s' (v_s: virtual rows over the support), into sL
+// after the support groups; lane k holds the entries k of the cone's rows, then one column of pairs per step
+auto cone_hess = [&]() {{
+#if PROF
+  const long long tch0 = clock64();
+#endif
+  for (int c0 = 0; c0 < ncw; c0 += 32) {{
+    bool on = false;
+    if (c0 + lane < ncw) {{
+      const float4 m = META(c0 + lane);
+      on = m.z >= 0.f && (int)m.y >= 3 && HCONE(c0 + lane).w >= 0.f && ZGET((int)m.x) == S_CONE;
+    }}
+    for (unsigned bits = __ballot_sync(FULL, on); bits; bits &= bits - 1) {{
+      const int c = c0 + __ffs(bits) - 1;
+      int r0;
+      float fr[5];
+      const int n = cone_of(c, r0, fr);
+      const int cb = (int)HCONE(c).w;
+      const unsigned long long mk = MASK(c);
+      const int nsup = __popcll(mk);
+      for (int dd = lane; dd < NV; dd += 32)
+        if ((mk >> dd) & 1ull) sGd[__popcll(mk & ((1ull << dd) - 1ull))] = (unsigned char)dd;
+      const float* JA = HJ + 3 * c * HK;
+      const float* JB = HJ + 3 * cb * HK;
+      float jk[6];
+#pragma unroll
+      for (int i = 0; i < 6; i++)
+        jk[i] = (lane < nsup && i < n) ? (i < 3 ? JA[i * HK + lane] : JB[(i - 3) * HK + lane]) : 0.f;
+      const float mu = fr[0] * IMPR;
+      float u[6], cf[36], vk[6], ws[6];
+      const float tt = cone_u(r0, n, fr, u);
+      cone_vrows(n, mu, DR(r0), JARR(r0), u, tt, fr, cf, ws);
+#pragma unroll
+      for (int sl = 0; sl < 6; sl++) {{
+        vk[sl] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 6; i++) vk[sl] += cf[sl * 6 + i] * jk[i];
+      }}
+      __syncwarp();
+      for (int b = 0; b < nsup; b++) {{
+        float h = 0.f;
+#pragma unroll
+        for (int sl = 0; sl < 6; sl++) h += ws[sl] * vk[sl] * __shfl_sync(FULL, vk[sl], b);
+        if (lane >= b && lane < nsup) sL[TRI(sGd[lane], sGd[b])] += h;
+      }}
+      __syncwarp();
+    }}
+  }}
+#if PROF
+  if (lane == 0 && prof_out.shape[1] > 29) prof_out.data[(size_t)w * prof_out.shape[1] + 28] += clock64() - tch0;
+#endif
+}};
+// a cone's row (head or continuation record)
+#define ELLC(r) (sMap[r] >= 0 && (ISCONE(sMap[r]) || ISCONT(sMap[r])))
+// a cone's first row (its line search term)
+#define ELLH(r) (ISCONE(sMap[r]) && (int)META(sMap[r]).x == (r))
 #endif
 // rows: contact rows by their record's slot, the others must have one Jacobian entry
 int bad = nefc > NR || ncw > hncs;
@@ -753,6 +885,14 @@ if (!bad) {{
 #endif
   for (int t = 0; t < RT; t++) {{  // (unrolled: the load chains of a lane's rows in flight together)
     int r = lane + 32 * t;
+#if DIR  // (solver_ce: the rows without a record, coded by its kernel: one +-1 entry, or 1: the fallback)
+    if (r < nefc && sMap[r] < 0) {{
+      const int code = AT(const int, rowcode_in, w, r);
+      if (code >= 0) bad = 1;
+      else sMap[r] = (signed char)code;
+    }}
+    continue;
+#endif
     if (r < nefc && sMap[r] < 0) {{
       if (Jnnz[r] != 1) bad = 1;
       else {{
@@ -924,8 +1064,8 @@ unsigned dlr[HK / 4];
   }}
 }}
 #endif
-// a contact's rows from its record's frame rows (normal, tangents): pyramid edges n +- mu t, or (ELL) the frame rows
-#if ELL
+// a contact's rows from its record's frame rows (normal, tangents): pyramid edges n +- mu t, or (DIR) the rows
+#if DIR
 #define JV_OUT(m, un, u1, u2) do {{ const int _r0 = (int)(m).x, _nr = (int)(m).y; JVW(_r0, un); if (_nr > 1) {{ JVW(_r0 + 1, u1); JVW(_r0 + 2, u2); }} }} while (0)
 #else
 #define JV_OUT(m, un, u1, u2) do {{ const int _r0 = (int)(m).x, _nr = (int)(m).y; const float _u1 = (u1) * (m).z, _u2 = (u2) * (m).w; \
@@ -1381,7 +1521,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       float4 m = META(hc);
       int r0 = (int)m.x, nr = (int)m.y;
       float f0 = JVR(r0), f1 = nr > 1 ? JVR(r0 + 1) : 0.f, f2 = nr > 2 ? JVR(r0 + 2) : 0.f, f3 = nr > 3 ? JVR(r0 + 3) : 0.f;
-#if ELL
+#if DIR
       g0 = f0;
       g1 = f1;
       g2 = f2;
@@ -1496,13 +1636,13 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       nq += __popc(qb[t]);
     }}
     if (nq > KCAP) refactor = 1;
-#if ELL  // (cone blocks move with every step, and contact rows change as frame blocks: refactor)
+#if ELL  // (cone blocks move with every step, and their rows change as frame blocks: refactor)
     {{
       int cch = 0;
 #pragma unroll
       for (int t = 0; t < RT; t++) {{
         const int r = lane + 32 * t;
-        if (((df >> t) & 1u) && sMap[r] >= 0) cch = 1;
+        if (((df >> t) & 1u) && r < nefc && ELLC(r)) cch = 1;
       }}
       if (__any_sync(FULL, cch) || ncone || fcone) refactor = 1;
     }}
@@ -1542,19 +1682,25 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
             const float4 m = META(mp);
             const unsigned long long mk = MASK(mp);
             const int q = r - (int)m.x;
-            float a1 = 0.f, a2 = 0.f;
+            float a0 = 1.f, a1 = 0.f, a2 = 0.f;
+#if DIR
+            a0 = q == 0 ? 1.f : 0.f;
+            a1 = q == 1 ? 1.f : 0.f;
+            a2 = q == 2 ? 1.f : 0.f;
+#else
             if ((int)m.y > 1) {{
               if (q < 2) a1 = (q & 1) ? -m.z : m.z;
               else a2 = (q & 1) ? -m.w : m.w;
             }}
+#endif
             const float* J = HJ + 3 * mp * HK;
             if (i0 < NV && ((mk >> i0) & 1ull)) {{
               const int pp = __popcll(mk & ((1ull << i0) - 1ull));
-              cx0[j] = sd * (J[pp] + a1 * J[HK + pp] + a2 * J[2 * HK + pp]);
+              cx0[j] = sd * (a0 * J[pp] + a1 * J[HK + pp] + a2 * J[2 * HK + pp]);
             }}
             if (i1 < NV && ((mk >> i1) & 1ull)) {{
               const int pp = __popcll(mk & ((1ull << i1) - 1ull));
-              cx1[j] = sd * (J[pp] + a1 * J[HK + pp] + a2 * J[2 * HK + pp]);
+              cx1[j] = sd * (a0 * J[pp] + a1 * J[HK + pp] + a2 * J[2 * HK + pp]);
             }}
           }}
         }}
@@ -1835,19 +1981,25 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
             const float4 m = META(mp);
             const unsigned long long mk = MASK(mp);
             const int q = r - (int)m.x;
-            float a1 = 0.f, a2 = 0.f;
+            float a0 = 1.f, a1 = 0.f, a2 = 0.f;
+#if DIR
+            a0 = q == 0 ? 1.f : 0.f;
+            a1 = q == 1 ? 1.f : 0.f;
+            a2 = q == 2 ? 1.f : 0.f;
+#else
             if ((int)m.y > 1) {{
               if (q < 2) a1 = (q & 1) ? -m.z : m.z;
               else a2 = (q & 1) ? -m.w : m.w;
             }}
+#endif
             const float* J = HJ + 3 * mp * HK;
             if (i0 < NV && ((mk >> i0) & 1ull)) {{
               const int p = __popcll(mk & ((1ull << i0) - 1ull));
-              u0[j] = sd * (J[p] + a1 * J[HK + p] + a2 * J[2 * HK + p]);
+              u0[j] = sd * (a0 * J[p] + a1 * J[HK + p] + a2 * J[2 * HK + p]);
             }}
             if (i1 < NV && ((mk >> i1) & 1ull)) {{
               const int p = __popcll(mk & ((1ull << i1) - 1ull));
-              u1[j] = sd * (J[p] + a1 * J[HK + p] + a2 * J[2 * HK + p]);
+              u1[j] = sd * (a0 * J[p] + a1 * J[HK + p] + a2 * J[2 * HK + p]);
             }}
           }}
         }}
@@ -1917,16 +2069,20 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     for (int hc0 = 0; hc0 < ncw; hc0 += 32) {{
       int hc = hc0 + lane;
       float k0 = 0.f, k1 = 0.f, k2 = 0.f, k3 = 0.f, k4 = 0.f;
-#if ELL
+#if DIR
       float k5 = 0.f;
 #else
       const float k5 = 0.f;
 #endif
       unsigned long long hm = 0ull;
-#if ELL
+#if DIR
       if (hc < ncw) {{
         float kk[6];
+#if ELL
         ell_block(hc, kk);
+#else
+        dir_block(hc, kk);
+#endif
         k0 = kk[0]; k1 = kk[1]; k2 = kk[2]; k3 = kk[3]; k4 = kk[4]; k5 = kk[5];
         hm = MASK(hc);
       }}
@@ -1948,7 +2104,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
         hm = MASK(hc);
       }}
       SUBMARK(14);
-      bool hact = k0 != 0.f;
+      bool hact = k0 != 0.f || (DIR && (k2 != 0.f || k4 != 0.f));  // (DIR: any of the rows)
       unsigned grp = __match_any_sync(FULL, hact ? hm : ~0ull - (unsigned long long)lane);
       for (unsigned lead = __ballot_sync(FULL, hact && __ffs(grp) - 1 == lane); lead; lead &= lead - 1) {{
         int hgl = __ffs(lead) - 1;
@@ -2094,6 +2250,9 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
         __syncwarp();
       }}
     }}
+#if ELL
+    cone_hess();
+#endif
     SUBMARK(15);
     MARK(2);
 #if XINV
@@ -2511,6 +2670,22 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     }}
   }}
   const float qa1 = wsum(lg1), qa2 = wsum(lg2);
+#if ELL  // (the lane's cone rows as bits, and its first cone's terms along p: the searches' evaluations reuse them)
+  unsigned ellm = 0u, ellh = 0u;
+  int tc = -1;
+  EllC ec;
+#pragma unroll
+  for (int t = 0; t < RT; t++) {{
+    const int r = lane + 32 * t;
+    if (r < nefc && ELLC(r)) {{
+      ellm |= 1u << t;
+      if (ELLH(r)) {{
+        ellh |= 1u << t;
+        if (tc < 0) {{ tc = t; ell_pre(sMap[r], ec); }}
+      }}
+    }}
+  }}
+#endif
   MARK(5);
   if (PREF & 4) prefetch_records();  // (for the next iteration's J' f, during the line search)
   // exact line search: 1-D Newton with bisection fallback on the bracket, stopping when a Newton step
@@ -2560,10 +2735,10 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     for (int t = 0; t < RT; t++) {{
       int r = lane + 32 * t;
 #if ELL
-      if (r < nefc && ELLC(r)) {{  // (a contact's cost on its first row; not piecewise quadratic in the cone zone)
-        if ((int)META(sMap[r]).x == r) {{
+      if ((ellm >> t) & 1u) {{  // (a cone's cost on its first row; not piecewise quadratic in the cone zone)
+        if ((ellh >> t) & 1u) {{
           int st;
-          const float3 e = ell_ls(sMap[r], alpha_ls, st);
+          const float3 e = t == tc ? ell_eval(ec, alpha_ls, st) : ell_ls(sMap[r], alpha_ls, st);
           z |= st << (3 * t);
           curved |= st == S_CONE;
           fd += e.y;
@@ -2627,6 +2802,9 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     zprev = z;
     alpha_ls = nx;
   }}
+#if PROF
+  if (lane == 0 && prof_out.shape[1] > 30) prof_out.data[(size_t)w * prof_out.shape[1] + 30] += nev;
+#endif
   MARK(6);
   float dc = 0.f;
 #if LSC & 4  // (one pass after the line search: the cost change, and the zones and forces at the new point)
@@ -2641,10 +2819,10 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
   for (int t = 0; t < RT; t++) {{
     int r = lane + 32 * t;
 #if ELL
-    if (r < nefc && ELLC(r)) {{
-      if ((int)META(sMap[r]).x == r) {{
+    if ((ellm >> t) & 1u) {{
+      if ((ellh >> t) & 1u) {{
         int st;
-        dc += ell_ls(sMap[r], alpha_ls, st).x;
+        dc += (t == tc ? ell_eval(ec, alpha_ls, st) : ell_ls(sMap[r], alpha_ls, st)).x;
       }}
       continue;
     }}
@@ -2947,12 +3125,13 @@ def _solve_cn(
   pwarp: int = 0,
   pw_stride: int = 0,
   nrs: int = 0,
-  ell: bool = False,
+  ell: int = 0,
   layout: tuple = (),
 ):
   """tail: bit 0 the implicitfast tail with actuation, bit 1 with dampers (2: neither), 0: none.
 
-  ell: elliptic cones (solver_ce): records of frame rows; no contact rows, geometry or warmstart J q variants."""
+  ell (solver_ce): records of rows as they are (1), and elliptic cones (2); no contact rows, geometry or warmstart
+  J q variants."""
   assert not (ell and (crows or jtf2 or qj0 or tail)), "solver_cn ELL: frame-row records only"
 
   npair = hk * (hk + 1) // 2
@@ -3043,9 +3222,10 @@ def _solve_cn(
     MV3=int(os.environ.get("MJW_CN_MV3", "7")),  # (1: full unroll, k > 1: unroll k)
     ROT=int(os.environ.get("MJW_CN_ROT", "0") == "1" and not qj0 and not ell),  # (+0.5%)
     DUMMYW=int(_DUMMYW),
-    LSC=0 if ell else int(os.environ.get("MJW_CN_LSC", "1")),
-    CONVX=int(os.environ.get("MJW_CN_CONVX", "1") == "1" and os.environ.get("MJW_CN_LSC", "1") != "0" and not ell),
-    ELL=int(ell),
+    LSC=0 if ell == 2 else int(os.environ.get("MJW_CN_LSC", "1")),
+    CONVX=int(os.environ.get("MJW_CN_CONVX", "1") == "1" and os.environ.get("MJW_CN_LSC", "1") != "0" and ell != 2),
+    ELL=int(ell == 2),
+    DIR=int(ell >= 1),
     S_CONE=int(types.ConstraintState.CONE.value),  # (bit 0: start at alpha 1, bit 1: carry the zones: +2-4%)
     PWARP=pwarp,
     NRS=nrs if nrs else nr,
@@ -3162,6 +3342,8 @@ def _solve_cn(
     body_invweight0: wp.array2d[wp.vec2],
     opt_timestep: wp.array[float],
     opt_impratio_invsqrt: wp.array[float],
+    rowcode_in: wp.array2d[int],
+    hcone_in: wp.array2d[wp.vec4],
     disableflags: int,
     qvel_in: wp.array2d[float],
     subtree_com_in: wp.array2d[wp.vec3],
@@ -3271,6 +3453,8 @@ def _solve_cn(
     body_invweight0: wp.array2d[wp.vec2],
     opt_timestep: wp.array[float],
     opt_impratio_invsqrt: wp.array[float],
+    rowcode_in: wp.array2d[int],
+    hcone_in: wp.array2d[wp.vec4],
     disableflags: int,
     qvel_in: wp.array2d[float],
     subtree_com_in: wp.array2d[wp.vec3],
@@ -3374,6 +3558,8 @@ def _solve_cn(
       body_invweight0,
       opt_timestep,
       opt_impratio_invsqrt,
+      rowcode_in,
+      hcone_in,
       disableflags,
       qvel_in,
       subtree_com_in,
@@ -3481,7 +3667,9 @@ def launch(
   order,
   prof=None,
   pre=False,
-  ell=False,
+  ell=0,
+  rowcode=None,
+  hcone=None,
 ):
   from mujoco_warp._src import constraint  # noqa: PLC0415
 
@@ -3596,6 +3784,8 @@ def launch(
     m.body_invweight0,
     m.opt.timestep,
     m.opt.impratio_invsqrt,
+    rowcode,
+    hcone,
     int(m.opt.disableflags),
     d.qvel,
     d.subtree_com,

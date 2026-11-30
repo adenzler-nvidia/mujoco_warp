@@ -4916,7 +4916,9 @@ def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
     return False, False
   from mujoco_warp._src import solver_cb  # noqa: PLC0415
 
-  if solver_cb.preferred(m, d):  # (its solve reads the generic contact rows)
+  from mujoco_warp._src import solver_ce  # noqa: PLC0415
+
+  if solver_cb.preferred(m, d) or solver_ce.preferred(m, d):  # (their solves read the generic contact rows)
     return False, False
   if m.opt.cone != types.ConeType.PYRAMIDAL or info[1] > 3 or m.nv > 64:
     return False, False
@@ -4936,6 +4938,7 @@ def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
 
 
 _CONTACT_K = {}  # id(m.body_tree): (largest contact Jacobian support, largest condim), from put_model
+_ROW_K = {}  # id(m.body_tree): largest support of the other multi-entry rows (solver_ce), from put_model
 _COMPACT_BUF = {}  # id(d.contact.dist): (cJ, cmask)
 
 

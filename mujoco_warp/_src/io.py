@@ -1098,6 +1098,44 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   maxcondim = max([int(mjm.geom_condim.max()) if mjm.ngeom else 1] + ([int(mjm.pair_dim.max())] if mjm.npair else []))
   _constraint._CONTACT_K[id(m.body_tree)] = (max(kmax, 1), maxcondim)
 
+  # the largest Jacobian support of the other rows with more than one entry (solver_ce records): equality, tendon
+  # limits and friction, ball limits (upper bounds: the chains' union)
+  def _jdofs(j):
+    n = {int(mujoco.mjtJoint.mjJNT_FREE): 6, int(mujoco.mjtJoint.mjJNT_BALL): 3}.get(int(mjm.jnt_type[j]), 1)
+    return set(range(int(mjm.jnt_dofadr[j]), int(mjm.jnt_dofadr[j]) + n))
+
+  def _tsupp(t):
+    out = set()
+    for k in range(mjm.tendon_adr[t], mjm.tendon_adr[t] + mjm.tendon_num[t]):
+      wt, oid = int(mjm.wrap_type[k]), int(mjm.wrap_objid[k])
+      if wt == mujoco.mjtWrap.mjWRAP_JOINT:
+        out |= _jdofs(oid)
+      elif wt == mujoco.mjtWrap.mjWRAP_SITE:
+        out |= set(_chain(mjm.site_bodyid[oid]))
+      elif wt in (mujoco.mjtWrap.mjWRAP_SPHERE, mujoco.mjtWrap.mjWRAP_CYLINDER):
+        out |= set(_chain(mjm.geom_bodyid[oid]))
+    return out
+
+  krow = 0
+  for i in range(mjm.neq):
+    et, o1, o2 = int(mjm.eq_type[i]), int(mjm.eq_obj1id[i]), int(mjm.eq_obj2id[i])
+    if et in (mujoco.mjtEq.mjEQ_CONNECT, mujoco.mjtEq.mjEQ_WELD):
+      if int(mjm.eq_objtype[i]) == mujoco.mjtObj.mjOBJ_SITE:
+        o1, o2 = int(mjm.site_bodyid[o1]), int(mjm.site_bodyid[o2])
+      krow = max(krow, len(set(_chain(o1)) | set(_chain(o2))))
+    elif et == mujoco.mjtEq.mjEQ_JOINT:
+      krow = max(krow, len(_jdofs(o1) | (_jdofs(o2) if o2 >= 0 else set())))
+    elif et == mujoco.mjtEq.mjEQ_TENDON:
+      krow = max(krow, len(_tsupp(o1) | (_tsupp(o2) if o2 >= 0 else set())))
+    else:
+      krow = mjm.nv
+  for t in range(mjm.ntendon):
+    if mjm.tendon_limited[t] or mjm.tendon_frictionloss[t]:
+      krow = max(krow, len(_tsupp(t)))
+  if np.any((mjm.jnt_type == mujoco.mjtJoint.mjJNT_BALL) & (mjm.jnt_limited != 0)):
+    krow = max(krow, 3)
+  _constraint._ROW_K[id(m.body_tree)] = min(krow, mjm.nv)
+
   # Subtree sizes include the body itself; parents precede their descendants.
   m.body_subtreenum = np.ones(mjm.nbody, dtype=int)
   for i in reversed(range(1, mjm.nbody)):

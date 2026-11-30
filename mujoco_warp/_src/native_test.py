@@ -267,6 +267,65 @@ class NativeTest(parameterized.TestCase):
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(out[1][1], out[0][1])
 
+  @parameterized.parameters(
+    ("pyramidal", "sparse", (3, 4, 6)),
+    ("pyramidal", "dense", (1, 3)),
+    ("elliptic", "sparse", (3, 4, 6)),
+    ("elliptic", "dense", (3, 6)),
+  )
+  def test_native_solve_rows(self, cone, jacobian, condims):
+    """Equality, tendon, ball-limit and friction rows and condim 1-6 contacts in the native solve: the generic qacc."""
+    from mujoco_warp._src import solver_ce  # noqa: PLC0415
+
+    boxes = "".join(
+      f'<body pos="{0.3 * i} {0.02 * i} {0.099 + 0.2 * (i % 2)}"><freejoint/>'
+      f'<geom type="box" size=".1 .1 .1" condim="{condims[i % len(condims)]}" friction="1 .02 .01"/></body>'
+      for i in range(5)
+    )
+    cap = 'type="capsule" size=".03" fromto="0 0 0 .2 0 0"'
+    mjm = mujoco.MjModel.from_xml_string(f"""<mujoco><option cone="{cone}" impratio="2" jacobian="{jacobian}"/>
+      <worldbody><geom type="plane" size="5 5 .1"/>{boxes}
+        <body name="a" pos="0 -1 .5"><joint type="ball" range="0 20" limited="true"/><geom {cap}/>
+          <body name="b" pos=".2 0 0"><joint name="j1" axis="0 1 0" range="-10 10" frictionloss=".2"/><geom {cap}/>
+            <body name="c" pos=".2 0 0"><joint name="j2" axis="0 1 0"/><geom {cap}/></body></body></body>
+        <body name="e" pos="1 -1 .5"><joint name="j3" axis="0 1 0"/><joint name="j4" axis="1 0 0"/><geom type="sphere" size=".05"/>
+          <body name="f" pos=".2 0 0"><joint axis="0 1 0"/><geom type="sphere" size=".05"/></body></body>
+      </worldbody>
+      <tendon><fixed limited="true" range="-.1 .1" frictionloss=".1"><joint joint="j1" coef="1"/><joint joint="j2" coef="-.5"/></fixed></tendon>
+      <equality><connect body1="c" body2="e" anchor=".2 0 0"/><joint joint1="j4" joint2="j3" polycoef="0 .5 0 0 0"/><weld body1="f" body2="b"/></equality>
+    </mujoco>""")
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=8, nconmax=64, njmax=128)
+    rng = np.random.default_rng(0)
+    d.qvel.assign(rng.normal(scale=0.3, size=(8, mjm.nv)).astype(np.float32))
+    if not solver_ce.preferred(m, d):
+      self.skipTest("native solve off")
+    on = solver_ce._ON
+    out = []
+    try:
+      solver_ce._ON = False
+      for _ in range(20):
+        mjw.step(m, d)
+      qvel = d.qvel.numpy()
+      qvel[:, :30] += rng.normal(scale=1.0, size=(8, 30))  # (the boxes slide: cone zones)
+      d.qvel.assign(qvel)
+      state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
+      for ce in (False, True):
+        solver_ce._ON = ce
+        for k, v in state.items():
+          getattr(d, k).assign(v)
+        mjw.forward(m, d)
+        out.append((d.qacc.numpy().copy(), d.solver_niter.numpy().copy()))
+      fallback = solver_ce._BUF[id(d.qacc)][5].numpy()
+    finally:
+      solver_ce._ON = on
+    self.assertEqual(fallback.sum(), 0)
+    self.assertGreater(d.ne.numpy().min(), 0)
+    np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
+    np.testing.assert_array_equal(out[1][1], out[0][1])
+
   @parameterized.parameters(("pyramidal", 8), ("elliptic", 8), ("pyramidal", 4))
   def test_blown_up_world_stops(self, cone, nbox):
     """A world whose state blew up (non-finite line search) stops at once instead of iterating to the limit."""

@@ -5498,7 +5498,7 @@ def solve(m: types.Model, d: types.Data):
       island.compute_island_mapping(m, d)
     return
 
-  if _FUSED and solver_ce.supported(m, d):
+  if _FUSED and solver_ce.preferred(m, d):
     solver_ce.solve(m, d)
   elif _FUSED and solver_cb.preferred(m, d):
     solver_cb.solve(m, d)
