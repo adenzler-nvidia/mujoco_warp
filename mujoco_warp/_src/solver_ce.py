@@ -36,6 +36,10 @@ _T_CF = int(types.ConstraintType.CONTACT_FRICTIONLESS)
 _T_CE = int(types.ConstraintType.CONTACT_ELLIPTIC)
 
 
+@wp.func_native("return __popcll(x);")
+def _popc(x: wp.uint64) -> int: ...
+
+
 @cache_kernel
 def _rows_kernel(sparse: bool):
   @wp.kernel(module="unique", enable_backward=False)
@@ -126,11 +130,7 @@ def _rows_kernel(sparse: bool):
         for k in range(efc_J_in.shape[2]):
           if efc_J_in[w, r + i, k] != 0.0:
             mask = mask | (wp.uint64(1) << wp.uint64(k))
-    nsup = int(0)
-    rest = mask
-    while rest != wp.uint64(0):
-      rest = rest & (rest - wp.uint64(1))
-      nsup += 1
+    nsup = _popc(mask)
     if nsup > hk:
       wp.atomic_add(hcount_out, w, ncs + 1)
       return
@@ -138,8 +138,12 @@ def _rows_kernel(sparse: bool):
     c = wp.atomic_add(hcount_out, w, nslot)
     if c + nslot > ncs:
       return
-    for i in range(3 * hk * nslot):
-      hJ_out[w, c * 3 * hk + i] = 0.0
+    # zeros past the rows' entries up to the quads the solve reads (and the one past them its unconditional
+    # gather may index)
+    nz = wp.min(hk, (nsup + 4) // 4 * 4)
+    for i in range(3 * nslot):
+      for k in range(nz):
+        hJ_out[w, c * 3 * hk + i * hk + k] = 0.0
     for i in range(ntot):
       base = c * 3 * hk  # (rows past 3: the next slot's)
       if wp.static(sparse):
@@ -148,12 +152,7 @@ def _rows_kernel(sparse: bool):
           v = efc_J_in[w, 0, adr + q]
           if v != 0.0:
             col = wp.uint64(efc_J_colind_in[w, 0, adr + q])
-            below = mask & ((wp.uint64(1) << col) - wp.uint64(1))
-            pos = int(0)
-            while below != wp.uint64(0):
-              below = below & (below - wp.uint64(1))
-              pos += 1
-            hJ_out[w, base + i * hk + pos] = v
+            hJ_out[w, base + i * hk + _popc(mask & ((wp.uint64(1) << col) - wp.uint64(1)))] = v
       else:
         pos = int(0)
         for k in range(efc_J_in.shape[2]):
