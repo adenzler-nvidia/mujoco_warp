@@ -306,7 +306,10 @@ class NativeTest(parameterized.TestCase):
     d = mjw.put_data(mjm, mjd, nworld=8, nconmax=96, njmax=128)
     rng = np.random.default_rng(0)
     d.qvel.assign(rng.normal(scale=0.3, size=(8, mjm.nv)).astype(np.float32))
+    ell_nv = solver_ce._ELL_NV_MAX
+    solver_ce._ELL_NV_MAX = 64  # (the native solve's elliptic path past 40 dofs too)
     if not solver_ce.preferred(m, d):
+      solver_ce._ELL_NV_MAX = ell_nv
       self.skipTest("native solve off")
     on = solver_ce._ON
     out = []
@@ -326,7 +329,7 @@ class NativeTest(parameterized.TestCase):
         out.append((d.qacc.numpy().copy(), d.solver_niter.numpy().copy()))
       fallback = solver_ce._BUF[id(d.qacc)][5].numpy()
     finally:
-      solver_ce._ON = on
+      solver_ce._ON, solver_ce._ELL_NV_MAX = on, ell_nv
     self.assertEqual(fallback.sum(), 0)
     self.assertGreater(d.ne.numpy().min(), 0)
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)

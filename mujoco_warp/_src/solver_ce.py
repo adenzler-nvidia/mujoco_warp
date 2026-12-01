@@ -31,6 +31,7 @@ from mujoco_warp._src.warp_util import taped
 _ON = os.environ.get("MJW_CE", "1") == "1"
 NCS = 64  # record slots per world (solver_cn: a 7-bit count)
 NV_MAX = int(os.environ.get("MJW_CE_NV_MAX", "64"))  # (solver_cn: two dofs per lane, 64-bit supports)
+_ELL_NV_MAX = int(os.environ.get("MJW_CE_ELL_NV_MAX", "40"))  # (elliptic models past this: solver_cb)
 _RUN = 12  # longest run of one object's rows (pyramidal condim 6: 10)
 
 _T_CF = int(types.ConstraintType.CONTACT_FRICTIONLESS)
@@ -376,7 +377,11 @@ def preferred(m: types.Model, d: types.Data) -> bool:
   if not supported(m, d):
     return False
   if m.opt.cone == types.ConeType.ELLIPTIC:
-    return True
+    # (past 40 dofs, cones refactoring every iteration, solver_cb's multi-warp factor is faster on
+    # Blackwell: two_humanoids elliptic (54 dofs) 3.86M steps/s there vs 3.36M here; +10% on L40S)
+    from mujoco_warp._src import solver_cb  # noqa: PLC0415
+
+    return m.nv <= _ELL_NV_MAX or not solver_cb.supported(m, d)
   from mujoco_warp._src import constraint  # noqa: PLC0415
   from mujoco_warp._src import solver_c  # noqa: PLC0415
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
