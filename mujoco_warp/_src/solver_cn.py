@@ -105,6 +105,7 @@ _SRC = r"""
 #define NT {NT}
 #define NT1 {NT1}
 #define NTB1 {NTB1}
+#define TROW {TROW}
 #define HV {HV}
 #define HS {HS}
 #define NTRI {NTRI}
@@ -146,7 +147,12 @@ _SRC = r"""
 #define DUMMYW {DUMMYW}
 #define LSC {LSC}
 #define ELL {ELL}
-#define DIR {DIR}  // (records of rows as they are (solver_ce): no pyramid edges)
+#define DIR {DIR}  // (records of rows as they are (solver_ce), and without ELL pyramids: frictions z >= 0)
+#if DIR
+#define PYR(m) (!ELL && (m).z >= 0.f)
+#else
+#define PYR(m) true
+#endif
 #define S_CONE {S_CONE}
 #define CONVX {CONVX}
 #define PWARP {PWARP}
@@ -601,6 +607,15 @@ auto dir_block = [&](int c, float* k) {{
   const float4 m = META(c);
   const int r0 = (int)m.x, nr = (int)m.y;
   for (int j = 0; j < 6; j++) k[j] = 0.f;
+  if (PYR(m)) {{  // (pyramid edges n +- mu t)
+    const float d0 = ZGET(r0) == S_QUAD ? DR(r0) : 0.f;
+    const float d1 = nr > 1 && ZGET(r0 + 1) == S_QUAD ? DR(r0 + 1) : 0.f;
+    const float d2 = nr > 2 && ZGET(r0 + 2) == S_QUAD ? DR(r0 + 2) : 0.f;
+    const float d3 = nr > 3 && ZGET(r0 + 3) == S_QUAD ? DR(r0 + 3) : 0.f;
+    k[0] = d0 + d1 + d2 + d3; k[1] = m.z * (d0 - d1); k[2] = m.z * m.z * (d0 + d1);
+    k[3] = m.w * (d2 - d3); k[4] = m.w * m.w * (d2 + d3);
+    return;
+  }}
   for (int j = 0; j < 3; j++)
     if (j < nr && ZGET(r0 + j) == S_QUAD) k[2 * j] = DR(r0 + j);
 }};
@@ -1065,11 +1080,13 @@ unsigned dlr[HK / 4];
 }}
 #endif
 // a contact's rows from its record's frame rows (normal, tangents): pyramid edges n +- mu t, or (DIR) the rows
-#if DIR
-#define JV_OUT(m, un, u1, u2) do {{ const int _r0 = (int)(m).x, _nr = (int)(m).y; JVW(_r0, un); if (_nr > 1) JVW(_r0 + 1, u1); if (_nr > 2) JVW(_r0 + 2, u2); }} while (0)
-#else
-#define JV_OUT(m, un, u1, u2) do {{ const int _r0 = (int)(m).x, _nr = (int)(m).y; const float _u1 = (u1) * (m).z, _u2 = (u2) * (m).w; \
+#define JV_PYR(m, un, u1, u2) do {{ const int _r0 = (int)(m).x, _nr = (int)(m).y; const float _u1 = (u1) * (m).z, _u2 = (u2) * (m).w; \
   JVW(_r0, (un) + _u1); if (_nr > 1) JVW(_r0 + 1, (un) - _u1); if (_nr > 2) JVW(_r0 + 2, (un) + _u2); if (_nr > 3) JVW(_r0 + 3, (un) - _u2); }} while (0)
+#if DIR
+#define JV_OUT(m, un, u1, u2) do {{ if (PYR(m)) JV_PYR(m, un, u1, u2); else {{ \
+  const int _r0 = (int)(m).x, _nr = (int)(m).y; JVW(_r0, un); if (_nr > 1) JVW(_r0 + 1, u1); if (_nr > 2) JVW(_r0 + 2, u2); }} }} while (0)
+#else
+#define JV_OUT(m, un, u1, u2) JV_PYR(m, un, u1, u2)
 #endif
 auto rows_jv = [&](int off) {{  // J v for every row into sJv
 #if JVG  // 8 lanes per contact over its support entries (coalesced record loads), sums by shuffles in the group
@@ -1521,15 +1538,15 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       float4 m = META(hc);
       int r0 = (int)m.x, nr = (int)m.y;
       float f0 = JVR(r0), f1 = nr > 1 ? JVR(r0 + 1) : 0.f, f2 = nr > 2 ? JVR(r0 + 2) : 0.f, f3 = nr > 3 ? JVR(r0 + 3) : 0.f;
-#if DIR
-      g0 = f0;
-      g1 = f1;
-      g2 = f2;
-#else
-      g0 = f0 + f1 + f2 + f3;
-      g1 = m.z * (f0 - f1);
-      g2 = m.w * (f2 - f3);
-#endif
+      if (PYR(m)) {{
+        g0 = f0 + f1 + f2 + f3;
+        g1 = m.z * (f0 - f1);
+        g2 = m.w * (f2 - f3);
+      }} else {{
+        g0 = f0;
+        g1 = f1;
+        g2 = f2;
+      }}
       unsigned long long hm = MASK(hc);
       glo = (unsigned)hm;
       ghi = (unsigned)(hm >> 32);
@@ -1683,16 +1700,14 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
             const unsigned long long mk = MASK(mp);
             const int q = r - (int)m.x;
             float a0 = 1.f, a1 = 0.f, a2 = 0.f;
-#if DIR
-            a0 = q == 0 ? 1.f : 0.f;
-            a1 = q == 1 ? 1.f : 0.f;
-            a2 = q == 2 ? 1.f : 0.f;
-#else
-            if ((int)m.y > 1) {{
+            if (!PYR(m)) {{
+              a0 = q == 0 ? 1.f : 0.f;
+              a1 = q == 1 ? 1.f : 0.f;
+              a2 = q == 2 ? 1.f : 0.f;
+            }} else if ((int)m.y > 1) {{
               if (q < 2) a1 = (q & 1) ? -m.z : m.z;
               else a2 = (q & 1) ? -m.w : m.w;
             }}
-#endif
             const float* J = HJ + 3 * mp * HK;
             if (i0 < NV && ((mk >> i0) & 1ull)) {{
               const int pp = __popcll(mk & ((1ull << i0) - 1ull));
@@ -1982,16 +1997,14 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
             const unsigned long long mk = MASK(mp);
             const int q = r - (int)m.x;
             float a0 = 1.f, a1 = 0.f, a2 = 0.f;
-#if DIR
-            a0 = q == 0 ? 1.f : 0.f;
-            a1 = q == 1 ? 1.f : 0.f;
-            a2 = q == 2 ? 1.f : 0.f;
-#else
-            if ((int)m.y > 1) {{
+            if (!PYR(m)) {{
+              a0 = q == 0 ? 1.f : 0.f;
+              a1 = q == 1 ? 1.f : 0.f;
+              a2 = q == 2 ? 1.f : 0.f;
+            }} else if ((int)m.y > 1) {{
               if (q < 2) a1 = (q & 1) ? -m.z : m.z;
               else a2 = (q & 1) ? -m.w : m.w;
             }}
-#endif
             const float* J = HJ + 3 * mp * HK;
             if (i0 < NV && ((mk >> i0) & 1ull)) {{
               const int p = __popcll(mk & ((1ull << i0) - 1ull));
@@ -2352,6 +2365,14 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     float win[NH];
 #pragma unroll
     for (int m = 0; m < NH; m++) win[m] = m <= lane && lane < NH ? sL[TRI(lane, m)] : 0.f;
+#if TROW  // (a long tail: lane t holds tail row t's block row and right-hand side instead of every lane the block)
+    float T[NT1], tbr[NT1], btr = lane < NT ? sV[V_GRAD + NH + lane] : 0.f;
+#pragma unroll
+    for (int tt = 0; tt < NT; tt++) {{
+      T[tt] = lane < NH ? sL[TRI(NH + tt, lane)] : 0.f;
+      tbr[tt] = lane < NT && tt <= lane ? sL[TRI(NH + lane, NH + tt)] : 0.f;
+    }}
+#else
     float T[NT1], TB[NTB1], bt[NT1];
 #pragma unroll
     for (int tt = 0; tt < NT; tt++) {{
@@ -2360,6 +2381,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #pragma unroll
       for (int tu = 0; tu <= tt; tu++) TB[TRI(tt, tu)] = sL[TRI(NH + tt, NH + tu)];
     }}
+#endif
     float y = lane < NH ? sV[V_GRAD + lane] : 0.f;
     __syncwarp();
     float dn = win[0];
@@ -2476,6 +2498,20 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       const float l1 = __shfl_sync(FULL, l, (k + 1) & 31);
 #endif
       __syncwarp();
+#if TROW
+      {{
+        const float yk = sbx[bo + NT];
+        y -= l * yk;
+        const float myl = lane < NT ? sbx[bo + lane] : 0.f;  // (this lane's tail row's multiplier)
+        btr -= myl * yk;
+#pragma unroll
+        for (int tt = 0; tt < NT; tt++) {{
+          const float h = sbx[bo + tt];
+          T[tt] -= h * l;
+          tbr[tt] -= tt <= lane ? myl * h : 0.f;
+        }}
+      }}
+#else
       float hdr[HS];
 #pragma unroll
       for (int hv = 0; hv < HV; hv++) {{
@@ -2491,6 +2527,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #pragma unroll
         for (int tu = 0; tu <= tt; tu++) TB[TRI(tt, tu)] -= hdr[tt] * hdr[tu];
       }}
+#endif
 #if FSHFL
       const float w0 = win[1] - l * l1;
 #endif
@@ -2511,6 +2548,31 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     }}
 #undef WBOUND
 #endif
+#if TROW
+    // the tail block: lane t its row; right-looking, the column through sbx; forward and backward
+    __syncwarp();
+#pragma unroll
+    for (int k = 0; k < NT; k++) {{
+      const float inv = RSQ_(fmaxf(__shfl_sync(FULL, tbr[k], k), MINVAL));
+      const float lk = lane > k && lane < NT ? tbr[k] * inv : 0.f;
+      if (lane > k && lane < NT) sL[TRI(NH + lane, NH + k)] = lk;
+      if (lane == k) {{ id1 = inv; btr *= inv; }}
+      const float yk = __shfl_sync(FULL, btr, k);
+      btr -= lk * yk;
+      sbx[lane] = lk;
+      __syncwarp();
+#pragma unroll
+      for (int u = k + 1; u < NT; u++) tbr[u] -= u <= lane ? lk * sbx[u] : 0.f;
+      __syncwarp();
+    }}
+    for (int kb = NT - 1; kb >= 0; kb--) {{
+      const float xk = __shfl_sync(FULL, btr * id1, kb);
+      if (lane == kb) btr = xk;
+      else if (lane < kb) btr -= sL[TRI(NH + kb, NH + lane)] * xk;
+    }}
+#pragma unroll
+    for (int tt = 0; tt < NT; tt++) y -= T[tt] * __shfl_sync(FULL, btr, tt);
+#else
     // the tail block (every lane), forward and backward
     float xt[NT1];
 #pragma unroll
@@ -2543,6 +2605,7 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
     }}
 #pragma unroll
     for (int tt = 0; tt < NT; tt++) y -= T[tt] * xt[tt];
+#endif
     __syncwarp();
 #if TBLK
     BWDSOLVE(y, NH)
@@ -2571,10 +2634,14 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #endif
 #endif
     x0 = lane < NH ? y : 0.f;
+#if TROW
+    x1 = lane < NT ? btr : 0.f;
+#else
     x1 = 0.f;
 #pragma unroll
     for (int tt = 0; tt < NT; tt++)
       if (lane == tt) x1 = xt[tt];
+#endif
     __syncwarp();
     MARK(3);
 #endif
@@ -3187,6 +3254,7 @@ def _solve_cn(
     NT=nt,
     NT1=max(nt, 1),
     NTB1=max(nt * (nt + 1) // 2, 1),
+    TROW=int(nt > _TROW_MIN),
     HV=hv,
     HS=4 * hv,
     PROF=int(prof),
@@ -3891,6 +3959,7 @@ def _pw_config(m: types.Model, d: types.Data, nr: int, hk: int, sparsem: bool) -
 
 
 _TAIL = os.environ.get("MJW_CN_TAIL", "0") == "1"
+_TROW_MIN = int(os.environ.get("MJW_CN_TROW_MIN", "8"))  # (tails past this many rows: a row per lane, not replicated)
 # experiment (Warp's graph-specialize prototype): the solver and implicitfast kernels opt out
 _NOSPEC = {"specialize": False} if os.environ.get("MJW_CN_NOSPEC") == "1" else {}
 _BAKE_IMPL = os.environ.get("MJW_CN_BAKE_IMPL", "0") == "1"  # experiment: implicitfast with baked layouts (+2%)
@@ -3978,6 +4047,7 @@ def _factor_src() -> str:
   a = _SRC.index("    // factorization in registers")
   b = _SRC.index("    MARK(3);", a)
   src = _SRC[a:b].replace("sV[V_GRAD + NH + tt]", "sy[NH + tt]").replace("sV[V_GRAD + lane]", "sy[lane]")
+  src = src.replace("sV[V_GRAD + NH + lane]", "sy[NH + lane]")
   assert "sV[" not in src
   return src
 
@@ -3989,6 +4059,7 @@ _IMPL_SRC = r"""
 #define NT {NT}
 #define NT1 {NT1}
 #define NTB1 {NTB1}
+#define TROW {TROW}
 #define HV {HV}
 #define HS {HS}
 #define FSHFL {FSHFL}
@@ -4168,6 +4239,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     NT=nt,
     NT1=max(nt, 1),
     NTB1=max(nt * (nt + 1) // 2, 1),
+    TROW=int(nt > _TROW_MIN),
     HV=hv,
     HS=4 * hv,
     MINVAL=repr(float(types.MJ_MINVAL)),

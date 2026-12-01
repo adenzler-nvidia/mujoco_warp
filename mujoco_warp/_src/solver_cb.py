@@ -1167,14 +1167,15 @@ if (tid == 0) A1(int, solver_niter_out, w) = niter;
 """
 
 
-def supported(m: types.Model, d: types.Data, min_nv: int = _MIN_NV) -> bool:
+def supported(m: types.Model, d: types.Data, min_nv: int = _MIN_NV, dense: bool = False) -> bool:
+  """dense: also dense pyramidal models (its rows take dense Jacobians; the generic solver is faster there)."""
   return (
     _ON
     # (smaller elliptic models stay with the generic solver: upstream's sharpa_wave (34 dofs) 1.26M -> 1.00M steps/s
     # and aloha_pot (23) 2.59M -> 2.44M here on RTX PRO 4500)
     and min_nv <= m.nv <= NV_MAX
     and d.njmax <= NJ_MAX
-    and (m.is_sparse or m.opt.cone == types.ConeType.ELLIPTIC)
+    and (m.is_sparse or m.opt.cone == types.ConeType.ELLIPTIC or dense)
     and d.qacc.device.is_cuda
     and not taped()
     and m.opt.solver == types.SolverType.NEWTON

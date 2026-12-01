@@ -268,23 +268,29 @@ class NativeTest(parameterized.TestCase):
     np.testing.assert_array_equal(out[1][1], out[0][1])
 
   @parameterized.parameters(
-    ("pyramidal", "sparse", (3, 4, 6)),
-    ("pyramidal", "dense", (1, 3)),
-    ("elliptic", "sparse", (3, 4, 6)),
-    ("elliptic", "dense", (3, 6)),
+    ("pyramidal", "sparse", (3, 4, 6), 5, 0),
+    ("pyramidal", "dense", (1, 3), 5, 0),
+    ("elliptic", "sparse", (3, 4, 6), 5, 0),
+    ("elliptic", "dense", (3, 6), 5, 0),
+    ("pyramidal", "sparse", (3,), 9, 2),
+    ("elliptic", "sparse", (3, 4), 9, 2),
   )
-  def test_native_solve_rows(self, cone, jacobian, condims):
-    """Equality, tendon, ball-limit and friction rows and condim 1-6 contacts in the native solve: the generic qacc."""
+  def test_native_solve_rows(self, cone, jacobian, condims, nbox, extra):
+    """Equality, tendon, ball-limit, friction rows, condim 1-6, 64 dofs: the native solve's qacc."""
     from mujoco_warp._src import solver_ce  # noqa: PLC0415
 
     boxes = "".join(
       f'<body pos="{0.3 * i} {0.02 * i} {0.099 + 0.2 * (i % 2)}"><freejoint/>'
       f'<geom type="box" size=".1 .1 .1" condim="{condims[i % len(condims)]}" friction="1 .02 .01"/></body>'
-      for i in range(5)
+      for i in range(nbox)
+    )
+    hinges = "".join(
+      f'<body pos="2 {0.3 * k} .5"><joint axis="0 1 0"/><geom type="sphere" size=".05" contype="0" conaffinity="0"/></body>'
+      for k in range(extra)
     )
     cap = 'type="capsule" size=".03" fromto="0 0 0 .2 0 0"'
     mjm = mujoco.MjModel.from_xml_string(f"""<mujoco><option cone="{cone}" impratio="2" jacobian="{jacobian}"/>
-      <worldbody><geom type="plane" size="5 5 .1"/>{boxes}
+      <worldbody><geom type="plane" size="5 5 .1"/>{boxes}{hinges}
         <body name="a" pos="0 -1 .5"><joint type="ball" range="0 20" limited="true"/><geom {cap}/>
           <body name="b" pos=".2 0 0"><joint name="j1" axis="0 1 0" range="-10 10" frictionloss=".2"/><geom {cap}/>
             <body name="c" pos=".2 0 0"><joint name="j2" axis="0 1 0"/><geom {cap}/></body></body></body>
@@ -297,7 +303,7 @@ class NativeTest(parameterized.TestCase):
     mjd = mujoco.MjData(mjm)
     mujoco.mj_forward(mjm, mjd)
     m = mjw.put_model(mjm)
-    d = mjw.put_data(mjm, mjd, nworld=8, nconmax=64, njmax=128)
+    d = mjw.put_data(mjm, mjd, nworld=8, nconmax=96, njmax=128)
     rng = np.random.default_rng(0)
     d.qvel.assign(rng.normal(scale=0.3, size=(8, mjm.nv)).astype(np.float32))
     if not solver_ce.preferred(m, d):
@@ -309,7 +315,7 @@ class NativeTest(parameterized.TestCase):
       for _ in range(20):
         mjw.step(m, d)
       qvel = d.qvel.numpy()
-      qvel[:, :30] += rng.normal(scale=1.0, size=(8, 30))  # (the boxes slide: cone zones)
+      qvel[:, : 6 * nbox] += rng.normal(scale=1.0, size=(8, 6 * nbox))  # (the boxes slide: cone zones)
       d.qvel.assign(qvel)
       state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
       for ce in (False, True):

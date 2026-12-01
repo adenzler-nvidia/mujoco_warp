@@ -30,6 +30,7 @@ from mujoco_warp._src.warp_util import taped
 
 _ON = os.environ.get("MJW_CE", "1") == "1"
 NCS = 64  # record slots per world (solver_cn: a 7-bit count)
+NV_MAX = int(os.environ.get("MJW_CE_NV_MAX", "64"))  # (solver_cn: two dofs per lane, 64-bit supports)
 _RUN = 12  # longest run of one object's rows (pyramidal condim 6: 10)
 
 _T_CF = int(types.ConstraintType.CONTACT_FRICTIONLESS)
@@ -40,8 +41,164 @@ _T_CE = int(types.ConstraintType.CONTACT_ELLIPTIC)
 def _popc(x: wp.uint64) -> int: ...
 
 
+@wp.func_native("""
+const unsigned lo = (unsigned)x, hi = (unsigned)(x >> 32);
+const int plo = __popc(lo);
+return e < plo ? __fns(lo, 0, e + 1) : 32 + __fns(hi, 0, e - plo + 1);""")
+def _select(x: wp.uint64, e: int) -> int: ...
+
+
+@wp.func_native("return __shfl_sync(0xffu << (threadIdx.x & 24), v, 0, 8);")
+def _grp_bcast(v: int) -> int: ...
+
+
+_CL = 8  # lanes per contact (an aligned part of a warp)
+
+
+_CREC = os.environ.get("MJW_CE_CREC", "1") == "1"  # (contact records from the kinematics, not from the rows)
+
+
 @cache_kernel
-def _rows_kernel(sparse: bool):
+def _contact_records_kernel(elliptic: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def contact_records(
+    # Model:
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofmask: wp.array[wp.uint64],
+    geom_bodyid: wp.array[int],
+    # Data in:
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    nacon_in: wp.array[int],
+    contact_pos_in: wp.array[wp.vec3],
+    contact_frame_in: wp.array[wp.mat33],
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_geom_in: wp.array[wp.vec2i],
+    contact_efc_address_in: wp.array2d[int],
+    contact_worldid_in: wp.array[int],
+    # In:
+    ncs: int,
+    hk: int,
+    # Out:
+    hcount_out: wp.array[int],
+    hmeta_out: wp.array2d[wp.vec4],
+    hmask_out: wp.array2d[wp.uint64],
+    hJ_out: wp.array2d[float],
+    hcone_out: wp.array2d[wp.vec4],
+  ):
+    """A contact's records from its frame and the bodies' dofs (_efc_contact_*'s rows, no efc.J)."""
+    tid = wp.tid()
+    conid = tid // _CL
+    lane = tid % _CL
+    if conid >= wp.min(nacon_in[0], contact_dim_in.shape[0]):  # (uniform in the group)
+      return
+    r0 = contact_efc_address_in[conid, 0]
+    if r0 < 0:
+      return
+    w = contact_worldid_in[conid]
+    dim = contact_dim_in[conid]
+    ndim = dim
+    if wp.static(not elliptic):
+      ndim = wp.where(dim == 1, 1, 2 * (dim - 1))
+    if contact_efc_address_in[conid, ndim - 1] < 0:  # (rows cut by njmax: the fallback)
+      if lane == 0:
+        wp.atomic_add(hcount_out, w, ncs + 1)
+      return
+    geom = contact_geom_in[conid]
+    b1 = body_weldid[geom_bodyid[geom[0]]]
+    b2 = body_weldid[geom_bodyid[geom[1]]]
+    mask = body_dofmask[b1] ^ body_dofmask[b2]
+    nsup = _popc(mask)
+    if nsup > hk:
+      if lane == 0:
+        wp.atomic_add(hcount_out, w, ncs + 1)
+      return
+    cone = wp.static(elliptic) and dim >= 3
+    # (pyramids of condim 1 / 3: frame rows, solver_cn forms the edges; condim 4 / 6: the edges)
+    pyr = wp.static(not elliptic) and dim <= 3
+    nslot = wp.where(pyr, 1, (ndim + 2) // 3)
+    nrec = wp.where(pyr, dim, ndim)  # (rows in the records)
+    c = int(0)
+    if lane == 0:
+      c = wp.atomic_add(hcount_out, w, nslot)
+    c = _grp_bcast(c)
+    if c + nslot > ncs:
+      return
+    base = c * 3 * hk
+    nz = wp.min(hk, (nsup + 4) // 4 * 4)
+    for i in range(3 * nslot):
+      for k in range(wp.where(i < nrec, nsup, 0) + lane, nz, _CL):
+        hJ_out[w, base + i * hk + k] = 0.0
+    frame = contact_frame_in[conid]
+    f0 = wp.vec3(frame[0, 0], frame[0, 1], frame[0, 2])
+    f1 = wp.vec3(frame[1, 0], frame[1, 1], frame[1, 2])
+    f2 = wp.vec3(frame[2, 0], frame[2, 1], frame[2, 2])
+    cpos = contact_pos_in[conid]
+    fr = contact_friction_in[conid]
+    # (a support dof is on one chain: its side's Jacobian, signed, is support.jac_dof's difference)
+    o1 = cpos - subtree_com_in[w, body_rootid[b1]]
+    o2 = cpos - subtree_com_in[w, body_rootid[b2]]
+    m2 = body_dofmask[b2]
+    for pos in range(lane, nsup, _CL):
+      dof = _select(mask, pos)
+      cd = cdof_in[w, dof]
+      ang = wp.spatial_top(cd)
+      on2 = (m2 >> wp.uint64(dof)) & wp.uint64(1) != wp.uint64(0)
+      jp = wp.spatial_bottom(cd) + wp.cross(ang, wp.where(on2, o2, o1))
+      dp = wp.where(on2, jp, -jp)
+      dr = wp.where(on2, ang, -ang)
+      jn = wp.dot(f0, dp)
+      if wp.static(elliptic) or pyr:
+        hJ_out[w, base + pos] = jn
+        if dim > 1:
+          hJ_out[w, base + hk + pos] = wp.dot(f1, dp)
+          hJ_out[w, base + 2 * hk + pos] = wp.dot(f2, dp)
+        if dim > 3:
+          hJ_out[w, base + 3 * hk + pos] = wp.dot(f0, dr)
+        if dim > 4:
+          hJ_out[w, base + 4 * hk + pos] = wp.dot(f1, dr)
+          hJ_out[w, base + 5 * hk + pos] = wp.dot(f2, dr)
+      else:
+        if ndim == 1:
+          hJ_out[w, base + pos] = jn
+        for dimid in range(ndim):
+          if ndim > 1:
+            d2 = dimid / 2 + 1
+            ji = float(0.0)
+            if d2 == 1:
+              ji = wp.dot(f1, dp)
+            elif d2 == 2:
+              ji = wp.dot(f2, dp)
+            elif d2 == 3:
+              ji = wp.dot(f0, dr)
+            elif d2 == 4:
+              ji = wp.dot(f1, dr)
+            else:
+              ji = wp.dot(f2, dr)
+            mu = fr[d2 - 1]
+            hJ_out[w, base + dimid * hk + pos] = wp.where(dimid % 2 == 0, jn + ji * mu, jn - ji * mu)
+    if lane != 0:
+      return
+    if pyr:
+      hmeta_out[w, c] = wp.vec4(float(r0), float(ndim), wp.where(dim > 1, fr[0], 0.0), wp.where(dim > 1, fr[1], 0.0))
+    elif cone:
+      hmeta_out[w, c] = wp.vec4(float(r0), 3.0, fr[0], fr[1])
+      hcone_out[w, c] = wp.vec4(fr[2], fr[3], fr[4], wp.where(dim > 3, float(c + 1), -1.0))
+      if dim > 3:
+        hmeta_out[w, c + 1] = wp.vec4(float(r0 + 3), float(dim - 3), -2.0, float(c))
+    else:
+      for sl in range(nslot):
+        hmeta_out[w, c + sl] = wp.vec4(float(r0 + 3 * sl), float(wp.min(3, ndim - 3 * sl)), -1.0, -1.0)
+    for sl in range(nslot):
+      hmask_out[w, c + sl] = mask
+
+  return contact_records
+
+
+@cache_kernel
+def _rows_kernel(sparse: bool, crec: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def rows(
     # In:
@@ -80,6 +237,9 @@ def _rows_kernel(sparse: bool):
     n = int(1)
     while n < 3 and r + n < nefc_in[w] and efc_type_in[w, r + n] == t and efc_id_in[w, r + n] == oid:
       n += 1
+    if wp.static(crec):  # (contact rows: _contact_records)
+      if contact:
+        return
     single = not contact and j == 0 and n == 1
     nnz = int(0)
     c0 = int(-1)
@@ -138,8 +298,8 @@ def _rows_kernel(sparse: bool):
     c = wp.atomic_add(hcount_out, w, nslot)
     if c + nslot > ncs:
       return
-    # zeros past the rows' entries up to the quads the solve reads (and the one past them its unconditional
-    # gather may index)
+    # zeros past the entries up to the quads the solve reads (and the one past them its
+    # unconditional gather may index)
     nz = wp.min(hk, (nsup + 4) // 4 * 4)
     for i in range(3 * nslot):
       for k in range(nz):
@@ -181,7 +341,7 @@ def _fallback_solver(m: types.Model, d: types.Data):
   from mujoco_warp._src import solver_cb  # noqa: PLC0415
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
-  if solver_cb.supported(m, d, min_nv=1):
+  if solver_cb.supported(m, d, min_nv=1, dense=True):
     return "cb"
   if solver_fused.supported(m, d):
     return "fused"
@@ -198,7 +358,7 @@ def supported(m: types.Model, d: types.Data) -> bool:
     and d.qacc.device.is_cuda
     and not taped()
     and m.opt.solver == types.SolverType.NEWTON
-    and 0 < m.nv <= 40
+    and 0 < m.nv <= NV_MAX
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
     and m.opt.integrator != types.IntegratorType.DISCRETE
     and m.opt.noslip_iterations == 0
@@ -219,9 +379,10 @@ def preferred(m: types.Model, d: types.Data) -> bool:
     return True
   from mujoco_warp._src import constraint  # noqa: PLC0415
   from mujoco_warp._src import solver_c  # noqa: PLC0415
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
   maxcondim = constraint._CONTACT_K[id(m.body_tree)][1]
-  return not (solver_c._fb_static_safe(m) and m.is_sparse and maxcondim <= 3)
+  return not (solver_c._fb_static_safe(m) and m.is_sparse and maxcondim <= 3 and m.nv <= solver_fused.NV_MAX)
 
 
 _BUF = {}
@@ -252,8 +413,33 @@ def solve(m: types.Model, d: types.Data, prof: wp.array | None = None):
   hcount, hmeta, hmask, hJ, fallback, any_fallback, rowcode, hcone = _BUF[key][1:]
   hcount.zero_()
   any_fallback.zero_()
+  crec = _CREC and getattr(m, "_body_dofmask", None) is not None and m.nv <= 64
+  if crec:
+    wp.launch(
+      _contact_records_kernel(m.opt.cone == types.ConeType.ELLIPTIC),
+      dim=d.naconmax * _CL,
+      inputs=[
+        m.body_rootid,
+        m.body_weldid,
+        m._body_dofmask,
+        m.geom_bodyid,
+        d.subtree_com,
+        d.cdof,
+        d.nacon,
+        d.contact.pos,
+        d.contact.frame,
+        d.contact.friction,
+        d.contact.dim,
+        d.contact.geom,
+        d.contact.efc_address,
+        d.contact.worldid,
+        NCS,
+        hk,
+      ],
+      outputs=[hcount, hmeta, hmask, hJ, hcone],
+    )
   wp.launch(
-    _rows_kernel(m.is_sparse),
+    _rows_kernel(m.is_sparse, crec),
     dim=(d.nworld, d.njmax),
     inputs=[
       NCS,
