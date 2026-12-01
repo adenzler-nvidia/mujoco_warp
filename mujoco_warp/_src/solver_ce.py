@@ -230,6 +230,9 @@ def _rows_kernel(sparse: bool, crec: bool = False):
     t = efc_type_in[w, r]
     oid = efc_id_in[w, r]
     contact = t >= _T_CF
+    if wp.static(crec):  # (contact rows: _contact_records)
+      if contact:
+        return
     # the row's place in its object's run of rows
     j = int(0)
     while j < _RUN and r - j - 1 >= 0 and efc_type_in[w, r - j - 1] == t and efc_id_in[w, r - j - 1] == oid:
@@ -237,9 +240,6 @@ def _rows_kernel(sparse: bool, crec: bool = False):
     n = int(1)
     while n < 3 and r + n < nefc_in[w] and efc_type_in[w, r + n] == t and efc_id_in[w, r + n] == oid:
       n += 1
-    if wp.static(crec):  # (contact rows: _contact_records)
-      if contact:
-        return
     single = not contact and j == 0 and n == 1
     nnz = int(0)
     c0 = int(-1)
