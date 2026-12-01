@@ -328,6 +328,7 @@ def lean_jac(m: types.Model, d: types.Data) -> bool:
     _LEAN_JAC
     and _CREC
     and smooth._LEAN
+    and getattr(d, "_in_forward", False)  # (a solve follows: make_constraint alone keeps efc.J)
     and getattr(m, "_body_dofmask", None) is not None
     and not m.nacttrnbody
     and not m.nflex
