@@ -248,7 +248,7 @@ class NativeTest(parameterized.TestCase):
     d.qvel.assign(np.random.default_rng(0).normal(scale=0.05, size=(4, mjm.nv)).astype(np.float32))
     if not solver_ce.supported(m, d):
       self.skipTest("native solve off")
-    on, n0, lean = solver_ce._ON, solver_ce.NCS, smooth._LEAN
+    on, n0, lean, lb = solver_ce._ON, solver_ce.NCS, smooth._LEAN, solver_ce._LIST_BLOCKS
     out = []
     try:
       solver_ce._ON = False
@@ -257,6 +257,7 @@ class NativeTest(parameterized.TestCase):
       state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
       solver_ce.NCS = ncs
       smooth._LEAN = ncs < 64  # (the fallback reads the contact rows solver_ce fills)
+      solver_ce._LIST_BLOCKS = 0  # (one block strides over the fallback worlds)
       for ce in (False, True):
         solver_ce._ON = ce
         for k, v in state.items():
@@ -264,7 +265,7 @@ class NativeTest(parameterized.TestCase):
         mjw.forward(m, d)
         out.append((d.qacc.numpy().copy(), d.solver_niter.numpy().copy()))
     finally:
-      solver_ce._ON, solver_ce.NCS, smooth._LEAN = on, n0, lean
+      solver_ce._ON, solver_ce.NCS, smooth._LEAN, solver_ce._LIST_BLOCKS = on, n0, lean, lb
     self.assertGreater(d.nefc.numpy().min(), 10)
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(out[1][1], out[0][1])

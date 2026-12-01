@@ -531,6 +531,23 @@ def preferred(m: types.Model, d: types.Data) -> bool:
 
 
 _BUF = {}
+_LIST = os.environ.get("MJW_CE_LIST", "1") == "1"
+_LIST_BLOCKS = int(os.environ.get("MJW_CE_LIST_BLOCKS", "4"))  # (per SM)
+_LIST_BUF = {}
+
+
+def _list(d: types.Data):
+  key = id(d.qacc)
+  if key not in _LIST_BUF or _LIST_BUF[key][0] is not d.qacc:
+    _LIST_BUF[key] = (d.qacc, wp.empty(d.nworld, dtype=int, device=d.qacc.device), wp.zeros(1, dtype=int, device=d.qacc.device))
+  return _LIST_BUF[key][1:]
+
+
+@wp.kernel(enable_backward=False)
+def _fb_list(fallback_in: wp.array[int], list_out: wp.array[int], count_out: wp.array[int]):
+  w = wp.tid()
+  if fallback_in[w] != 0:
+    list_out[wp.atomic_add(count_out, 0, 1)] = w
 
 
 def _buffers(m: types.Model, d: types.Data):
@@ -656,7 +673,14 @@ def solve(m: types.Model, d: types.Data, prof: wp.array | None = None):
       outputs=[d.efc.J_colind, d.efc.J],
     )
   if _fallback_solver(m, d) == "cb":
-    solver_cb.solve(m, d, worlds=fallback)
+    if _LIST:  # (a list of the fallback worlds: few blocks, not a block per world that exits)
+      lst, cnt = _list(d)
+      cnt.zero_()
+      wp.launch(_fb_list, dim=d.nworld, inputs=[fallback], outputs=[lst, cnt])
+      nb = max(1, min(d.nworld, _LIST_BLOCKS * d.qacc.device.sm_count))
+      solver_cb.solve(m, d, wlist=(lst, cnt, nb))
+    else:
+      solver_cb.solve(m, d, worlds=fallback)
   else:
     solver_fused.solve_fused(m, d, worlds=fallback, order=False)
   if getattr(d, "_warm_done", False):  # (the fallback worlds' warmstart changed)

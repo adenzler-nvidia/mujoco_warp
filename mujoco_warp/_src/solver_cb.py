@@ -69,7 +69,8 @@ _SRC = r"""
 #define MINVAL @MINVAL@f
 #define NOISE_EPS 9.5367432e-7f
 const int tid = threadIdx.x, lane = tid & 31, wrp = tid >> 5;
-const int w = wid;
+if (world_list.data) __syncthreads();  // (a list: this block's previous world is done with the shared memory)
+const int w = world_list.data ? A1(int, world_list, wid) : wid;
 if (world_mask.data && !A1(int, world_mask, w)) return;  // (solver_ce: only the native solve's fallback worlds)
 long long tp = clock64();
 #define PMARK(k) do { if (prof_out.data) { __syncthreads(); long long tn = clock64(); if (tid == 0) A2(long long, prof_out, w, k) += tn - tp; tp = tn; } } while (0)
@@ -1273,6 +1274,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
     overflow_io: wp.array[int],
     L_scr: wp.array2d[float],
     world_mask: wp.array[int],
+    world_list: wp.array[int],
     prof_out: wp.array2d[wp.int64],
   ): ...
 
@@ -1326,56 +1328,64 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
     overflow_io: wp.array[int],
     L_scr: wp.array2d[float],
     world_mask: wp.array[int],
+    world_list: wp.array[int],
+    world_count: wp.array[int],
+    nblk: int,
     prof_out: wp.array2d[wp.int64],
   ):
     wid, lane = wp.tid()
-    solve_world(
-      wid,
-      opt_tolerance,
-      opt_ls_tolerance,
-      opt_iterations,
-      opt_ls_iterations,
-      M_rownnz,
-      M_rowadr,
-      M_colind,
-      M_hinit_i,
-      M_first,
-      M_tri,
-      M_tadr,
-      M_tk,
-      M_tm,
-      M_in,
-      ne_in,
-      nf_in,
-      nefc_in,
-      J_rownnz,
-      J_rowadr,
-      J_colind,
-      J_in,
-      efc_D_in,
-      efc_aref_in,
-      efc_frictionloss_in,
-      efc_type_in,
-      efc_id_in,
-      opt_impratio_invsqrt,
-      nacon_in,
-      contact_dim_in,
-      contact_friction_in,
-      contact_efc_address_in,
-      qfrc_smooth_in,
-      qacc_warmstart_in,
-      qacc_smooth_in,
-      qacc_out,
-      efc_Ma_out,
-      efc_force_out,
-      efc_state_out,
-      qfrc_constraint_out,
-      solver_niter_out,
-      overflow_io,
-      L_scr,
-      world_mask,
-      prof_out,
-    )
+    n = int(1)
+    if world_list:  # (a list of worlds: the blocks stride over it)
+      n = (world_count[0] - wid + nblk - 1) // nblk
+    for it in range(n):
+      solve_world(
+        wid + it * nblk,
+        opt_tolerance,
+        opt_ls_tolerance,
+        opt_iterations,
+        opt_ls_iterations,
+        M_rownnz,
+        M_rowadr,
+        M_colind,
+        M_hinit_i,
+        M_first,
+        M_tri,
+        M_tadr,
+        M_tk,
+        M_tm,
+        M_in,
+        ne_in,
+        nf_in,
+        nefc_in,
+        J_rownnz,
+        J_rowadr,
+        J_colind,
+        J_in,
+        efc_D_in,
+        efc_aref_in,
+        efc_frictionloss_in,
+        efc_type_in,
+        efc_id_in,
+        opt_impratio_invsqrt,
+        nacon_in,
+        contact_dim_in,
+        contact_friction_in,
+        contact_efc_address_in,
+        qfrc_smooth_in,
+        qacc_warmstart_in,
+        qacc_smooth_in,
+        qacc_out,
+        efc_Ma_out,
+        efc_force_out,
+        efc_state_out,
+        qfrc_constraint_out,
+        solver_niter_out,
+        overflow_io,
+        L_scr,
+        world_mask,
+        world_list,
+        prof_out,
+      )
 
   return kernel
 
@@ -1417,7 +1427,8 @@ _SCR = {}  # id(d.qacc): (d.qacc, the factor's global scratch)
 PROF = None  # (cycles per phase and world: zones, H, factor, solve, LS setup + search, update)
 
 
-def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None):
+def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=None):
+  """wlist: (worlds, their count, blocks): the blocks stride over the listed worlds only."""
   from mujoco_warp._src import smooth  # noqa: PLC0415
 
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
@@ -1437,7 +1448,7 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None):
     scr = _SCR[key][1]
   wp.launch_tiled(
     kernel,
-    dim=d.nworld,
+    dim=d.nworld if wlist is None else wlist[2],
     inputs=[
       m.opt.tolerance,
       m.opt.ls_tolerance,
@@ -1478,6 +1489,9 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None):
       d.overflow,
       scr,
       worlds,
+      None if wlist is None else wlist[0],
+      None if wlist is None else wlist[1],
+      0 if wlist is None else wlist[2],
       PROF,
     ],
     block_dim=32 * _nwarp(d.njmax),
