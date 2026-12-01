@@ -199,6 +199,145 @@ def _contact_records_kernel(elliptic: bool):
 
 
 @cache_kernel
+def _contact_jac_fill_kernel(elliptic: bool, sparse: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def contact_jac_fill(
+    # Model:
+    nv: int,
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofmask: wp.array[wp.uint64],
+    geom_bodyid: wp.array[int],
+    # Data in:
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    nacon_in: wp.array[int],
+    contact_pos_in: wp.array[wp.vec3],
+    contact_frame_in: wp.array[wp.mat33],
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_geom_in: wp.array[wp.vec2i],
+    contact_efc_address_in: wp.array2d[int],
+    contact_worldid_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    # In:
+    fallback_in: wp.array[int],
+    # Data out:
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+  ):
+    """The fallback worlds' contact rows of efc.J (lean_jac: _efc_contact_* left them out)."""
+    conid = wp.tid()  # (a thread per contact: most worlds have no fallback, their threads exit at once)
+    if conid >= wp.min(nacon_in[0], contact_dim_in.shape[0]):
+      return
+    w = contact_worldid_in[conid]
+    if fallback_in[w] == 0:
+      return
+    dim = contact_dim_in[conid]
+    ndim = dim
+    if wp.static(not elliptic):
+      ndim = wp.where(dim == 1, 1, 2 * (dim - 1))
+    geom = contact_geom_in[conid]
+    b1 = body_weldid[geom_bodyid[geom[0]]]
+    b2 = body_weldid[geom_bodyid[geom[1]]]
+    mask = body_dofmask[b1] ^ body_dofmask[b2]
+    m2 = body_dofmask[b2]
+    nsup = _popc(mask)
+    frame = contact_frame_in[conid]
+    f0 = wp.vec3(frame[0, 0], frame[0, 1], frame[0, 2])
+    f1 = wp.vec3(frame[1, 0], frame[1, 1], frame[1, 2])
+    f2 = wp.vec3(frame[2, 0], frame[2, 1], frame[2, 2])
+    cpos = contact_pos_in[conid]
+    fr = contact_friction_in[conid]
+    o1 = cpos - subtree_com_in[w, body_rootid[b1]]
+    o2 = cpos - subtree_com_in[w, body_rootid[b2]]
+    nk = nsup
+    if wp.static(not sparse):
+      nk = nv
+    for k in range(nk):
+      dof = k
+      on = True
+      if wp.static(sparse):
+        dof = _select(mask, k)
+      else:
+        on = (mask >> wp.uint64(k)) & wp.uint64(1) != wp.uint64(0)
+      dp = wp.vec3(0.0)
+      dr = wp.vec3(0.0)
+      if on:
+        cd = cdof_in[w, dof]
+        ang = wp.spatial_top(cd)
+        on2 = (m2 >> wp.uint64(dof)) & wp.uint64(1) != wp.uint64(0)
+        jp = wp.spatial_bottom(cd) + wp.cross(ang, wp.where(on2, o2, o1))
+        dp = wp.where(on2, jp, -jp)
+        dr = wp.where(on2, ang, -ang)
+      jn = wp.dot(f0, dp)
+      for dimid in range(ndim):
+        row = contact_efc_address_in[conid, dimid]
+        if row < 0:
+          continue
+        j = float(0.0)
+        if wp.static(elliptic):
+          if dimid == 0:
+            j = jn
+          elif dimid == 1:
+            j = wp.dot(f1, dp)
+          elif dimid == 2:
+            j = wp.dot(f2, dp)
+          elif dimid == 3:
+            j = wp.dot(f0, dr)
+          elif dimid == 4:
+            j = wp.dot(f1, dr)
+          else:
+            j = wp.dot(f2, dr)
+        else:
+          j = jn
+          if ndim > 1:
+            d2 = dimid / 2 + 1
+            ji = float(0.0)
+            if d2 == 1:
+              ji = wp.dot(f1, dp)
+            elif d2 == 2:
+              ji = wp.dot(f2, dp)
+            elif d2 == 3:
+              ji = wp.dot(f0, dr)
+            elif d2 == 4:
+              ji = wp.dot(f1, dr)
+            else:
+              ji = wp.dot(f2, dr)
+            mu = fr[d2 - 1]
+            j = wp.where(dimid % 2 == 0, jn + ji * mu, jn - ji * mu)
+        if wp.static(sparse):
+          q = efc_J_rowadr_in[w, row] + efc_J_rownnz_in[w, row] - 1 - k  # (_efc_contact_fused: descending dofs)
+          efc_J_colind_out[w, 0, q] = dof
+          efc_J_out[w, 0, q] = j
+        else:
+          efc_J_out[w, row, dof] = j
+
+  return contact_jac_fill
+
+
+_LEAN_JAC = os.environ.get("MJW_CE_LEANJ", "1") == "1"
+
+
+def lean_jac(m: types.Model, d: types.Data) -> bool:
+  """Lean: the contact rows skip efc.J (records come from the kinematics, the fallback fills it)."""
+  from mujoco_warp._src import smooth  # noqa: PLC0415
+
+  return (
+    _LEAN_JAC
+    and _CREC
+    and smooth._LEAN
+    and getattr(m, "_body_dofmask", None) is not None
+    and not m.nacttrnbody
+    and not m.nflex
+    and not m.flg_surfacevel
+    and m.opt.noslip_iterations == 0
+    and preferred(m, d)
+  )
+
+
+@cache_kernel
 def _rows_kernel(sparse: bool, crec: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def rows(
@@ -231,8 +370,9 @@ def _rows_kernel(sparse: bool, crec: bool = False):
     t = efc_type_in[w, r]
     oid = efc_id_in[w, r]
     contact = t >= _T_CF
-    if wp.static(crec):  # (contact rows: _contact_records)
+    if wp.static(crec):  # (contact rows: their records, a fallback without one)
       if contact:
+        rowcode_out[w, r] = 1
         return
     # the row's place in its object's run of rows
     j = int(0)
@@ -393,13 +533,7 @@ def preferred(m: types.Model, d: types.Data) -> bool:
 _BUF = {}
 
 
-def solve(m: types.Model, d: types.Data, prof: wp.array | None = None):
-  from mujoco_warp._src import smooth  # noqa: PLC0415
-  from mujoco_warp._src import solver_c  # noqa: PLC0415
-  from mujoco_warp._src import solver_cb  # noqa: PLC0415
-  from mujoco_warp._src import solver_cn  # noqa: PLC0415
-  from mujoco_warp._src import solver_fused  # noqa: PLC0415
-
+def _buffers(m: types.Model, d: types.Data):
   hk = hk_of(m)
   key = id(d.qacc)
   if key not in _BUF or _BUF[key][0] is not d.qacc or _BUF[key][4].shape[1] != NCS * 3 * hk:
@@ -415,7 +549,18 @@ def solve(m: types.Model, d: types.Data, prof: wp.array | None = None):
       wp.zeros((d.nworld, d.njmax), dtype=int, device=dev),
       wp.zeros((d.nworld, NCS), dtype=wp.vec4, device=dev),
     )
-  hcount, hmeta, hmask, hJ, fallback, any_fallback, rowcode, hcone = _BUF[key][1:]
+  return _BUF[key][1:]
+
+
+def solve(m: types.Model, d: types.Data, prof: wp.array | None = None):
+  from mujoco_warp._src import smooth  # noqa: PLC0415
+  from mujoco_warp._src import solver_c  # noqa: PLC0415
+  from mujoco_warp._src import solver_cb  # noqa: PLC0415
+  from mujoco_warp._src import solver_cn  # noqa: PLC0415
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  hk = hk_of(m)
+  hcount, hmeta, hmask, hJ, fallback, any_fallback, rowcode, hcone = _buffers(m, d)
   hcount.zero_()
   any_fallback.zero_()
   crec = _CREC and getattr(m, "_body_dofmask", None) is not None and m.nv <= 64
@@ -484,6 +629,32 @@ def solve(m: types.Model, d: types.Data, prof: wp.array | None = None):
     hcone=hcone,
   )
   # fallback worlds: the other worlds' blocks exit at once (a conditional node is a full barrier)
+  if lean_jac(m, d):
+    wp.launch(
+      _contact_jac_fill_kernel(m.opt.cone == types.ConeType.ELLIPTIC, m.is_sparse),
+      dim=d.naconmax,
+      inputs=[
+        m.nv,
+        m.body_rootid,
+        m.body_weldid,
+        m._body_dofmask,
+        m.geom_bodyid,
+        d.subtree_com,
+        d.cdof,
+        d.nacon,
+        d.contact.pos,
+        d.contact.frame,
+        d.contact.friction,
+        d.contact.dim,
+        d.contact.geom,
+        d.contact.efc_address,
+        d.contact.worldid,
+        d.efc.J_rownnz,
+        d.efc.J_rowadr,
+        fallback,
+      ],
+      outputs=[d.efc.J_colind, d.efc.J],
+    )
   if _fallback_solver(m, d) == "cb":
     solver_cb.solve(m, d, worlds=fallback)
   else:

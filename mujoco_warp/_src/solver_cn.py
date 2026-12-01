@@ -629,13 +629,17 @@ const float IMPR = opt_impratio_invsqrt.data[w % opt_impratio_invsqrt.shape[0]];
 #define HCONE(c) AT(const float4, hcone_in, w, c)
 #define ISCONE(c) (META(c).z >= 0.f && (int)META(c).y >= 3)
 #define ISCONT(c) (META(c).z == -2.f)
+// the head's continuation slot or -1 (HCONE may be stale: the continuation must name the head)
+#define CONT(c) ([&](int _c) {{ const int _b = (int)HCONE(_c).w; \
+  return _b >= 0 && _b < ncw && ISCONT(_b) && (int)META(_b).w == _c ? _b : -1; }}(c))
 auto sdiv = [](float a, float b) {{ return a / (b != 0.f ? b : MINVAL); }};
 // the cone's rows and their frictions (fr[i - 1]: row r0 + i)
 auto cone_of = [&](int c, int& r0, float* fr) {{
   const float4 m = META(c), h = HCONE(c);
   r0 = (int)m.x;
   fr[0] = m.z; fr[1] = m.w; fr[2] = h.x; fr[3] = h.y; fr[4] = h.z;
-  return 3 + (h.w >= 0.f ? (int)META((int)h.w).y : 0);
+  const int cb = CONT(c);
+  return 3 + (cb >= 0 ? (int)META(cb).y : 0);
 }};
 // a row's zone and force at the rows' current J qacc - aref
 auto ell_row = [&](int r, int c, float x, float D, float& f) {{
@@ -824,14 +828,14 @@ auto cone_hess = [&]() {{
     bool on = false;
     if (c0 + lane < ncw) {{
       const float4 m = META(c0 + lane);
-      on = m.z >= 0.f && (int)m.y >= 3 && HCONE(c0 + lane).w >= 0.f && ZGET((int)m.x) == S_CONE;
+      on = m.z >= 0.f && (int)m.y >= 3 && CONT(c0 + lane) >= 0 && ZGET((int)m.x) == S_CONE;
     }}
     for (unsigned bits = __ballot_sync(FULL, on); bits; bits &= bits - 1) {{
       const int c = c0 + __ffs(bits) - 1;
       int r0;
       float fr[5];
       const int n = cone_of(c, r0, fr);
-      const int cb = (int)HCONE(c).w;
+      const int cb = CONT(c);
       const unsigned long long mk = MASK(c);
       const int nsup = __popcll(mk);
       for (int dd = lane; dd < NV; dd += 32)

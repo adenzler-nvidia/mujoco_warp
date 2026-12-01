@@ -4159,7 +4159,7 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
 
 
 @cache_kernel
-def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: int):
+def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: int, nojac: bool = False):
   # one tile spans the DOFs (dense Jacobians have at most 60); without DOFs it still writes Jqvel
   TILE_SIZE = max(nv_pad, 1)
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
@@ -4274,7 +4274,8 @@ def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: i
           elif wp.static(nmaxcondim > 4):
             J_tile = wp.tile_map(wp.add, J_tile, wp.tile_map(wp.mul, Ji_2r_tile, frii_sign))
 
-      wp.tile_store(efc_J_out[worldid, efcid], J_tile, bounds_check=True)
+      if wp.static(not nojac):  # (solver_ce: the records, and the fallback worlds' rows from solver_ce)
+        wp.tile_store(efc_J_out[worldid, efcid], J_tile, bounds_check=True)
 
       Jqvel_tile = wp.tile_map(wp.mul, J_tile, qvel_tile)
       Jqvel_sum = wp.tile_reduce(wp.add, Jqvel_tile)
@@ -5087,8 +5088,11 @@ def _efc_contact_fused(
   hand: bool = False,
   hand_lean: bool = False,
   only_flagged: bool = False,
+  nojac: bool = False,
 ):
   """_efc_contact_init, _efc_contact_jac_sparse and _efc_contact_update in one kernel.
+
+  nojac: no efc.J for any contact (solver_ce's records; its fallback worlds get theirs from solver_ce).
 
   A group of _CONTACT_JAC_LANES lanes (an aligned part of a warp) handles a contact; control flow
   is uniform within a group, which shares the row reservation and J*qvel through shuffles.
@@ -5346,7 +5350,7 @@ def _efc_contact_fused(
                 else:
                   J -= Ji * frii
             sparseid = rowadr + dimid * rownnz + nnz
-            if not (wp.static(HLEAN) and hs >= 0):
+            if not (wp.static(HLEAN) and hs >= 0) and not wp.static(nojac):
               efc_J_colind_out[worldid, 0, sparseid] = dofid
               efc_J_out[worldid, 0, sparseid] = J
             Jqvel[dimid] += J * qvel
@@ -5664,6 +5668,12 @@ def _contact_fold_reserve(
   hab_out[worldid, hs] = wp.vec2(-kbimp[0] * kbimp[2] * pos, kbimp[1])
 
 
+def _ce_nojac(m: types.Model, d: types.Data) -> bool:
+  from mujoco_warp._src import solver_ce  # noqa: PLC0415
+
+  return solver_ce.lean_jac(m, d)
+
+
 def _contact_fused_launch(
   m: types.Model, d: types.Data, newton: bool, is_discrete: bool, nmaxdim: int, efc_nnz, frame2d, friction2d, flagged=None
 ):
@@ -5706,6 +5716,7 @@ def _contact_fused_launch(
       hand is not None,
       hand_lean,
       flagged is not None,
+      _ce_nojac(m, d),
     ),
     dim=ncontact_per_pass * _CONTACT_JAC_LANES,
     inputs=[
@@ -7214,7 +7225,7 @@ def _make_constraint(m: types.Model, d: types.Data, newton: bool, is_discrete: b
             )
           else:
             wp.launch_tiled(
-              _efc_contact_jac_dense(m.nv_pad, m.opt.cone, int(m.nmaxcondim)),
+              _efc_contact_jac_dense(m.nv_pad, m.opt.cone, int(m.nmaxcondim), _ce_nojac(m, d)),
               dim=d.nworld,
               inputs=[
                 m.body_rootid,

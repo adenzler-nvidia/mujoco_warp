@@ -227,9 +227,10 @@ class NativeTest(parameterized.TestCase):
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(out[1][1], out[0][1])
 
-  @parameterized.parameters(64, 4)
-  def test_native_solve_elliptic(self, ncs):
-    """Elliptic condim-3 cones in the native solve (and its fallback worlds, ncs=4): the generic solver's qacc."""
+  @parameterized.parameters((64, "sparse"), (4, "sparse"), (4, "dense"))
+  def test_native_solve_elliptic(self, ncs, jacobian):
+    """Elliptic cones in the native solve (its fallback worlds, ncs=4, with lean contact rows): the generic qacc."""
+    from mujoco_warp._src import smooth  # noqa: PLC0415
     from mujoco_warp._src import solver_ce  # noqa: PLC0415
 
     boxes = "".join(
@@ -237,7 +238,7 @@ class NativeTest(parameterized.TestCase):
       for i in range(5)
     )
     mjm = mujoco.MjModel.from_xml_string(
-      '<mujoco><option cone="elliptic" impratio="5" jacobian="sparse"/><worldbody>'
+      f'<mujoco><option cone="elliptic" impratio="5" jacobian="{jacobian}"/><worldbody>'
       f'<geom type="plane" size="5 5 .1"/>{boxes}</worldbody></mujoco>'
     )
     mjd = mujoco.MjData(mjm)
@@ -247,7 +248,7 @@ class NativeTest(parameterized.TestCase):
     d.qvel.assign(np.random.default_rng(0).normal(scale=0.05, size=(4, mjm.nv)).astype(np.float32))
     if not solver_ce.supported(m, d):
       self.skipTest("native solve off")
-    on, n0 = solver_ce._ON, solver_ce.NCS
+    on, n0, lean = solver_ce._ON, solver_ce.NCS, smooth._LEAN
     out = []
     try:
       solver_ce._ON = False
@@ -255,6 +256,7 @@ class NativeTest(parameterized.TestCase):
         mjw.step(m, d)
       state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
       solver_ce.NCS = ncs
+      smooth._LEAN = ncs < 64  # (the fallback reads the contact rows solver_ce fills)
       for ce in (False, True):
         solver_ce._ON = ce
         for k, v in state.items():
@@ -262,7 +264,7 @@ class NativeTest(parameterized.TestCase):
         mjw.forward(m, d)
         out.append((d.qacc.numpy().copy(), d.solver_niter.numpy().copy()))
     finally:
-      solver_ce._ON, solver_ce.NCS = on, n0
+      solver_ce._ON, solver_ce.NCS, smooth._LEAN = on, n0, lean
     self.assertGreater(d.nefc.numpy().min(), 10)
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(out[1][1], out[0][1])
@@ -334,6 +336,43 @@ class NativeTest(parameterized.TestCase):
     self.assertGreater(d.ne.numpy().min(), 0)
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(out[1][1], out[0][1])
+
+  @parameterized.parameters("pyramidal", "elliptic")
+  def test_native_solve_steps(self, cone):
+    """Steps through the native solve (records written by the contact rows, counts zeroed each step): the
+    generic solver's trajectory."""
+    from mujoco_warp._src import solver_ce  # noqa: PLC0415
+
+    # (three geoms a body: past 128 listed pairs, the per-world broadphase that zeroes the row counts)
+    geoms = '<geom type="box" size=".1 .1 .1"/><geom type="sphere" size=".06" pos="0 0 .1"/><geom type="sphere" size=".06" pos="0 0 -.1"/>'
+    boxes = "".join(f'<body pos="{0.3 * i} 0 {0.2 + 0.3 * (i % 2)}"><freejoint/>{geoms}</body>' for i in range(6))
+    arm = (
+      '<body pos="0 -1 .3"><joint name="a" axis="0 1 0" range="-.2 .2"/><geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>'
+      '<body pos=".2 0 0"><joint name="b" axis="0 1 0" range="-.3 .3"/><geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>'
+      "</body></body>"
+    )
+    mjm = mujoco.MjModel.from_xml_string(
+      f'<mujoco><option cone="{cone}" jacobian="sparse"/><worldbody><geom type="plane" size="5 5 .1"/>{boxes}{arm}'
+      '</worldbody><equality><joint joint1="a" joint2="b" polycoef="0 .5 0 0 0"/></equality></mujoco>'
+    )
+    mjd = mujoco.MjData(mjm)
+    mjd.qvel[-2:] = 3.0
+    mujoco.mj_forward(mjm, mjd)
+    out = []
+    on = solver_ce._ON
+    try:
+      for ce in (False, True):
+        solver_ce._ON = ce
+        m = mjw.put_model(mjm)
+        d = mjw.put_data(mjm, mjd, nworld=4, nconmax=96, njmax=192)
+        if ce and not solver_ce.preferred(m, d):
+          self.skipTest("native solve off")
+        for _ in range(30):
+          mjw.step(m, d)
+        out.append(d.qpos.numpy().copy())
+    finally:
+      solver_ce._ON = on
+    np.testing.assert_allclose(out[1], out[0], atol=1e-4)
 
   @parameterized.parameters(("pyramidal", 8), ("elliptic", 8), ("pyramidal", 4))
   def test_blown_up_world_stops(self, cone, nbox):
