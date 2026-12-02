@@ -29,6 +29,7 @@ from mujoco_warp._src.collision_core import contact_params
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_gjk import epa_phase
+from mujoco_warp._src.collision_gjk import epa_phase_warp
 from mujoco_warp._src.collision_gjk import gjk_phase
 from mujoco_warp._src.math import make_frame
 from mujoco_warp._src.math import quat_to_mat
@@ -45,9 +46,35 @@ from mujoco_warp._src.warp_util import cache_kernel
 ENABLED = os.environ.get("MJW_HF_PAR", "1") == "1"
 _PRISMS_PER_CONTACT = int(os.environ.get("MJW_HF_PRISMS", "4"))  # prism buffer: naconmax times this
 _EPA_ROWS = int(os.environ.get("MJW_HF_EPA_ROWS", "4096"))
+_EPA_WARP = os.environ.get("MJW_HF_EPA_WARP", "1") == "1"
+_PRISM_BLOCK = int(os.environ.get("MJW_HF_PRISM_BLOCK", "64"))
+_BOUND = os.environ.get("MJW_HF_BOUND", "1") == "1"
 
-# counters: survivors, prisms, EPA prisms, deep survivors
-_NSURV, _NPRISM, _NEPA, _NDEEP = 0, 1, 2, 3
+# counters: survivors, prisms, EPA prisms, deep survivors, prisms to run GJK on
+_NSURV, _NPRISM, _NEPA, _NDEEP, _NGJK = 0, 1, 2, 3, 4
+
+
+@wp.func_native("return __ballot_sync(0xffffffffu, p);")
+def _ballot(p: int) -> wp.uint32: ...
+
+
+@wp.func_native("return __popc(x & ((1u << lane) - 1u));")
+def _rank(x: wp.uint32, lane: int) -> int: ...
+
+
+@wp.func_native("return __popc(x);")
+def _popc(x: wp.uint32) -> int: ...
+
+
+@wp.func_native("return __shfl_sync(0xffffffffu, v, 0);")
+def _bcast0(v: int) -> int: ...
+
+
+@wp.func
+def _seg_dist(a: wp.vec3, b: wp.vec3, p: wp.vec3) -> float:
+  ab = b - a
+  t = wp.clamp(wp.dot(p - a, ab) / wp.max(wp.dot(ab, ab), 1.0e-30), 0.0, 1.0)
+  return wp.length(a + t * ab - p)
 
 
 @wp.func
@@ -203,6 +230,8 @@ def survivors_kernel_builder(geomtype1: int, geomtype2: int, geomgeomid: int, wa
     pr_owner_out: wp.array[int],
     deep_col_out: wp.array[int],
     deep_ccd_out: wp.array[int],
+    sv_seg_out: wp.array[wp.spatial_vector],
+    sv_rad_out: wp.array[float],
   ):
     for icol in range(wp.tid(), wp.min(ncollision_in[0], naconmax_in), nthread):
       collisionid = icol
@@ -280,10 +309,100 @@ def survivors_kernel_builder(geomtype1: int, geomtype2: int, geomgeomid: int, wa
         deep_col_out[d] = collisionid
         deep_ccd_out[d] = ccdid
       sv_deep_out[s] = deep
-      for q in range(start, wp.min(start + nprism, prism_cap)):
-        pr_owner_out[q] = wp.where(deep == 0, s, -1)
+      if deep:
+        for q in range(start, wp.min(start + nprism, prism_cap)):
+          pr_owner_out[q] = -1
+        continue
+      for q in range(start, start + nprism):
+        pr_owner_out[q] = s
+      # geom2's bound in the height field frame: segment and radius (prisms beyond it skip GJK)
+      hf_mat = quat_to_mat(geom_xquat_in[worldid, g1])
+      pos2 = wp.transpose(hf_mat) @ (geom_xpos_in[worldid, g2] - geom_xpos_in[worldid, g1])
+      if wp.static(geomtype2 == GeomType.CAPSULE):
+        axis = wp.transpose(hf_mat) @ (quat_to_mat(geom_xquat_in[worldid, g2]) @ wp.vec3(0.0, 0.0, 1.0))
+        size2 = geom_size[worldid % geom_size.shape[0], g2]
+        sv_seg_out[s] = wp.spatial_vector(pos2 - size2[1] * axis, pos2 + size2[1] * axis)
+        sv_rad_out[s] = size2[0] + margin
+      else:
+        sv_seg_out[s] = wp.spatial_vector(pos2, pos2)
+        sv_rad_out[s] = geom_rbound[worldid % geom_rbound.shape[0], g2] + margin
 
   return survivors
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _heights(
+  # Model:
+  geom_dataid: wp.array2d[int],
+  hfield_size: wp.array[wp.vec4],
+  hfield_nrow: wp.array[int],
+  hfield_ncol: wp.array[int],
+  hfield_adr: wp.array[int],
+  hfield_data: wp.array[float],
+  # In:
+  nthread: int,
+  prism_cap: int,
+  collision_pair_in: wp.array[wp.vec2i],
+  collision_worldid_in: wp.array[int],
+  count_in: wp.array[int],
+  sv_col_in: wp.array[int],
+  sv_grid_in: wp.array[wp.vec4i],
+  sv_start_in: wp.array[int],
+  sv_zmg_in: wp.array[wp.vec3],
+  sv_seg_in: wp.array[wp.spatial_vector],
+  sv_rad_in: wp.array[float],
+  pr_owner_in: wp.array[int],
+  # Out:
+  count_out: wp.array[int],
+  pr_dist_out: wp.array[float],
+  gjk_list_out: wp.array[int],
+):
+  """Prisms to run GJK on: above the lowest point of geom2 (as ccd_hfield_kernel) and near it."""
+  tid = wp.tid()
+  lane = tid % 32
+  n = wp.min(count_in[_NPRISM], prism_cap)
+  for base in range(tid - lane, n, nthread):
+    q = base + lane
+    run = int(0)
+    if q < n:
+      s = pr_owner_in[q]
+      if s >= 0:
+        pr_dist_out[q] = MJ_MAXVAL
+        collisionid = sv_col_in[s]
+        worldid = collision_worldid_in[collisionid]
+        zmg = sv_zmg_in[s]
+        prism = _hf_prism(
+          hfield_size,
+          hfield_nrow,
+          hfield_ncol,
+          hfield_adr,
+          hfield_data,
+          geom_dataid[worldid % geom_dataid.shape[0], collision_pair_in[collisionid][0]],
+          sv_grid_in[s],
+          q - sv_start_in[s],
+          zmg[1],
+        )
+        if not (prism[3, 2] < zmg[0] and prism[4, 2] < zmg[0] and prism[5, 2] < zmg[0]):
+          run = 1
+          if wp.static(_BOUND):
+            c = (prism[0] + prism[1] + prism[2] + prism[3] + prism[4] + prism[5]) * wp.static(1.0 / 6.0)
+            rp = float(0.0)
+            for i in range(6):
+              rp = wp.max(rp, wp.length(prism[i] - c))
+            seg = sv_seg_in[s]
+            r = sv_rad_in[s]
+            gap = zmg[2]
+            d = _seg_dist(wp.vec3(seg[0], seg[1], seg[2]), wp.vec3(seg[3], seg[4], seg[5]), c) - rp - r
+            if d > gap + 1.0e-3 * (rp + r) + 1.0e-6:
+              run = 0
+    m = _ballot(run)
+    if m != wp.uint32(0):
+      g0 = int(0)
+      if lane == 0:
+        g0 = wp.atomic_add(count_out, _NGJK, _popc(m))  # kernel_analyzer: ignore[atomic]
+      g0 = _bcast0(g0)
+      if run:
+        gjk_list_out[g0 + _rank(m, lane)] = q
 
 
 @cache_kernel
@@ -328,6 +447,7 @@ def prisms_kernel_builder(geomtype1: int, geomtype2: int, gjk_iterations: int):
     sv_start_in: wp.array[int],
     sv_zmg_in: wp.array[wp.vec3],
     pr_owner_in: wp.array[int],
+    gjk_list_in: wp.array[int],
     sv_ccd_in: wp.array[int],
     # Out:
     count_out: wp.array[int],
@@ -339,11 +459,9 @@ def prisms_kernel_builder(geomtype1: int, geomtype2: int, gjk_iterations: int):
     pr_normal_out: wp.array[wp.vec3],
     epa_prism_out: wp.array[int],
   ):
-    for q in range(wp.tid(), wp.min(count_out[_NPRISM], prism_cap), nthread):
+    for g in range(wp.tid(), wp.min(count_out[_NGJK], prism_cap), nthread):
+      q = gjk_list_in[g]
       s = pr_owner_in[q]
-      if s < 0:
-        continue
-      pr_dist_out[q] = MJ_MAXVAL
       collisionid = sv_col_in[s]
       geoms = collision_pair_in[collisionid]
       worldid = collision_worldid_in[collisionid]
@@ -360,9 +478,6 @@ def prisms_kernel_builder(geomtype1: int, geomtype2: int, gjk_iterations: int):
         q - sv_start_in[s],
         margin,
       )
-      # prism height test
-      if prism[3, 2] < zmg[0] and prism[4, 2] < zmg[0] and prism[5, 2] < zmg[0]:
-        continue
       geom1, geom2, hf_pos, hf_mat = _hf_geoms(
         geom_type,
         geom_dataid,
@@ -421,7 +536,11 @@ def prisms_kernel_builder(geomtype1: int, geomtype2: int, gjk_iterations: int):
 
 
 @cache_kernel
-def epa_kernel_builder(geomtype1: int, geomtype2: int, gjk_iterations: int, epa_iterations: int, warn_overflow: int):
+def epa_kernel_builder(
+  geomtype1: int, geomtype2: int, gjk_iterations: int, epa_iterations: int, warn_overflow: int, warp: bool
+):
+  """EPA of the listed prisms: a thread each, or a warp each (warp)."""
+
   @wp.kernel(module="unique", enable_backward=False)
   def epa(
     # Model:
@@ -476,7 +595,13 @@ def epa_kernel_builder(geomtype1: int, geomtype2: int, gjk_iterations: int, epa_
     pr_pos_out: wp.array[wp.vec3],
     pr_normal_out: wp.array[wp.vec3],
   ):
-    for e in range(wp.tid(), wp.min(count_in[_NEPA], epa_cap), nthread):
+    lane = int(0)
+    first = int(0)
+    if wp.static(warp):
+      first, lane = wp.tid()
+    else:
+      first = wp.tid()
+    for e in range(first, wp.min(count_in[_NEPA], epa_cap), nthread):
       q = epa_prism_in[e]
       s = pr_owner_in[q]
       collisionid = sv_col_in[s]
@@ -525,25 +650,46 @@ def epa_kernel_builder(geomtype1: int, geomtype2: int, gjk_iterations: int, epa_
       _needs, _d, _n, _x1, _x2, result, ga, gb = gjk_phase(
         tolerance, 0.0, gjk_iterations, geom1, geom2, geomtype1, geomtype2, x1, geom2.pos
       )
-      dist, ncontact, w1, w2, _idx = epa_phase(
-        tolerance,
-        epa_iterations,
-        result,
-        ga,
-        gb,
-        geomtype1,
-        geomtype2,
-        epa_vert_in[e],
-        epa_vert_index_in[e],
-        epa_face_in[e],
-        epa_pr_in[e],
-        epa_norm2_in[e],
-        epa_horizon_in[e],
-        wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
-        worldid,
-        overflow_out,
-      )
-      if ncontact == 0 or dist >= margin + zmg[2]:
+      if wp.static(warp):
+        dist, ncontact, w1, w2, _idx = epa_phase_warp(
+          tolerance,
+          epa_iterations,
+          result,
+          ga,
+          gb,
+          geomtype1,
+          geomtype2,
+          epa_vert_in[e],
+          epa_vert_index_in[e],
+          epa_face_in[e],
+          epa_pr_in[e],
+          epa_norm2_in[e],
+          epa_horizon_in[e],
+          wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
+          worldid,
+          lane,
+          overflow_out,
+        )
+      else:
+        dist, ncontact, w1, w2, _idx = epa_phase(
+          tolerance,
+          epa_iterations,
+          result,
+          ga,
+          gb,
+          geomtype1,
+          geomtype2,
+          epa_vert_in[e],
+          epa_vert_index_in[e],
+          epa_face_in[e],
+          epa_pr_in[e],
+          epa_norm2_in[e],
+          epa_horizon_in[e],
+          wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
+          worldid,
+          overflow_out,
+        )
+      if lane != 0 or ncontact == 0 or dist >= margin + zmg[2]:
         continue
       pr_dist_out[q] = dist
       pr_pos_out[q] = hf_mat @ (0.5 * (w1 + w2)) + hf_pos
@@ -768,13 +914,16 @@ def _buffers(d, ctx, epa_iterations: int):
     epa_iterations=epa_iterations,
     prism_cap=pc,
     epa_cap=ne,
-    count=wp.zeros(4, dtype=int, device=dev),
+    count=wp.zeros(5, dtype=int, device=dev),
+    gjk_list=wp.zeros(pc, dtype=int, device=dev),
     sv_col=wp.zeros(n, dtype=int, device=dev),
     sv_ccd=wp.zeros(n, dtype=int, device=dev),
     sv_grid=wp.zeros(n, dtype=wp.vec4i, device=dev),
     sv_start=wp.zeros(n, dtype=int, device=dev),
     sv_zmg=wp.zeros(n, dtype=wp.vec3, device=dev),
     sv_deep=wp.zeros(n, dtype=int, device=dev),
+    sv_seg=wp.zeros(n, dtype=wp.spatial_vector, device=dev),
+    sv_rad=wp.zeros(n, dtype=float, device=dev),
     deep_col=wp.zeros(n, dtype=int, device=dev),
     deep_ccd=wp.zeros(n, dtype=int, device=dev),
     pr_owner=wp.zeros(pc, dtype=int, device=dev),
@@ -850,7 +999,35 @@ def launch(m, d, ctx, order, g1: int, g2: int, geomgeomid: int, epa_iterations: 
       b["pr_owner"],
       b["deep_col"],
       b["deep_ccd"],
+      b["sv_seg"],
+      b["sv_rad"],
     ],
+  )
+  nth = min(b["prism_cap"], 2048 * sm)
+  wp.launch(
+    _heights,
+    dim=nth,
+    inputs=[
+      m.geom_dataid,
+      m.hfield_size,
+      m.hfield_nrow,
+      m.hfield_ncol,
+      m.hfield_adr,
+      m.hfield_data,
+      nth,
+      b["prism_cap"],
+      ctx.collision_pair,
+      ctx.collision_worldid,
+      b["count"],
+      b["sv_col"],
+      b["sv_grid"],
+      b["sv_start"],
+      b["sv_zmg"],
+      b["sv_seg"],
+      b["sv_rad"],
+      b["pr_owner"],
+    ],
+    outputs=[b["count"], b["pr_dist"], b["gjk_list"]],
   )
   geo = [
     m.opt.ccd_tolerance,
@@ -883,6 +1060,7 @@ def launch(m, d, ctx, order, g1: int, g2: int, geomgeomid: int, epa_iterations: 
   wp.launch(
     prisms_kernel_builder(g1, g2, m.opt.ccd_iterations),
     dim=nt2,
+    block_dim=_PRISM_BLOCK,
     inputs=[
       *geo,
       nt2,
@@ -895,6 +1073,7 @@ def launch(m, d, ctx, order, g1: int, g2: int, geomgeomid: int, epa_iterations: 
       b["sv_start"],
       b["sv_zmg"],
       b["pr_owner"],
+      b["gjk_list"],
       b["sv_ccd"],
     ],
     outputs=[
@@ -908,10 +1087,14 @@ def launch(m, d, ctx, order, g1: int, g2: int, geomgeomid: int, epa_iterations: 
       b["epa_prism"],
     ],
   )
-  nt3 = min(b["epa_cap"], 128 * sm)
-  wp.launch(
-    epa_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, warn),
-    dim=nt3,
+  if _EPA_WARP:
+    nt3 = min(b["epa_cap"], 8 * sm)
+    launch_epa = lambda k, inputs, outputs: wp.launch_tiled(k, dim=nt3, inputs=inputs, outputs=outputs, block_dim=32)  # noqa: E731
+  else:
+    nt3 = min(b["epa_cap"], 128 * sm)
+    launch_epa = lambda k, inputs, outputs: wp.launch(k, dim=nt3, inputs=inputs, outputs=outputs)  # noqa: E731
+  launch_epa(
+    epa_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, warn, _EPA_WARP),
     inputs=[
       *geo,
       nt3,
@@ -973,7 +1156,11 @@ def launch(m, d, ctx, order, g1: int, g2: int, geomgeomid: int, epa_iterations: 
     outputs=[*contact_outputs, d.overflow],
   )
   # survivors whose prisms didn't fit: in sequence (count index _NDEEP)
-  fallback(b["deep_col"], b["count"][_NDEEP : _NDEEP + 1], b["deep_ccd"])
+  if not os.environ.get("MJW_HF_NOFB"):
+    # (a small grid: the list is usually empty, and ccd_hfield_kernel threads zero a large frame)
+    fallback(b["deep_col"], b["count"][_NDEEP : _NDEEP + 1], b["deep_ccd"], grid=32 * sm)
+  if os.environ.get("MJW_HF_DBG") and not wp.get_device(d.ncollision.device).is_capturing:
+    print("HFDBG", g1, g2, b["count"].numpy())
 
 
 __all__ = ["launch", "supported", "GeomType"]

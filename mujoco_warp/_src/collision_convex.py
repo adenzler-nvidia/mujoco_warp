@@ -1484,10 +1484,10 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
       hf_k = ccd_hfield_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, geomgeomid, int(m.opt.warn_overflow))
       hf_grid = _ccd_grid_size(hf_k, d.naconmax, d.ncollision.device) if _HF_GRID else d.naconmax
 
-      def _hf_launch(order_, ncollision_, ccdid_, hf_k=hf_k, hf_grid=hf_grid):
+      def _hf_launch(order_, ncollision_, ccdid_, grid=None, hf_k=hf_k, hf_grid=hf_grid):
         wp.launch(
           hf_k,
-          dim=hf_grid,
+          dim=grid or hf_grid,
           inputs=[
             m.opt.ccd_tolerance,
             m.geom_type,
@@ -1546,7 +1546,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
             ctx.epa_norm2,
             ctx.epa_horizon,
             ctx.nccd,
-            hf_grid,
+            grid or hf_grid,
             ccdid_,
           ],
           outputs=contact_outputs + [d.overflow],

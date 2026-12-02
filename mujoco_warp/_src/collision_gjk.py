@@ -1581,6 +1581,218 @@ def _epa(
   return 0.0, wp.vec3(), wp.vec3(), -1
 
 
+@wp.func_native("__syncwarp();")
+def _syncwarp(): ...
+
+
+@wp.func_native("return __ballot_sync(0xffffffffu, p);")
+def _ballot(p: int) -> wp.uint32: ...
+
+
+@wp.func_native("return __ffs(x) - 1;")
+def _lowbit(x: wp.uint32) -> int: ...
+
+
+@wp.func_native("return __popc(x);")
+def _popcount(x: wp.uint32) -> int: ...
+
+
+@wp.func_native("return __shfl_xor_sync(0xffffffffu, v, m);")
+def _xor_f(v: float, m: int) -> float: ...
+
+
+@wp.func_native("return __shfl_xor_sync(0xffffffffu, v, m);")
+def _xor_i(v: int, m: int) -> int: ...
+
+
+@wp.func
+def _attach_face_at(pt: Polytope, idx: int, v1: int, v2: int, v3: int) -> float:
+  """_attach_face at face idx, before the faces up to it are counted in pt.nface."""
+  if idx >= pt.face.shape[0]:
+    return 0.0
+  p1 = pt.vert[2 * v1] - pt.vert[2 * v1 + 1]
+  p2 = pt.vert[2 * v2] - pt.vert[2 * v2 + 1]
+  p3 = pt.vert[2 * v3] - pt.vert[2 * v3 + 1]
+  r, ret = _project_origin_plane(p3, p2, p1)
+  if ret:
+    return 0.0
+  if wp.dot(r, p1 - pt.center) < 0.0:
+    r = -r
+  face = v1 + (v2 << 10) + (v3 << 20)
+  pt.face[idx] = face
+  pt.face_pr[idx] = r
+  pt.face_norm2[idx] = wp.dot(r, r)
+  return pt.face_norm2[idx]
+
+
+@wp.func
+def _epa_warp(
+  # In:
+  tolerance: float,
+  epa_iterations: int,
+  pt: Polytope,
+  geom1: Geom,
+  geom2: Geom,
+  geomtype1: int,
+  geomtype2: int,
+  is_discrete: bool,
+  warn_overflow: bool,
+  worldid: int,
+  lane: int,
+  # Data out:
+  overflow_out: wp.array[int],
+) -> Tuple[float, wp.vec3, wp.vec3, int]:
+  """_epa on a warp: the lanes split the loops over faces, vertices and horizon edges.
+
+  All 32 lanes call it with the same polytope; the rest runs on every lane with the same values.
+  """
+  upper = FLOAT_MAX
+  upper2 = FLOAT_MAX
+  idx = int(-1)
+  pidx = int(-1)
+  epsilon = wp.where(is_discrete, MIN_EPATOL, tolerance)
+  nvalid = pt.nface
+  overflowed = int(0)
+
+  epa_iterations = wp.min(epa_iterations, 1000)
+  for _ in range(epa_iterations):
+    pidx = idx
+    _syncwarp()
+
+    # the face closest to the origin: the first face of least norm2 among the valid faces
+    li = int(-1)
+    lv = float(FLOAT_MAX)
+    for i in range(lane, pt.nface, 32):
+      fi = pt.face[i]
+      n2 = pt.face_norm2[i]
+      if not _is_invalid_face(fi) and n2 < lv:
+        li = i
+        lv = n2
+    for k in range(5):
+      ov = _xor_f(lv, 16 >> k)
+      oi = _xor_i(li, 16 >> k)
+      if oi >= 0 and (li < 0 or ov < lv or (ov == lv and oi < li)):
+        lv = ov
+        li = oi
+    idx = li
+    lower2 = wp.where(idx >= 0, lv, FLOAT_MAX)
+
+    if lower2 > upper2 or idx < 0:
+      idx = pidx
+      break
+
+    if lower2 <= 0.0:
+      break
+
+    lower = wp.sqrt(lower2)
+    wi = pt.nvert
+    face_pr = pt.face_pr[idx]
+    i1, i2 = _epa_support(pt, wi, geom1, geom2, geomtype1, geomtype2, face_pr / lower)
+    w = pt.vert[2 * wi] - pt.vert[2 * wi + 1]
+    geom1.index = i1
+    geom2.index = i2
+    pt.nvert += 1
+
+    upper_k = wp.dot(face_pr, w) / lower
+    if upper_k < upper:
+      upper = upper_k
+      upper2 = upper * upper
+
+    if upper - lower < epsilon:
+      break
+
+    if is_discrete:
+      vi1 = pt.vert_index[2 * wi]
+      vi2 = pt.vert_index[2 * wi + 1]
+      rep = int(0)
+      for i in range(lane, pt.nvert - 1, 32):
+        if pt.vert_index[2 * i] == vi1 and pt.vert_index[2 * i + 1] == vi2:
+          rep = 1
+      if _ballot(rep) != wp.uint32(0):
+        break
+
+    nvalid -= 1
+    pt.face[idx] = _delete_face(pt.face[idx])
+    face = _get_face_verts(pt.face[idx])
+    pt.nhorizon = _add_edge(pt, face[0], face[1])
+    pt.nhorizon = _add_edge(pt, face[1], face[2])
+    pt.nhorizon = _add_edge(pt, face[2], face[0])
+    if pt.nhorizon == -1:
+      overflowed = 1
+      idx = -1
+      break
+
+    # horizon for w: the visible faces of each chunk of 32, in order
+    nf = pt.nface
+    for base in range(0, nf, 32):
+      i = base + lane
+      vis = int(0)
+      if i < nf:
+        fi = pt.face[i]
+        if not _is_face_deleted(fi) and wp.dot(pt.face_pr[i], w) - pt.face_norm2[i] > 1e-10:
+          vis = 1
+      mask = _ballot(vis)
+      while mask != wp.uint32(0):
+        j = base + _lowbit(mask)
+        mask = mask & (mask - wp.uint32(1))
+        fj = pt.face[j]
+        nvalid = wp.where(_is_invalid_face(fj), nvalid, nvalid - 1)
+        pt.face[j] = _delete_face(fj)
+        face = _get_face_verts(pt.face[j])
+        pt.nhorizon = _add_edge(pt, face[0], face[1])
+        pt.nhorizon = _add_edge(pt, face[1], face[2])
+        pt.nhorizon = _add_edge(pt, face[2], face[0])
+        if pt.nhorizon == -1:
+          overflowed = 1
+          idx = -1
+          break
+      if idx == -1:
+        break
+
+    # insert w as new vertex and attach faces along the horizon (a face per lane)
+    _syncwarp()
+    nh = pt.nhorizon
+    for base in range(0, nh, 32):
+      i = base + lane
+      dist2 = float(1.0)
+      if i < nh:
+        edge = _get_edge(pt.horizon[i])
+        dist2 = _attach_face_at(pt, pt.nface + lane, wi, edge[0], edge[1])
+      ok = i < nh and dist2 >= lower2 and dist2 <= upper2
+      if i < nh and not ok and dist2 != 0.0:
+        pt.face[pt.nface + lane] = _invalidate_face(pt.face[pt.nface + lane])
+      zero = _ballot(int(i < nh and dist2 == 0.0))
+      valid = _ballot(int(ok))
+      if zero != wp.uint32(0):
+        z = _lowbit(zero)
+        nvalid += _popcount(valid & ((wp.uint32(1) << wp.uint32(z)) - wp.uint32(1)))
+        pt.nface += z
+        idx = -1
+        break
+      nvalid += _popcount(valid)
+      pt.nface += wp.min(32, nh - base)
+
+    if nvalid == 0 or idx == -1:
+      break
+
+    pt.nhorizon = 0
+
+  if overflowed:
+    if warn_overflow and lane == 0:
+      wp.printf(
+        "Warning: EPA horizon = %d isn't large enough.\n"
+        "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.EPA_HORIZON (or = 0 for all)\n",
+        pt.horizon.shape[0],
+      )
+    wp.atomic_or(overflow_out, worldid, OverflowType.EPA_HORIZON)
+
+  _syncwarp()
+  if idx > -1:
+    x1, x2, dist = _epa_witness(pt, geom1, geom2, geomtype1, geomtype2, idx)
+    return dist, x1, x2, idx
+  return 0.0, wp.vec3(), wp.vec3(), -1
+
+
 @wp.func
 def _area4(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> float:
   """Computes area of a quadrilateral embedded in 3D space."""
@@ -2946,6 +3158,110 @@ def epa_phase(
   is_discrete = _discrete_geoms(geomtype1, geomtype2) and (geom1.margin == 0.0 and geom2.margin == 0.0)
   dist, x1, x2, idx = _epa(
     tolerance, epa_iterations, pt, geom1, geom2, geomtype1, geomtype2, is_discrete, warn_overflow, worldid, overflow_out
+  )
+  if idx == -1:
+    return FLOAT_MAX, 0, wp.vec3(), wp.vec3(), -1
+
+  if not _supports_multiccd(geom1, geom2, geomtype1, geomtype2):
+    idx = -1
+
+  return dist, 1, x1, x2, idx
+
+
+@wp.func
+def epa_phase_warp(
+  # In:
+  tolerance: float,
+  epa_iterations: int,
+  result: GJKResult,
+  geom1: Geom,
+  geom2: Geom,
+  geomtype1: int,
+  geomtype2: int,
+  vert: wp.array[wp.vec3],
+  vert_index: wp.array[int],
+  face: wp.array[int],
+  face_pr: wp.array[wp.vec3],
+  face_norm2: wp.array[float],
+  horizon: wp.array[int],
+  warn_overflow: bool,
+  worldid: int,
+  lane: int,
+  # Data out:
+  overflow_out: wp.array[int],
+) -> Tuple[float, int, wp.vec3, wp.vec3, int]:
+  """epa_phase on a warp (_epa_warp); every lane gets the result."""
+  pt = Polytope()
+  pt.nface = 0
+  pt.nvert = 0
+  pt.nhorizon = 0
+  pt.vert = vert
+  pt.vert_index = vert_index
+  pt.face = face
+  pt.face_pr = face_pr
+  pt.face_norm2 = face_norm2
+  pt.horizon = horizon
+
+  if result.dim == 2:
+    pt, new_result = _polytope2(
+      pt,
+      result.simplex,
+      result.simplex1,
+      result.simplex2,
+      result.simplex_index1,
+      result.simplex_index2,
+      geom1,
+      geom2,
+      geomtype1,
+      geomtype2,
+    )
+    if pt.status == -1:
+      result.simplex = new_result.simplex
+      result.simplex1 = new_result.simplex1
+      result.simplex2 = new_result.simplex2
+      result.simplex_index1 = new_result.simplex_index1
+      result.simplex_index2 = new_result.simplex_index2
+      result.dim = 3
+  elif result.dim == 4:
+    pt, new_result = _polytope4(
+      pt,
+      result.simplex,
+      result.simplex1,
+      result.simplex2,
+      result.simplex_index1,
+      result.simplex_index2,
+    )
+    if pt.status == -1:
+      result.simplex = new_result.simplex
+      result.simplex1 = new_result.simplex1
+      result.simplex2 = new_result.simplex2
+      result.simplex_index1 = new_result.simplex_index1
+      result.simplex_index2 = new_result.simplex_index2
+      result.dim = 3
+
+  # polytope2 and polytope4 may need to fallback here
+  if result.dim == 3:
+    pt = _polytope3(
+      pt,
+      result.dist,
+      result.simplex,
+      result.simplex1,
+      result.simplex2,
+      result.simplex_index1,
+      result.simplex_index2,
+      geom1,
+      geom2,
+      geomtype1,
+      geomtype2,
+    )
+
+  # origin on boundary (objects are not considered penetrating)
+  if pt.status:
+    return result.dist, 1, result.x1, result.x2, -1
+
+  is_discrete = _discrete_geoms(geomtype1, geomtype2) and (geom1.margin == 0.0 and geom2.margin == 0.0)
+  dist, x1, x2, idx = _epa_warp(
+    tolerance, epa_iterations, pt, geom1, geom2, geomtype1, geomtype2, is_discrete, warn_overflow, worldid, lane, overflow_out
   )
   if idx == -1:
     return FLOAT_MAX, 0, wp.vec3(), wp.vec3(), -1
