@@ -1254,11 +1254,42 @@ def ccd_kernel_builder(
 _SORT = __import__("os").environ.get("MJW_CCD_SORT", "1") == "1"
 _HF_GRID = __import__("os").environ.get("MJW_HF_GRID", "1") == "1"
 _SORT_MAXKEY = 1 << 22
+_SCAN_TILE = 1024
+_SCAN_BLOCKS = _SORT_MAXKEY // _SCAN_TILE
+
+
+@wp.kernel(enable_backward=False)
+def _scan_tiles(
+  # In:
+  count_in: wp.array[int],
+  # Out:
+  offset_out: wp.array[int],
+  block_sum_out: wp.array[int],
+):
+  """Exclusive scan within tiles of the counts, and the tiles' sums."""
+  bid = wp.tid()
+  t = wp.tile_load(count_in, shape=_SCAN_TILE, offset=bid * _SCAN_TILE)
+  wp.tile_store(offset_out, wp.tile_scan_exclusive(t), offset=bid * _SCAN_TILE)
+  wp.tile_store(block_sum_out, wp.tile_sum(t), offset=bid)
+
+
+@wp.kernel(enable_backward=False)
+def _scan_blocks(
+  # In:
+  block_sum_in: wp.array[int],
+  # Out:
+  block_offset_out: wp.array[int],
+):
+  """Exclusive scan of the tiles' sums (array_scan allocates: not in conditional graph bodies)."""
+  t = wp.tile_load(block_sum_in, shape=_SCAN_BLOCKS)
+  wp.tile_store(block_offset_out, wp.tile_scan_exclusive(t))
+
+
 _SORT_BUF = {}
 
 
 @wp.kernel(enable_backward=False)
-def _pair_rank(
+def _pair_tally(
   # In:
   ngeom: int,
   nthread: int,
@@ -1267,11 +1298,10 @@ def _pair_rank(
   collision_pair_in: wp.array[wp.vec2i],
   # Out:
   count_out: wp.array[int],
-  rank_out: wp.array[int],
 ):
   for cid in range(wp.tid(), wp.min(ncollision_in[0], naconmax_in), nthread):
     p = collision_pair_in[cid]
-    rank_out[cid] = wp.atomic_add(count_out, p[0] * ngeom + p[1], 1)  # kernel_analyzer: ignore[atomic]
+    wp.atomic_add(count_out, p[0] * ngeom + p[1], 1)  # kernel_analyzer: ignore[atomic]
 
 
 @wp.kernel(enable_backward=False)
@@ -1282,14 +1312,16 @@ def _pair_scatter(
   naconmax_in: int,
   ncollision_in: wp.array[int],
   collision_pair_in: wp.array[wp.vec2i],
-  offset_in: wp.array[int],
-  rank_in: wp.array[int],
+  block_offset_in: wp.array[int],
   # Out:
+  offset_out: wp.array[int],
   order_out: wp.array[int],
 ):
   for cid in range(wp.tid(), wp.min(ncollision_in[0], naconmax_in), nthread):
     p = collision_pair_in[cid]
-    order_out[offset_in[p[0] * ngeom + p[1]] + rank_in[cid]] = cid
+    key = p[0] * ngeom + p[1]
+    slot = wp.atomic_add(offset_out, key, 1)  # kernel_analyzer: ignore[atomic]
+    order_out[slot + block_offset_in[key // _SCAN_TILE]] = cid
 
 
 def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp.array | None:
@@ -1310,15 +1342,18 @@ def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp
       wp.zeros(nkey, dtype=int, device=dev),
       wp.zeros(nkey, dtype=int, device=dev),
       wp.zeros(n, dtype=int, device=dev),
-      wp.zeros(n, dtype=int, device=dev),
+      wp.zeros(_SCAN_BLOCKS, dtype=int, device=dev),
+      wp.zeros(_SCAN_BLOCKS, dtype=int, device=dev),
     )
-  _, count, offset, rank, order = _SORT_BUF[key]
+  _, count, offset, order, block_sum, block_offset = _SORT_BUF[key]
   nthread = min(ctx.collision_pair.shape[0], 256 * 8 * d.ncollision.device.sm_count)
   count.zero_()
   ins = [m.ngeom, nthread, d.naconmax, d.ncollision, ctx.collision_pair]
-  wp.launch(_pair_rank, dim=nthread, inputs=ins, outputs=[count, rank])
-  wp.utils.array_scan(count, offset, inclusive=False)
-  wp.launch(_pair_scatter, dim=nthread, inputs=[*ins, offset, rank], outputs=[order])
+  wp.launch(_pair_tally, dim=nthread, inputs=ins, outputs=[count])
+  ntile = (nkey + _SCAN_TILE - 1) // _SCAN_TILE
+  wp.launch_tiled(_scan_tiles, dim=ntile, inputs=[count], outputs=[offset, block_sum], block_dim=256)
+  wp.launch_tiled(_scan_blocks, dim=1, inputs=[block_sum], outputs=[block_offset], block_dim=1024)
+  wp.launch(_pair_scatter, dim=nthread, inputs=[*ins, block_offset], outputs=[offset, order])
   return order
 
 
