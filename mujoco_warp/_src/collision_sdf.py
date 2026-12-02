@@ -37,6 +37,9 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
+_OCT_MID = __import__("os").environ.get("MJW_OCT_MID", "1") == "1"
+
+
 @wp.struct
 class OptimizationParams:
   rel_mat: wp.mat33
@@ -351,8 +354,6 @@ def find_oct(
     ):
       continue
 
-    coord = wp.cw_div(p - vmin, vmax - vmin)
-
     # check if the node is a leaf
     # child indices are relative to root (mesh_octadr offset)
     child0 = oct_child[node][0]
@@ -367,6 +368,7 @@ def find_oct(
       & int(oct_child[node][6] == -1)
       & int(oct_child[node][7] == -1)
     ) != 0:
+      coord = wp.cw_div(p - vmin, vmax - vmin)
       if not grad:
         for j in range(8):
           rx[j] = (
@@ -390,9 +392,17 @@ def find_oct(
 
     # compute which of 8 children to visit next
     # child indices are stored relative to mesh_octadr, add root offset
-    x = 0 if coord[0] < 0.5 else 1
-    y = 0 if coord[1] < 0.5 else 1
-    z = 0 if coord[2] < 0.5 else 1
+    if wp.static(_OCT_MID):
+      # (the child by the midplanes: as coord < 0.5 except within an ulp of a midplane)
+      c = oct_aabb[node, 0]
+      x = 0 if p[0] < c[0] else 1
+      y = 0 if p[1] < c[1] else 1
+      z = 0 if p[2] < c[2] else 1
+    else:
+      coord = wp.cw_div(p - vmin, vmax - vmin)
+      x = 0 if coord[0] < 0.5 else 1
+      y = 0 if coord[1] < 0.5 else 1
+      z = 0 if coord[2] < 0.5 else 1
     child = oct_child[node][4 * z + 2 * y + x]
     stack = child + root if child != -1 else -1
 
