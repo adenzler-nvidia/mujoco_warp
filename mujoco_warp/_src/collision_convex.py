@@ -1339,16 +1339,16 @@ def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp
   if not _SORT or nkey > _SORT_MAXKEY or d.ncollision.device.is_cpu:
     return None
   # (per Data: the collision context is made anew each step)
-  key = id(d.ncollision)
+  key = id(d.contact.dist)  # (not d.ncollision: the sleep path collides a copy of Data with its own)
   buf = _SORT_BUF.get(key)
-  if buf is None or buf[0] is not d.ncollision:
+  if buf is None or buf[0] is not d.contact.dist:
     dev = d.ncollision.device
     # (an optimization, so not when memory is tight: the rest of the first step still allocates)
     if dev.free_memory < 4 * (d.naconmax + 2 * nkey) + max(_SORT_HEADROOM, 0.15 * dev.total_memory):
-      _SORT_BUF[key] = (d.ncollision, None)
+      _SORT_BUF[key] = (d.contact.dist, None)
       return None
     buf = (
-      d.ncollision,
+      d.contact.dist,
       wp.zeros(nkey, dtype=int, device=dev),
       wp.zeros(nkey, dtype=int, device=dev),
       wp.zeros(d.naconmax, dtype=int, device=dev),
