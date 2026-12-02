@@ -1300,6 +1300,94 @@ class GJKTest(parameterized.TestCase):
     # dir = (0, 1, eps): expect prism[5] + margin offset
     np.testing.assert_allclose(result[3], prism[5], rtol=1e-5)
 
+  def test_hfield_capsule_separated(self):
+    """A capsule above a height field prism is separated (GJK stops with the core distance)."""
+    # fmt: off
+    prism = mat63(
+      -0.455696106, -0.455696106, -0.0500000007,
+      -0.455696106, -0.556962013, -0.0500000007,
+      -0.354430288, -0.455696106, -0.0500000007,
+      -0.455696106, -0.455696106, 0.0772549063,
+      -0.455696106, -0.556962013, 0.0749019608,
+      -0.354430288, -0.455696106, 0.0721568689,
+    )
+    rot = wp.mat33(
+      -0.37963444, 0.403060079, -0.832718611,
+      0.702328205, 0.711442888, 0.0241693407,
+      0.602173448, -0.575666249, -0.553168654,
+    )
+    # fmt: on
+    epa_iterations = 35
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      prism_in: mat63,
+      rot_in: wp.mat33,
+      vert: wp.array2d[wp.vec3],
+      vert_index: wp.array2d[int],
+      face: wp.array2d[int],
+      face_pr: wp.array2d[wp.vec3],
+      face_norm2: wp.array2d[float],
+      horizon: wp.array2d[int],
+      overflow: wp.array[int],
+      dist_out: wp.array[float],
+    ):
+      geom1 = Geom()
+      geom1.pos = wp.vec3(0.0)
+      geom1.rot = wp.identity(n=3, dtype=float)
+      geom1.polyvert = prism_in
+      geom1.index = -1
+      geom2 = Geom()
+      geom2.pos = wp.vec3(-0.329792559, -0.534026861, 0.122186467)
+      geom2.rot = rot_in
+      geom2.size = wp.vec3(0.01, 0.091, 0.0)
+      geom2.index = -1
+      x1 = (prism_in[0] + prism_in[1] + prism_in[2] + prism_in[3] + prism_in[4] + prism_in[5]) / 6.0
+      d, _n, _x1, _x2, _i = ccd(
+        1.0e-6,
+        0.0,
+        35,
+        epa_iterations,
+        geom1,
+        geom2,
+        GeomType.HFIELD,
+        GeomType.CAPSULE,
+        x1,
+        geom2.pos,
+        vert[0],
+        vert_index[0],
+        face[0],
+        face_pr[0],
+        face_norm2[0],
+        horizon[0],
+        False,
+        0,
+        overflow,
+      )
+      dist_out[0] = d
+
+    nvert = 10 + 2 * epa_iterations
+    nface = 6 + MJ_MAX_EPAFACES * epa_iterations
+    dist_out = wp.zeros(1, dtype=float)
+    wp.launch(
+      _kernel,
+      dim=1,
+      inputs=[
+        prism,
+        rot,
+        wp.zeros((1, nvert), dtype=wp.vec3),
+        wp.zeros((1, nvert), dtype=int),
+        wp.zeros((1, nface), dtype=int),
+        wp.zeros((1, nface), dtype=wp.vec3),
+        wp.zeros((1, nface), dtype=float),
+        wp.zeros((1, MJ_MAX_EPAHORIZON), dtype=int),
+        wp.zeros(1, dtype=int),
+      ],
+      outputs=[dist_out],
+    )
+    # the capsule's segment is 17.7 mm from the prism (radius 10 mm)
+    self.assertGreater(dist_out.numpy()[0], 0.0)
+
   def test_mesh_support(self):
     """Test support function hill climb for mesh geoms."""
     # capped square antiprism: vertices with 4 and 5 neighbors
