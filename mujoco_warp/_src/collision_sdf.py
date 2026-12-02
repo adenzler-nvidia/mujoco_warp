@@ -40,9 +40,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 _OCT_MID = __import__("os").environ.get("MJW_OCT_MID", "1") == "1"
 
 
-_OCT_NATIVE = __import__("os").environ.get("MJW_OCT_NATIVE", "1") == "1"
-
-
 @wp.struct
 class OptimizationParams:
   rel_mat: wp.mat33
@@ -325,43 +322,6 @@ def user_sdf_grad(p: wp.vec3, attr: vec_pluginattr, sdf_type: int) -> wp.vec3:
   return wp.vec3(0.0)
 
 
-_OCT_SRC = """
-// find_oct's descent over raw pointers (vector loads of the children): the leaf containing p, -1 for an invalid
-// node, -2 if not found
-const char* cb = (const char*)oct_child.data;
-const char* ab = (const char*)oct_aabb.data;
-const size_t cs = oct_child.strides[0], as0 = oct_aabb.strides[0], as1 = oct_aabb.strides[1];
-const float eps = 1e-6f;
-int node = root;
-for (int it = 0; it < 100; it++) {
-  if (node == -1) return -1;
-  const float* c = (const float*)(ab + (size_t)node * as0);
-  const float* h = (const float*)(ab + (size_t)node * as0 + as1);
-  const float c0 = c[0], c1 = c[1], c2 = c[2], h0 = h[0], h1 = h[1], h2 = h[2];
-  const float lo0 = c0 - h0, lo1 = c1 - h1, lo2 = c2 - h2, hi0 = c0 + h0, hi1 = c1 + h1, hi2 = c2 + h2;
-  if (p.c[0] + eps < lo0 || p.c[0] - eps > hi0 || p.c[1] + eps < lo1 || p.c[1] - eps > hi1 || p.c[2] + eps < lo2 ||
-      p.c[2] - eps > hi2)
-    return -2;  // (find_oct retries the same node until it gives up)
-  const int* kp = (const int*)(cb + (size_t)node * cs);
-#if defined(__CUDA_ARCH__)
-  const int4 k0 = *(const int4*)kp, k1 = *(const int4*)(kp + 4);
-  const int k[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
-#else
-  const int k[8] = {kp[0], kp[1], kp[2], kp[3], kp[4], kp[5], kp[6], kp[7]};
-#endif
-  if ((k[0] & k[1] & k[2] & k[3] & k[4] & k[5] & k[6] & k[7]) == -1) return node;
-  const int x = p.c[0] < c0 ? 0 : 1, y = p.c[1] < c1 ? 0 : 1, z = p.c[2] < c2 ? 0 : 1;
-  const int child = k[4 * z + 2 * y + x];
-  node = child != -1 ? child + root : -1;
-}
-return -2;
-"""
-
-
-@wp.func_native(_OCT_SRC)
-def _oct_descend(oct_child: wp.array[vec8i], oct_aabb: wp.array2d[wp.vec3], p: wp.vec3, root: int) -> int: ...
-
-
 @wp.func
 def find_oct(
   oct_child: wp.array[vec8i], oct_aabb: wp.array2d[wp.vec3], p: wp.vec3, grad: bool, root: int
@@ -372,17 +332,6 @@ def find_oct(
   ry = vec8(0.0)
   rz = vec8(0.0)
   eps = 1e-6
-
-  if wp.static(_OCT_NATIVE):
-    leaf = _oct_descend(oct_child, oct_aabb, p, root)
-    if leaf == -1:
-      wp.printf("ERROR: Invalid node number\n")
-      return -1, (rx, ry, rz)
-    if leaf == -2:
-      wp.print("ERROR: Node not found\n")
-      return -1, (rx, ry, rz)
-    niter = int(1)
-    stack = leaf
 
   while niter > 0:
     niter -= 1
