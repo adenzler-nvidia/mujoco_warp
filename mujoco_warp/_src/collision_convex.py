@@ -236,6 +236,7 @@ def ccd_hfield_kernel_builder(
     epa_norm2_in: wp.array2d[float],
     epa_horizon_in: wp.array2d[int],
     nccd_in: wp.array[int],
+    grid_stride_in: int,
     # Data out:
     contact_dist_out: wp.array[float],
     contact_pos_out: wp.array[wp.vec3],
@@ -256,202 +257,176 @@ def ccd_hfield_kernel_builder(
     # Data out:
     overflow_out: wp.array[int],
   ):
-    collisionid = wp.tid()
-    if collisionid >= ncollision_in[0]:
-      return
-    if collision_order_in:  # (_pair_order)
-      collisionid = collision_order_in[collisionid]
+    # a few waves striding over the candidates: each thread's large local frame is set up once
+    for icol in range(wp.tid(), wp.min(ncollision_in[0], naconmax_in), grid_stride_in):
+      collisionid = icol
+      if collision_order_in:  # (_pair_order)
+        collisionid = collision_order_in[icol]
 
-    geoms = collision_pair_in[collisionid]
-    g1 = geoms[0]
-    g2 = geoms[1]
+      geoms = collision_pair_in[collisionid]
+      g1 = geoms[0]
+      g2 = geoms[1]
 
-    if geom_type[g1] != geomtype1 or geom_type[g2] != geomtype2:
-      return
+      if geom_type[g1] != geomtype1 or geom_type[g2] != geomtype2:
+        continue
 
-    worldid = collision_worldid_in[collisionid]
+      worldid = collision_worldid_in[collisionid]
 
-    # height field filter
-    no_hf_collision, xmin, xmax, ymin, ymax, zmin, zmax = _hfield_filter(
-      geom_type,
-      geom_dataid,
-      geom_size,
-      geom_rbound,
-      geom_margin,
-      mesh_vertadr,
-      mesh_vertnum,
-      mesh_graphadr,
-      mesh_vert,
-      mesh_graph,
-      hfield_size,
-      geom_xpos_in,
-      geom_xquat_in,
-      worldid,
-      g1,
-      g2,
-    )
-    if no_hf_collision:
-      return
+      # height field filter
+      no_hf_collision, xmin, xmax, ymin, ymax, zmin, zmax = _hfield_filter(
+        geom_type,
+        geom_dataid,
+        geom_size,
+        geom_rbound,
+        geom_margin,
+        mesh_vertadr,
+        mesh_vertnum,
+        mesh_graphadr,
+        mesh_vert,
+        mesh_graph,
+        hfield_size,
+        geom_xpos_in,
+        geom_xquat_in,
+        worldid,
+        g1,
+        g2,
+      )
+      if no_hf_collision:
+        continue
 
-    ccdid = wp.atomic_add(nccd_in, wp.static(geomgeomid), 1)  # kernel_analyzer: ignore[atomic]
-    if ccdid >= naccdmax_in:
-      if wp.static(bool(warn_overflow & OverflowType.CCD)):
-        wp.printf(
-          "CCD overflow - please increase naccdmax beyond %u\n"
-          "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.CCD (or = 0 for all)\n",
-          naccdmax_in,
-        )
-      wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.CCD))
-      return
+      ccdid = wp.atomic_add(nccd_in, wp.static(geomgeomid), 1)  # kernel_analyzer: ignore[atomic]
+      if ccdid >= naccdmax_in:
+        if wp.static(bool(warn_overflow & OverflowType.CCD)):
+          wp.printf(
+            "CCD overflow - please increase naccdmax beyond %u\n"
+            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.CCD (or = 0 for all)\n",
+            naccdmax_in,
+          )
+        wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.CCD))
+        continue
 
-    _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
-      geom_condim,
-      geom_priority,
-      geom_solmix,
-      geom_solref,
-      geom_solimp,
-      geom_friction,
-      geom_margin,
-      geom_gap,
-      geom_adhesion,
-      pair_dim,
-      pair_solref,
-      pair_solreffriction,
-      pair_solimp,
-      pair_margin,
-      pair_gap,
-      pair_adhesion,
-      pair_friction,
-      collision_pair_in,
-      collision_pairid_in,
-      collisionid,
-      worldid,
-    )
+      _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
+        geom_condim,
+        geom_priority,
+        geom_solmix,
+        geom_solref,
+        geom_solimp,
+        geom_friction,
+        geom_margin,
+        geom_gap,
+        geom_adhesion,
+        pair_dim,
+        pair_solref,
+        pair_solreffriction,
+        pair_solimp,
+        pair_margin,
+        pair_gap,
+        pair_adhesion,
+        pair_friction,
+        collision_pair_in,
+        collision_pairid_in,
+        collisionid,
+        worldid,
+      )
 
-    geom1, geom2 = geom_collision_pair(
-      geom_type,
-      geom_dataid,
-      geom_size,
-      mesh_vertadr,
-      mesh_vertnum,
-      mesh_graphadr,
-      mesh_vert,
-      mesh_graph,
-      mesh_polynum,
-      mesh_polyadr,
-      mesh_polynormal,
-      mesh_polyvertadr,
-      mesh_polyvertnum,
-      mesh_polyvert,
-      mesh_polymapadr,
-      mesh_polymapnum,
-      mesh_polymap,
-      geom_xpos_in,
-      geom_xquat_in,
-      geoms,
-      worldid,
-    )
+      geom1, geom2 = geom_collision_pair(
+        geom_type,
+        geom_dataid,
+        geom_size,
+        mesh_vertadr,
+        mesh_vertnum,
+        mesh_graphadr,
+        mesh_vert,
+        mesh_graph,
+        mesh_polynum,
+        mesh_polyadr,
+        mesh_polynormal,
+        mesh_polyvertadr,
+        mesh_polyvertnum,
+        mesh_polyvert,
+        mesh_polymapadr,
+        mesh_polymapnum,
+        mesh_polymap,
+        geom_xpos_in,
+        geom_xquat_in,
+        geoms,
+        worldid,
+      )
 
-    # transform geom2 into heightfield frame
-    hf_pos = geom_xpos_in[worldid, g1]
-    hf_mat = quat_to_mat(geom_xquat_in[worldid, g1])
-    hf_matT = wp.transpose(hf_mat)
+      # transform geom2 into heightfield frame
+      hf_pos = geom_xpos_in[worldid, g1]
+      hf_mat = quat_to_mat(geom_xquat_in[worldid, g1])
+      hf_matT = wp.transpose(hf_mat)
 
-    geom2.pos = hf_matT @ (geom2.pos - hf_pos)
-    geom2.rot = hf_matT @ geom2.rot
+      geom2.pos = hf_matT @ (geom2.pos - hf_pos)
+      geom2.rot = hf_matT @ geom2.rot
 
-    # geom1 has identity pose
-    geom1.pos = wp.vec3(0.0, 0.0, 0.0)
-    geom1.rot = wp.identity(n=3, dtype=float)
+      # geom1 has identity pose
+      geom1.pos = wp.vec3(0.0, 0.0, 0.0)
+      geom1.rot = wp.identity(n=3, dtype=float)
 
-    # see MuJoCo mjc_ConvexHField
-    geom1_dataid = geom_dataid[worldid % geom_dataid.shape[0], g1]
+      # see MuJoCo mjc_ConvexHField
+      geom1_dataid = geom_dataid[worldid % geom_dataid.shape[0], g1]
 
-    # height field subgrid
-    nrow = hfield_nrow[geom1_dataid]
-    ncol = hfield_ncol[geom1_dataid]
-    size = hfield_size[geom1_dataid]
+      # height field subgrid
+      nrow = hfield_nrow[geom1_dataid]
+      ncol = hfield_ncol[geom1_dataid]
+      size = hfield_size[geom1_dataid]
 
-    # subgrid
-    x_scale = 0.5 * float(ncol - 1) / size[0]
-    y_scale = 0.5 * float(nrow - 1) / size[1]
-    cmin = wp.max(0, int(wp.floor((xmin + size[0]) * x_scale)))
-    cmax = wp.min(ncol - 1, int(wp.ceil((xmax + size[0]) * x_scale)))
-    rmin = wp.max(0, int(wp.floor((ymin + size[1]) * y_scale)))
-    rmax = wp.min(nrow - 1, int(wp.ceil((ymax + size[1]) * y_scale)))
+      # subgrid
+      x_scale = 0.5 * float(ncol - 1) / size[0]
+      y_scale = 0.5 * float(nrow - 1) / size[1]
+      cmin = wp.max(0, int(wp.floor((xmin + size[0]) * x_scale)))
+      cmax = wp.min(ncol - 1, int(wp.ceil((xmax + size[0]) * x_scale)))
+      rmin = wp.max(0, int(wp.floor((ymin + size[1]) * y_scale)))
+      rmax = wp.min(nrow - 1, int(wp.ceil((ymax + size[1]) * y_scale)))
 
-    dx = (2.0 * size[0]) / float(ncol - 1)
-    dy = (2.0 * size[1]) / float(nrow - 1)
-    dr = wp.vec2i(1, 0)
+      dx = (2.0 * size[0]) / float(ncol - 1)
+      dy = (2.0 * size[1]) / float(nrow - 1)
+      dr = wp.vec2i(1, 0)
 
-    prism = mat63()
+      prism = mat63()
 
-    # set zbottom value using base size
-    prism[0, 2] = -size[3]
-    prism[1, 2] = -size[3]
-    prism[2, 2] = -size[3]
+      # set zbottom value using base size
+      prism[0, 2] = -size[3]
+      prism[1, 2] = -size[3]
+      prism[2, 2] = -size[3]
 
-    adr = hfield_adr[geom1_dataid]
+      adr = hfield_adr[geom1_dataid]
 
-    hfield_contact_dist = vec_maxconpair()
-    hfield_contact_pos = mat_maxconpair()
-    hfield_contact_normal = mat_maxconpair()
-    min_dist = float(MJ_MAXVAL)
-    min_normal = wp.vec3(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL)
-    min_pos = wp.vec3(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL)
-    min_id = int(-1)
+      hfield_contact_dist = vec_maxconpair()
+      hfield_contact_pos = mat_maxconpair()
+      hfield_contact_normal = mat_maxconpair()
+      min_dist = float(MJ_MAXVAL)
+      min_normal = wp.vec3(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL)
+      min_pos = wp.vec3(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL)
+      min_id = int(-1)
 
-    # geom1 margin added to z-axis of hfield prism top points below
-    geom2.margin = margin
+      # geom1 margin added to z-axis of hfield prism top points below
+      geom2.margin = margin
 
-    # EPA memory
-    epa_vert = epa_vert_in[ccdid]
-    epa_vert_index = epa_vert_index_in[ccdid]
-    epa_face = epa_face_in[ccdid]
-    epa_pr = epa_pr_in[ccdid]
-    epa_norm2 = epa_norm2_in[ccdid]
-    epa_horizon = epa_horizon_in[ccdid]
+      # EPA memory
+      epa_vert = epa_vert_in[ccdid]
+      epa_vert_index = epa_vert_index_in[ccdid]
+      epa_face = epa_face_in[ccdid]
+      epa_pr = epa_pr_in[ccdid]
+      epa_norm2 = epa_norm2_in[ccdid]
+      epa_horizon = epa_horizon_in[ccdid]
 
-    collision_pairid = collision_pairid_in[collisionid]
+      collision_pairid = collision_pairid_in[collisionid]
 
-    # process all prisms in subgrid
-    count = int(0)
-    noverflow = int(0)
-    for r in range(rmin, rmax):
-      if noverflow > 0:
-        break
-
-      # pre-initialize first 2 vertices
-      for init_i in range(2):
-        x = dx * float(cmin) - size[0]
-        y = dy * float(r + dr[init_i]) - size[1]
-        z = hfield_data[adr + (r + dr[init_i]) * ncol + cmin] * size[2] + margin
-
-        prism[0] = prism[1]
-        prism[1] = prism[2]
-        prism[3] = prism[4]
-        prism[4] = prism[5]
-
-        prism[2, 0] = x
-        prism[5, 0] = x
-        prism[2, 1] = y
-        prism[5, 1] = y
-        prism[5, 2] = z
-
-      for c in range(cmin + 1, cmax + 1):
+      # process all prisms in subgrid
+      count = int(0)
+      noverflow = int(0)
+      for r in range(rmin, rmax):
         if noverflow > 0:
           break
 
-        # add both triangles from this cell
-        for i in range(2):
-          if count >= MJ_MAXCONPAIR:
-            noverflow = 1
-            break
-
-          # add vert
-          x = dx * float(c) - size[0]
-          y = dy * float(r + dr[i]) - size[1]
-          z = hfield_data[adr + (r + dr[i]) * ncol + c] * size[2] + margin
+        # pre-initialize first 2 vertices
+        for init_i in range(2):
+          x = dx * float(cmin) - size[0]
+          y = dy * float(r + dr[init_i]) - size[1]
+          z = hfield_data[adr + (r + dr[init_i]) * ncol + cmin] * size[2] + margin
 
           prism[0] = prism[1]
           prism[1] = prism[2]
@@ -464,291 +439,319 @@ def ccd_hfield_kernel_builder(
           prism[5, 1] = y
           prism[5, 2] = z
 
-          # prism height test
-          if prism[3, 2] < zmin and prism[4, 2] < zmin and prism[5, 2] < zmin:
-            continue
+        for c in range(cmin + 1, cmax + 1):
+          if noverflow > 0:
+            break
 
-          geom1.polyvert = prism
+          # add both triangles from this cell
+          for i in range(2):
+            if count >= MJ_MAXCONPAIR:
+              noverflow = 1
+              break
 
-          # prism center
-          x1 = geom1.pos + geom1.rot @ (prism[0] + prism[1] + prism[2] + prism[3] + prism[4] + prism[5]) * wp.static(1.0 / 6.0)
+            # add vert
+            x = dx * float(c) - size[0]
+            y = dy * float(r + dr[i]) - size[1]
+            z = hfield_data[adr + (r + dr[i]) * ncol + c] * size[2] + margin
 
-          dist, ncontact, w1, w2, idx = ccd(
-            opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]],
-            0.0,
-            gjk_iterations,
-            epa_iterations,
-            geom1,
-            geom2,
-            geomtype1,
-            geomtype2,
-            x1,
-            geom2.pos,
-            epa_vert,
-            epa_vert_index,
-            epa_face,
-            epa_pr,
-            epa_norm2,
-            epa_horizon,
-            wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
-            worldid,
-            overflow_out,
+            prism[0] = prism[1]
+            prism[1] = prism[2]
+            prism[3] = prism[4]
+            prism[4] = prism[5]
+
+            prism[2, 0] = x
+            prism[5, 0] = x
+            prism[2, 1] = y
+            prism[5, 1] = y
+            prism[5, 2] = z
+
+            # prism height test
+            if prism[3, 2] < zmin and prism[4, 2] < zmin and prism[5, 2] < zmin:
+              continue
+
+            geom1.polyvert = prism
+
+            # prism center
+            x1 = geom1.pos + geom1.rot @ (prism[0] + prism[1] + prism[2] + prism[3] + prism[4] + prism[5]) * wp.static(
+              1.0 / 6.0
+            )
+
+            dist, ncontact, w1, w2, idx = ccd(
+              opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]],
+              0.0,
+              gjk_iterations,
+              epa_iterations,
+              geom1,
+              geom2,
+              geomtype1,
+              geomtype2,
+              x1,
+              geom2.pos,
+              epa_vert,
+              epa_vert_index,
+              epa_face,
+              epa_pr,
+              epa_norm2,
+              epa_horizon,
+              wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
+              worldid,
+              overflow_out,
+            )
+
+            # skip prisms not in contact: ccd reports ncontact == 1 for separated geoms
+            if ncontact == 0 or dist >= margin + gap:
+              continue
+
+            # cache contact information
+            hfield_contact_dist[count] = dist
+
+            # transform contact to global frame
+            pos_local = 0.5 * (w1 + w2)
+            pos = hf_mat @ pos_local + hf_pos
+            hfield_contact_pos[count, 0] = pos[0]
+            hfield_contact_pos[count, 1] = pos[1]
+            hfield_contact_pos[count, 2] = pos[2]
+
+            frame_local = make_frame(w1 - w2)
+            normal_local = wp.vec3(frame_local[0, 0], frame_local[0, 1], frame_local[0, 2])
+            normal = hf_mat @ normal_local
+            hfield_contact_normal[count, 0] = normal[0]
+            hfield_contact_normal[count, 1] = normal[1]
+            hfield_contact_normal[count, 2] = normal[2]
+
+            # contact with minimum distance
+            if dist < min_dist:
+              min_dist = dist
+              min_normal = normal
+              min_pos = pos
+              min_id = count
+
+            count += 1
+
+      # warn once per pair rather than once per prism that did not fit
+      if noverflow > 0:
+        if wp.static(bool(warn_overflow & OverflowType.HFIELD)):
+          wp.printf(
+            "height field collision overflow, number of collisions >= %u - please adjust resolution: \n"
+            "decrease the number of hfield rows/cols or modify size of colliding geom\n"
+            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.HFIELD (or = 0 for all)\n",
+            MJ_MAXCONPAIR,
           )
+        wp.atomic_or(overflow_out, worldid, OverflowType.HFIELD)
 
-          # skip prisms not in contact: ccd reports ncontact == 1 for separated geoms
-          if ncontact == 0 or dist >= margin + gap:
+      # skip write when no prisms collide
+      if count == 0:
+        continue
+
+      # contact 0: minimum distance
+      write_contact(
+        naconmax_in,
+        0,
+        min_dist,
+        min_pos,
+        make_frame(min_normal),
+        margin,
+        gap,
+        condim,
+        friction,
+        solref,
+        solreffriction,
+        solimp,
+        adhesion,
+        geoms,
+        collision_pairid,
+        worldid,
+        contact_dist_out,
+        contact_pos_out,
+        contact_frame_out,
+        contact_includemargin_out,
+        contact_friction_out,
+        contact_solref_out,
+        contact_solreffriction_out,
+        contact_solimp_out,
+        contact_dim_out,
+        contact_geom_out,
+        contact_efc_address_out,
+        contact_worldid_out,
+        contact_type_out,
+        contact_geomcollisionid_out,
+        contact_adhesion_out,
+        nacon_out,
+      )
+
+      # TODO(team): routine for select subset of contacts
+      if wp.static(True):
+        MIN_DIST_TO_NEXT_CONTACT = 1.0e-3
+
+        # contact 1: furthest from minimum distance contact
+        id1 = int(-1)
+        dist1 = float(-MJ_MAXVAL)
+        for i in range(count):
+          if i == min_id:
             continue
 
-          # cache contact information
-          hfield_contact_dist[count] = dist
+          hf_pos = wp.vec3(hfield_contact_pos[i, 0], hfield_contact_pos[i, 1], hfield_contact_pos[i, 2])
+          dist = wp.norm_l2(hf_pos - min_pos)
 
-          # transform contact to global frame
-          pos_local = 0.5 * (w1 + w2)
-          pos = hf_mat @ pos_local + hf_pos
-          hfield_contact_pos[count, 0] = pos[0]
-          hfield_contact_pos[count, 1] = pos[1]
-          hfield_contact_pos[count, 2] = pos[2]
+          if dist > dist1:
+            id1 = i
+            dist1 = dist
 
-          frame_local = make_frame(w1 - w2)
-          normal_local = wp.vec3(frame_local[0, 0], frame_local[0, 1], frame_local[0, 2])
-          normal = hf_mat @ normal_local
-          hfield_contact_normal[count, 0] = normal[0]
-          hfield_contact_normal[count, 1] = normal[1]
-          hfield_contact_normal[count, 2] = normal[2]
+        if id1 == -1 or (0.0 < dist1 and dist1 < MIN_DIST_TO_NEXT_CONTACT):
+          continue
 
-          # contact with minimum distance
-          if dist < min_dist:
-            min_dist = dist
-            min_normal = normal
-            min_pos = pos
-            min_id = count
+        pos1 = wp.vec3(hfield_contact_pos[id1, 0], hfield_contact_pos[id1, 1], hfield_contact_pos[id1, 2])
+        normal1 = wp.vec3(hfield_contact_normal[id1, 0], hfield_contact_normal[id1, 1], hfield_contact_normal[id1, 2])
 
-          count += 1
-
-    # warn once per pair rather than once per prism that did not fit
-    if noverflow > 0:
-      if wp.static(bool(warn_overflow & OverflowType.HFIELD)):
-        wp.printf(
-          "height field collision overflow, number of collisions >= %u - please adjust resolution: \n"
-          "decrease the number of hfield rows/cols or modify size of colliding geom\n"
-          "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.HFIELD (or = 0 for all)\n",
-          MJ_MAXCONPAIR,
+        write_contact(
+          naconmax_in,
+          1,
+          hfield_contact_dist[id1],
+          pos1,
+          make_frame(normal1),
+          margin,
+          gap,
+          condim,
+          friction,
+          solref,
+          solreffriction,
+          solimp,
+          adhesion,
+          geoms,
+          collision_pairid,
+          worldid,
+          contact_dist_out,
+          contact_pos_out,
+          contact_frame_out,
+          contact_includemargin_out,
+          contact_friction_out,
+          contact_solref_out,
+          contact_solreffriction_out,
+          contact_solimp_out,
+          contact_dim_out,
+          contact_geom_out,
+          contact_efc_address_out,
+          contact_worldid_out,
+          contact_type_out,
+          contact_geomcollisionid_out,
+          contact_adhesion_out,
+          nacon_out,
         )
-      wp.atomic_or(overflow_out, worldid, OverflowType.HFIELD)
 
-    # skip write when no prisms collide
-    if count == 0:
-      return
+        # contact 2: point furthest from min_pos - pos1 line
+        dist_min1 = wp.cross(min_normal, min_pos - pos1)
 
-    # contact 0: minimum distance
-    write_contact(
-      naconmax_in,
-      0,
-      min_dist,
-      min_pos,
-      make_frame(min_normal),
-      margin,
-      gap,
-      condim,
-      friction,
-      solref,
-      solreffriction,
-      solimp,
-      adhesion,
-      geoms,
-      collision_pairid,
-      worldid,
-      contact_dist_out,
-      contact_pos_out,
-      contact_frame_out,
-      contact_includemargin_out,
-      contact_friction_out,
-      contact_solref_out,
-      contact_solreffriction_out,
-      contact_solimp_out,
-      contact_dim_out,
-      contact_geom_out,
-      contact_efc_address_out,
-      contact_worldid_out,
-      contact_type_out,
-      contact_geomcollisionid_out,
-      contact_adhesion_out,
-      nacon_out,
-    )
+        id2 = int(-1)
+        dist_12 = float(-MJ_MAXVAL)
+        for i in range(count):
+          if i == min_id or i == id1:
+            continue
 
-    # TODO(team): routine for select subset of contacts
-    if wp.static(True):
-      MIN_DIST_TO_NEXT_CONTACT = 1.0e-3
+          hf_pos = wp.vec3(hfield_contact_pos[i, 0], hfield_contact_pos[i, 1], hfield_contact_pos[i, 2])
+          dist = wp.abs(wp.dot(hf_pos - min_pos, dist_min1))
 
-      # contact 1: furthest from minimum distance contact
-      id1 = int(-1)
-      dist1 = float(-MJ_MAXVAL)
-      for i in range(count):
-        if i == min_id:
+          if dist > dist_12:
+            id2 = i
+            dist_12 = dist
+
+        if id2 == -1 or (0.0 < dist_12 and dist_12 < MIN_DIST_TO_NEXT_CONTACT):
           continue
 
-        hf_pos = wp.vec3(hfield_contact_pos[i, 0], hfield_contact_pos[i, 1], hfield_contact_pos[i, 2])
-        dist = wp.norm_l2(hf_pos - min_pos)
+        pos2 = wp.vec3(hfield_contact_pos[id2, 0], hfield_contact_pos[id2, 1], hfield_contact_pos[id2, 2])
+        normal2 = wp.vec3(hfield_contact_normal[id2, 0], hfield_contact_normal[id2, 1], hfield_contact_normal[id2, 2])
 
-        if dist > dist1:
-          id1 = i
-          dist1 = dist
+        write_contact(
+          naconmax_in,
+          2,
+          hfield_contact_dist[id2],
+          pos2,
+          make_frame(normal2),
+          margin,
+          gap,
+          condim,
+          friction,
+          solref,
+          solreffriction,
+          solimp,
+          adhesion,
+          geoms,
+          collision_pairid,
+          worldid,
+          contact_dist_out,
+          contact_pos_out,
+          contact_frame_out,
+          contact_includemargin_out,
+          contact_friction_out,
+          contact_solref_out,
+          contact_solreffriction_out,
+          contact_solimp_out,
+          contact_dim_out,
+          contact_geom_out,
+          contact_efc_address_out,
+          contact_worldid_out,
+          contact_type_out,
+          contact_geomcollisionid_out,
+          contact_adhesion_out,
+          nacon_out,
+        )
 
-      if id1 == -1 or (0.0 < dist1 and dist1 < MIN_DIST_TO_NEXT_CONTACT):
-        return
+        # contact 3: point furthest from other triangle edge
+        vec_min2 = wp.cross(min_normal, min_pos - pos2)
+        vec_12 = wp.cross(min_normal, pos1 - pos2)
 
-      pos1 = wp.vec3(hfield_contact_pos[id1, 0], hfield_contact_pos[id1, 1], hfield_contact_pos[id1, 2])
-      normal1 = wp.vec3(hfield_contact_normal[id1, 0], hfield_contact_normal[id1, 1], hfield_contact_normal[id1, 2])
+        id3 = int(-1)
+        dist3 = float(-MJ_MAXVAL)
+        for i in range(count):
+          if i == min_id or i == id1 or i == id2:
+            continue
 
-      write_contact(
-        naconmax_in,
-        1,
-        hfield_contact_dist[id1],
-        pos1,
-        make_frame(normal1),
-        margin,
-        gap,
-        condim,
-        friction,
-        solref,
-        solreffriction,
-        solimp,
-        adhesion,
-        geoms,
-        collision_pairid,
-        worldid,
-        contact_dist_out,
-        contact_pos_out,
-        contact_frame_out,
-        contact_includemargin_out,
-        contact_friction_out,
-        contact_solref_out,
-        contact_solreffriction_out,
-        contact_solimp_out,
-        contact_dim_out,
-        contact_geom_out,
-        contact_efc_address_out,
-        contact_worldid_out,
-        contact_type_out,
-        contact_geomcollisionid_out,
-        contact_adhesion_out,
-        nacon_out,
-      )
+          hf_pos = wp.vec3(hfield_contact_pos[i, 0], hfield_contact_pos[i, 1], hfield_contact_pos[i, 2])
+          dist = wp.abs(wp.dot(hf_pos - min_pos, vec_min2)) + wp.abs(wp.dot(pos1 - hf_pos, vec_12))
 
-      # contact 2: point furthest from min_pos - pos1 line
-      dist_min1 = wp.cross(min_normal, min_pos - pos1)
+          if dist > dist3:
+            id3 = i
+            dist3 = dist
 
-      id2 = int(-1)
-      dist_12 = float(-MJ_MAXVAL)
-      for i in range(count):
-        if i == min_id or i == id1:
+        if id3 == -1 or (0.0 < dist3 and dist3 < MIN_DIST_TO_NEXT_CONTACT):
           continue
 
-        hf_pos = wp.vec3(hfield_contact_pos[i, 0], hfield_contact_pos[i, 1], hfield_contact_pos[i, 2])
-        dist = wp.abs(wp.dot(hf_pos - min_pos, dist_min1))
+        pos3 = wp.vec3(hfield_contact_pos[id3, 0], hfield_contact_pos[id3, 1], hfield_contact_pos[id3, 2])
+        normal3 = wp.vec3(hfield_contact_normal[id3, 0], hfield_contact_normal[id3, 1], hfield_contact_normal[id3, 2])
 
-        if dist > dist_12:
-          id2 = i
-          dist_12 = dist
-
-      if id2 == -1 or (0.0 < dist_12 and dist_12 < MIN_DIST_TO_NEXT_CONTACT):
-        return
-
-      pos2 = wp.vec3(hfield_contact_pos[id2, 0], hfield_contact_pos[id2, 1], hfield_contact_pos[id2, 2])
-      normal2 = wp.vec3(hfield_contact_normal[id2, 0], hfield_contact_normal[id2, 1], hfield_contact_normal[id2, 2])
-
-      write_contact(
-        naconmax_in,
-        2,
-        hfield_contact_dist[id2],
-        pos2,
-        make_frame(normal2),
-        margin,
-        gap,
-        condim,
-        friction,
-        solref,
-        solreffriction,
-        solimp,
-        adhesion,
-        geoms,
-        collision_pairid,
-        worldid,
-        contact_dist_out,
-        contact_pos_out,
-        contact_frame_out,
-        contact_includemargin_out,
-        contact_friction_out,
-        contact_solref_out,
-        contact_solreffriction_out,
-        contact_solimp_out,
-        contact_dim_out,
-        contact_geom_out,
-        contact_efc_address_out,
-        contact_worldid_out,
-        contact_type_out,
-        contact_geomcollisionid_out,
-        contact_adhesion_out,
-        nacon_out,
-      )
-
-      # contact 3: point furthest from other triangle edge
-      vec_min2 = wp.cross(min_normal, min_pos - pos2)
-      vec_12 = wp.cross(min_normal, pos1 - pos2)
-
-      id3 = int(-1)
-      dist3 = float(-MJ_MAXVAL)
-      for i in range(count):
-        if i == min_id or i == id1 or i == id2:
-          continue
-
-        hf_pos = wp.vec3(hfield_contact_pos[i, 0], hfield_contact_pos[i, 1], hfield_contact_pos[i, 2])
-        dist = wp.abs(wp.dot(hf_pos - min_pos, vec_min2)) + wp.abs(wp.dot(pos1 - hf_pos, vec_12))
-
-        if dist > dist3:
-          id3 = i
-          dist3 = dist
-
-      if id3 == -1 or (0.0 < dist3 and dist3 < MIN_DIST_TO_NEXT_CONTACT):
-        return
-
-      pos3 = wp.vec3(hfield_contact_pos[id3, 0], hfield_contact_pos[id3, 1], hfield_contact_pos[id3, 2])
-      normal3 = wp.vec3(hfield_contact_normal[id3, 0], hfield_contact_normal[id3, 1], hfield_contact_normal[id3, 2])
-
-      write_contact(
-        naconmax_in,
-        3,
-        hfield_contact_dist[id3],
-        pos3,
-        make_frame(normal3),
-        margin,
-        gap,
-        condim,
-        friction,
-        solref,
-        solreffriction,
-        solimp,
-        adhesion,
-        geoms,
-        collision_pairid,
-        worldid,
-        contact_dist_out,
-        contact_pos_out,
-        contact_frame_out,
-        contact_includemargin_out,
-        contact_friction_out,
-        contact_solref_out,
-        contact_solreffriction_out,
-        contact_solimp_out,
-        contact_dim_out,
-        contact_geom_out,
-        contact_efc_address_out,
-        contact_worldid_out,
-        contact_type_out,
-        contact_geomcollisionid_out,
-        contact_adhesion_out,
-        nacon_out,
-      )
+        write_contact(
+          naconmax_in,
+          3,
+          hfield_contact_dist[id3],
+          pos3,
+          make_frame(normal3),
+          margin,
+          gap,
+          condim,
+          friction,
+          solref,
+          solreffriction,
+          solimp,
+          adhesion,
+          geoms,
+          collision_pairid,
+          worldid,
+          contact_dist_out,
+          contact_pos_out,
+          contact_frame_out,
+          contact_includemargin_out,
+          contact_friction_out,
+          contact_solref_out,
+          contact_solreffriction_out,
+          contact_solimp_out,
+          contact_dim_out,
+          contact_geom_out,
+          contact_efc_address_out,
+          contact_worldid_out,
+          contact_type_out,
+          contact_geomcollisionid_out,
+          contact_adhesion_out,
+          nacon_out,
+        )
 
   return ccd_hfield_kernel
 
@@ -1244,6 +1247,7 @@ def ccd_kernel_builder(
 
 
 _SORT = __import__("os").environ.get("MJW_CCD_SORT", "1") == "1"
+_HF_GRID = __import__("os").environ.get("MJW_HF_GRID", "1") == "1"
 _SORT_MAXKEY = 1 << 22
 _SORT_BUF = {}
 
@@ -1472,9 +1476,11 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     g2 = geom_pair[1].value
     count, geomgeomid = _pair_count(g1, g2)
     if (g1 == GeomType.HFIELD or g2 == GeomType.HFIELD) and count:
+      hf_k = ccd_hfield_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, geomgeomid, int(m.opt.warn_overflow))
+      hf_grid = _ccd_grid_size(hf_k, d.naconmax, d.ncollision.device) if _HF_GRID else d.naconmax
       wp.launch(
-        ccd_hfield_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, geomgeomid, int(m.opt.warn_overflow)),
-        dim=d.naconmax,
+        hf_k,
+        dim=hf_grid,
         inputs=[
           m.opt.ccd_tolerance,
           m.geom_type,
@@ -1533,6 +1539,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           ctx.epa_norm2,
           ctx.epa_horizon,
           ctx.nccd,
+          hf_grid,
         ],
         outputs=contact_outputs + [d.overflow],
       )
