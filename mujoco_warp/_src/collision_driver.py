@@ -1851,7 +1851,7 @@ _BP_SAPW = os.environ.get("MJW_BP_SAPW", "1") == "1"
 _BP_SAPW_MINPAIR = int(os.environ.get("MJW_BP_SAPW_MINPAIR", "2048"))
 _BP_SAPW_TPB = 256
 _BP_SAPW_SLEEP = os.environ.get("MJW_BP_SAPW_SLEEP", "1") == "1"
-_BP_SAPW_UNR = int(os.environ.get("MJW_BP_SAPW_UNR", "4"))
+_BP_SAPW_UNR = int(os.environ.get("MJW_BP_SAPW_UNR", "8"))
 _BP_SAPW_WPB = int(os.environ.get("MJW_BP_SAPW_WPB", "1"))  # (worlds per block: 4 measured slower on aloha_pot)
 
 _SAPW_SRC = r"""
