@@ -17,7 +17,6 @@ import dataclasses
 import os
 from typing import Optional
 
-import numpy as np
 import warp as wp
 
 from mujoco_warp._src import sort
@@ -415,9 +414,7 @@ def _broadphase_filter(
               center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2
             ):
               return False
-          elif not _obb_filter(
-            center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2
-          ):
+          elif not _obb_filter(center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2):
             return False
 
     return True
@@ -1898,104 +1895,39 @@ for (int t = tid; t < WPB * NG; t += NT) {
 }
 __syncthreads();
 const int cap = cand_out.shape[1];
-// the pair test (and the candidate) of listed pair e, its geoms at g and h of the shared entries
-#define PAIR_TEST(k, g, h)                                                                                         \
-  do {                                                                                                             \
-    if (!(pk >> 22)) { /* (explicit and sensor pairs: always to the filter) */                                    \
-      const float4 a = sP[g], b = sP[h];                                                                           \
-      const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;                                                  \
-      if (a.w < 0.f || b.w < 0.f) {                                                                                \
-        if (PLANE && !(a.w < 0.f && b.w < 0.f)) { /* (_plane_filter: distance along the plane's normal) */         \
-          const float4 n = sB0[a.w < 0.f ? (g) : (h)];                                                             \
-          const float sgn = a.w < 0.f ? -1.f : 1.f; /* (other minus plane) */                                      \
-          const float d = sgn * (dx * n.x + dy * n.y + dz * n.z);                                                  \
-          const float bound = a.w < 0.f ? b.w + (-1.f - a.w) : a.w + (-1.f - b.w);                                 \
-          if (d > bound * (1.f + 1e-4f) + 1e-4f * fabsf(d) + 1e-6f) break;                                         \
-        }                                                                                                          \
-      } else {                                                                                                     \
-        if (SPH) {                                                                                                 \
-          const float bd = a.w + b.w + 1e-4f * (fabsf(dx) + fabsf(dy) + fabsf(dz));                                \
-          if (dx * dx + dy * dy + dz * dz > bd * bd) break;                                                        \
-        }                                                                                                          \
-        BOX_TEST(g, h)                                                                                             \
-      }                                                                                                            \
-    }                                                                                                              \
-    const int slot = atomicAdd(&sCnt[k], 1);                                                                       \
-    if (slot < cap) A2(int, cand_out, w, slot) = e;                                                                \
-  } while (0);
-#if BOX
-#define BOX_TEST(g, h)                                                                                             \
-  {                                                                                                                \
-    const float4 c1 = sB0[g], c2 = sB0[h], h1 = sB1[g], h2 = sB1[h];                                               \
-    if (fabsf(c1.x - c2.x) > h1.x + h2.x || fabsf(c1.y - c2.y) > h1.y + h2.y || fabsf(c1.z - c2.z) > h1.z + h2.z)  \
-      break;                                                                                                       \
-  }
-#else
-#define BOX_TEST(g, h)
-#endif
-#if SWEEP
-// sweep and prune on the x extent of the world boxes (or bounding spheres) over the geoms with listed pairs:
-// sorted by the lower end, a geom's pairs are with the geoms after it up to its upper end; each such listed pair
-// (PAIRMAP) gets the same tests, the pairs with planes and the explicit and sensor pairs (BRUTE) all of them
-__shared__ float sKey[SP];
-__shared__ short sId[SP];
-#if BOX
-#define XLO(g) (sB0[g].x - sB1[g].x)
-#define XHI(g) (sB0[g].x + sB1[g].x)
-#else
-#define XLO(g) (sP[g].x - (sP[g].w * 1.001f + 1e-6f))
-#define XHI(g) (sP[g].x + (sP[g].w * 1.001f + 1e-6f))
-#endif
-for (int t = tid; t < SP; t += NT) {
-  const int g = t < NS ? A1(int, sweep_geom, t) : -1;
-  sKey[t] = g >= 0 ? XLO(g) : INFINITY;
-  sId[t] = (short)g;
-}
-__syncthreads();
-for (int size = 2; size <= SP; size <<= 1) {
-  for (int stride = size >> 1; stride > 0; stride >>= 1) {
-    for (int t = tid; t < SP / 2; t += NT) {
-      const int i = 2 * stride * (t / stride) + (t % stride), j = i + stride;
-      const bool up = ((i & size) == 0);
-      const float ki = sKey[i], kj = sKey[j];
-      if ((ki > kj) == up) {
-        sKey[i] = kj; sKey[j] = ki;
-        const short s = sId[i]; sId[i] = sId[j]; sId[j] = s;
-      }
-    }
-    __syncthreads();
-  }
-}
-{
-  const int w = wid;
-  for (int i = tid; i < NS; i += NT) {
-    const int g = sId[i];
-    const float hi = XHI(g);
-    const float lim = hi + 1e-5f * fabsf(hi) + 1e-6f;
-    for (int j = i + 1; j < NS && sKey[j] <= lim; j++) {
-      const int hh = sId[j];
-      const int e = A1(int, pairmap, g * NG + hh);
-      if (e < 0) continue;
-      const int pk = A1(int, packed, e);
-      PAIR_TEST(0, pk & 2047, (pk >> 11) & 2047)
-    }
-  }
-  for (int b = tid; b < brute.shape[0]; b += NT) {
-    const int e = A1(int, brute, b);
-    const int pk = A1(int, packed, e);
-    PAIR_TEST(0, pk & 2047, (pk >> 11) & 2047)
-  }
-}
-#else
 for (int e = tid; e < packed.shape[0]; e += NT) {
   const int pk = A1(int, packed, e);  // (geom1 | geom2 << 11 | explicit or sensor pair << 22)
+  const int g0 = pk & 2047, h0 = (pk >> 11) & 2047;
   for (int k = 0; k < WPB; k++) {
     const int w = wid * WPB + k;
     if (w >= nw) break;
-    PAIR_TEST(k, k * NG + (pk & 2047), k * NG + ((pk >> 11) & 2047))
+    const int g = k * NG + g0, h = k * NG + h0;
+    if (!(pk >> 22)) {  // (explicit and sensor pairs: always to the filter)
+      const float4 a = sP[g], b = sP[h];
+      const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+      if (a.w < 0.f || b.w < 0.f) {
+        if (PLANE && !(a.w < 0.f && b.w < 0.f)) {  // (_plane_filter: distance along the plane's normal)
+          const float4 n = sB0[a.w < 0.f ? g : h];
+          const float sgn = a.w < 0.f ? -1.f : 1.f;  // (other minus plane)
+          const float d = sgn * (dx * n.x + dy * n.y + dz * n.z);
+          const float bound = a.w < 0.f ? b.w + (-1.f - a.w) : a.w + (-1.f - b.w);
+          if (d > bound * (1.f + 1e-4f) + 1e-4f * fabsf(d) + 1e-6f) continue;
+        }
+      } else {
+        if (SPH) {
+          const float bd = a.w + b.w + 1e-4f * (fabsf(dx) + fabsf(dy) + fabsf(dz));
+          if (dx * dx + dy * dy + dz * dz > bd * bd) continue;
+        }
+#if BOX
+        const float4 c1 = sB0[g], c2 = sB0[h], h1 = sB1[g], h2 = sB1[h];
+        if (fabsf(c1.x - c2.x) > h1.x + h2.x || fabsf(c1.y - c2.y) > h1.y + h2.y || fabsf(c1.z - c2.z) > h1.z + h2.z) continue;
+#endif
+      }
+    }
+    const int slot = atomicAdd(&sCnt[k], 1);
+    if (slot < cap) A2(int, cand_out, w, slot) = e;
   }
 }
-#endif
 __syncthreads();
 if (tid < WPB && wid * WPB + tid < nw) A1(int, count_out, wid * WPB + tid) = sCnt[tid] <= cap ? sCnt[tid] : -1;
 """
@@ -2007,13 +1939,11 @@ def _sapw_wpb(ngeom: int) -> int:
 
 
 @cache_kernel
-def _sapw_candidates(ngeom: int, bp_filter: int, nsweep: int = 0):
+def _sapw_candidates(ngeom: int, bp_filter: int):
   box = bool(bp_filter & (BroadphaseFilter.AABB | BroadphaseFilter.OBB))
-  sp = 1 << max(1, (nsweep - 1).bit_length())
   src = (
-    f"#define NG {ngeom}\n#define NT {_BP_SAPW_TPB}\n#define WPB {1 if nsweep else _sapw_wpb(ngeom)}\n#define SPH {int(bool(bp_filter & BroadphaseFilter.SPHERE))}\n"
+    f"#define NG {ngeom}\n#define NT {_BP_SAPW_TPB}\n#define WPB {_sapw_wpb(ngeom)}\n#define SPH {int(bool(bp_filter & BroadphaseFilter.SPHERE))}\n"
     f"#define PLANE {int(bool(bp_filter & BroadphaseFilter.PLANE))}\n#define BOX {int(box)}\n"
-    f"#define SWEEP {int(nsweep > 0)}\n#define NS {nsweep}\n#define SP {sp}\n"
   ) + _SAPW_SRC
 
   @wp.func_native(src)
@@ -2026,9 +1956,6 @@ def _sapw_candidates(ngeom: int, bp_filter: int, nsweep: int = 0):
     geom_gap: wp.array2d[float],
     geom_xpos: wp.array2d[wp.vec3],
     geom_xquat: wp.array2d[wp.quat],
-    sweep_geom: wp.array[int],
-    pairmap: wp.array[int],
-    brute: wp.array[int],
     cand_out: wp.array2d[int],
     count_out: wp.array[int],
   ): ...
@@ -2042,28 +1969,11 @@ def _sapw_candidates(ngeom: int, bp_filter: int, nsweep: int = 0):
     geom_gap: wp.array2d[float],
     geom_xpos: wp.array2d[wp.vec3],
     geom_xquat: wp.array2d[wp.quat],
-    sweep_geom: wp.array[int],
-    pairmap: wp.array[int],
-    brute: wp.array[int],
     cand_out: wp.array2d[int],
     count_out: wp.array[int],
   ):
     wid, lane = wp.tid()
-    scan(
-      wid,
-      packed,
-      geom_aabb,
-      geom_rbound,
-      geom_margin,
-      geom_gap,
-      geom_xpos,
-      geom_xquat,
-      sweep_geom,
-      pairmap,
-      brute,
-      cand_out,
-      count_out,
-    )
+    scan(wid, packed, geom_aabb, geom_rbound, geom_margin, geom_gap, geom_xpos, geom_xquat, cand_out, count_out)
 
   return kernel
 
@@ -2133,7 +2043,9 @@ def _sapw_filter(
       pairid = nxn_pairid[elementid]
       if (
         wp.static(
-          _broadphase_filter(opt_broadphase_filter, ngeom_aabb, ngeom_rbound, ngeom_margin, ngeom_gap, npair_margin, npair_gap)
+          _broadphase_filter(
+            opt_broadphase_filter, ngeom_aabb, ngeom_rbound, ngeom_margin, ngeom_gap, npair_margin, npair_gap
+          )
         )(
           geom_aabb,
           geom_rbound,
@@ -2169,48 +2081,6 @@ def _sapw_filter(
 
 _SAPW_BUF = {}
 _SAPW_PACK = {}
-_SWEEP = {}
-_BP_SWEEP = os.environ.get("MJW_BP_SWEEP", "1") == "1"
-
-
-def _sweep_lists(m: Model):
-  """(geoms in the sweep, map of geom pairs to their listed pair, listed pairs tested one by one) or None.
-
-  The sweep takes the listed pairs of two geoms with a bounding radius in every world, listed once and
-  not explicit or sensor pairs; the other listed pairs are tested one by one as before.
-  """
-  key = id(m.nxn_pairid_filtered)
-  hit = _SWEEP.get(key)
-  if hit is not None and hit[0] is m.nxn_pairid_filtered:
-    return hit[1]
-  out = None
-  filt = int(m.opt.broadphase_filter)
-  if _BP_SWEEP and filt & (BroadphaseFilter.SPHERE | BroadphaseFilter.AABB | BroadphaseFilter.OBB) and m.ngeom <= 1024:
-    pairs = m.nxn_geom_pair_filtered.numpy()
-    pid = m.nxn_pairid_filtered.numpy()
-    rb = m.geom_rbound.numpy()
-    round_ = (rb > 0).all(axis=0)
-    g, h = pairs[:, 0], pairs[:, 1]
-    lo, hi = np.minimum(g, h), np.maximum(g, h)
-    ok = round_[g] & round_[h] & (pid[:, 0] < 0) & (pid[:, 1] < 0) & (g != h)
-    code = lo.astype(np.int64) * m.ngeom + hi
-    uniq, cnt = np.unique(code[ok], return_counts=True)
-    ok &= np.isin(code, uniq[cnt == 1])
-    pairmap = np.full(m.ngeom * m.ngeom, -1, dtype=np.int32)
-    e = np.nonzero(ok)[0].astype(np.int32)
-    pairmap[g[e].astype(np.int64) * m.ngeom + h[e]] = e
-    pairmap[h[e].astype(np.int64) * m.ngeom + g[e]] = e
-    geoms = np.unique(np.concatenate([g[e], h[e]])).astype(np.int32)
-    brute = np.nonzero(~ok)[0].astype(np.int32)
-    if len(geoms):
-      dev = m.nxn_geom_pair_filtered.device
-      out = (
-        wp.array(geoms, dtype=int, device=dev),
-        wp.array(pairmap, dtype=int, device=dev),
-        wp.array(brute if len(brute) else np.zeros(0, np.int32), dtype=int, device=dev),
-      )
-  _SWEEP[key] = (m.nxn_pairid_filtered, out)
-  return out
 
 
 @wp.kernel
@@ -2248,14 +2118,9 @@ def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: b
     wp.launch(_sapw_pack, dim=packed.shape[0], inputs=[m.nxn_geom_pair_filtered, m.nxn_pairid_filtered], outputs=[packed])
     _SAPW_PACK[pkey] = (m.nxn_pairid_filtered, packed)
   packed = _SAPW_PACK[pkey][1]
-  sweep = _sweep_lists(m)
-  nsweep = sweep[0].shape[0] if sweep is not None else 0
-  if sweep is None:
-    sweep = (packed, packed, packed)  # (unused)
-  wpb = 1 if nsweep else _sapw_wpb(m.ngeom)
   wp.launch_tiled(
-    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter), nsweep),
-    dim=(d.nworld + wpb - 1) // wpb,
+    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter)),
+    dim=(d.nworld + _sapw_wpb(m.ngeom) - 1) // _sapw_wpb(m.ngeom),
     inputs=[
       packed,
       m.geom_aabb,
@@ -2264,7 +2129,6 @@ def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: b
       m.geom_gap,
       d.geom_xpos,
       d.geom_xquat,
-      *sweep,
     ],
     outputs=[cand, count],
     block_dim=_BP_SAPW_TPB,
