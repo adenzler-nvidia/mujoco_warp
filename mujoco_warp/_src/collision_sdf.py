@@ -40,6 +40,10 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 _OCT_MID = __import__("os").environ.get("MJW_OCT_MID", "1") == "1"
 
 
+_SDF_GRID = __import__("os").environ.get("MJW_SDF_GRID", "1") == "1"
+_SDF_GRID_PER_SM = int(__import__("os").environ.get("MJW_SDF_GRID_PER_SM", "512"))
+
+
 @wp.struct
 class OptimizationParams:
   rel_mat: wp.mat33
@@ -852,6 +856,7 @@ def _sdf_narrowphase(
   sdf_collisionid_in: wp.array[int],
   sdf_iterations: int,
   linesearch_alpha0: float,
+  grid_stride_in: int,
   # Data out:
   contact_dist_out: wp.array[float],
   contact_pos_out: wp.array[wp.vec3],
@@ -873,209 +878,209 @@ def _sdf_narrowphase(
   # (_SDF_T: a warp's lanes take one initial point of candidates in several worlds, which take
   # similar paths, instead of a candidate's initial points)
   if wp.static(_SDF_T):
-    i, sdfid = wp.tid()
+    i, s0 = wp.tid()
   else:
-    sdfid, i = wp.tid()
-  if sdfid >= nsdf_in[0]:
-    return
-  contact_tid = sdf_collisionid_in[sdfid]
-  geoms = collision_pair_in[contact_tid]
-  g2 = geoms[1]
-  type2 = geom_type[g2]
-  worldid = collision_worldid_in[contact_tid]
-  _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
-    geom_condim,
-    geom_priority,
-    geom_solmix,
-    geom_solref,
-    geom_solimp,
-    geom_friction,
-    geom_margin,
-    geom_gap,
-    geom_adhesion,
-    pair_dim,
-    pair_solref,
-    pair_solreffriction,
-    pair_solimp,
-    pair_margin,
-    pair_gap,
-    pair_adhesion,
-    pair_friction,
-    collision_pair_in,
-    collision_pairid_in,
-    contact_tid,
-    worldid,
-  )
+    s0, i = wp.tid()
+  # (a few waves striding over the candidates: each thread's large frame is set up once)
+  for sdfid in range(s0, wp.min(nsdf_in[0], naconmax_in), grid_stride_in):
+    contact_tid = sdf_collisionid_in[sdfid]
+    geoms = collision_pair_in[contact_tid]
+    g2 = geoms[1]
+    type2 = geom_type[g2]
+    worldid = collision_worldid_in[contact_tid]
+    _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
+      geom_condim,
+      geom_priority,
+      geom_solmix,
+      geom_solref,
+      geom_solimp,
+      geom_friction,
+      geom_margin,
+      geom_gap,
+      geom_adhesion,
+      pair_dim,
+      pair_solref,
+      pair_solreffriction,
+      pair_solimp,
+      pair_margin,
+      pair_gap,
+      pair_adhesion,
+      pair_friction,
+      collision_pair_in,
+      collision_pairid_in,
+      contact_tid,
+      worldid,
+    )
 
-  geom1, geom2 = geom_collision_pair(
-    geom_type,
-    geom_dataid,
-    geom_size,
-    mesh_vertadr,
-    mesh_vertnum,
-    mesh_graphadr,
-    mesh_vert,
-    mesh_graph,
-    mesh_polynum,
-    mesh_polyadr,
-    mesh_polynormal,
-    mesh_polyvertadr,
-    mesh_polyvertnum,
-    mesh_polyvert,
-    mesh_polymapadr,
-    mesh_polymapnum,
-    mesh_polymap,
-    geom_xpos_in,
-    geom_xquat_in,
-    geoms,
-    worldid,
-  )
+    geom1, geom2 = geom_collision_pair(
+      geom_type,
+      geom_dataid,
+      geom_size,
+      mesh_vertadr,
+      mesh_vertnum,
+      mesh_graphadr,
+      mesh_vert,
+      mesh_graph,
+      mesh_polynum,
+      mesh_polyadr,
+      mesh_polynormal,
+      mesh_polyvertadr,
+      mesh_polyvertnum,
+      mesh_polyvert,
+      mesh_polymapadr,
+      mesh_polymapnum,
+      mesh_polymap,
+      geom_xpos_in,
+      geom_xquat_in,
+      geoms,
+      worldid,
+    )
 
-  aabb_id = worldid % geom_aabb.shape[0]
-  g1 = geoms[0]
-  type1 = geom_type[g1]
+    aabb_id = worldid % geom_aabb.shape[0]
+    g1 = geoms[0]
+    type1 = geom_type[g1]
 
-  g1_plugin = geom_plugin_index[g1]
-  g2_plugin = geom_plugin_index[g2]
+    g1_plugin = geom_plugin_index[g1]
+    g2_plugin = geom_plugin_index[g2]
 
-  g1_to_g2_rot = wp.transpose(geom1.rot) * geom2.rot
-  g1_to_g2_pos = wp.transpose(geom1.rot) * (geom2.pos - geom1.pos)
-  aabb_pos = geom_aabb[aabb_id, g1, 0]
-  aabb_size = geom_aabb[aabb_id, g1, 1]
-  identity = wp.identity(3, dtype=float)
-  aabb1 = transform_aabb(aabb_pos, aabb_size, wp.vec3(0.0), identity)
-  aabb_pos = geom_aabb[aabb_id, g2, 0]
-  aabb_size = geom_aabb[aabb_id, g2, 1]
-  aabb2 = transform_aabb(aabb_pos, aabb_size, g1_to_g2_pos, g1_to_g2_rot)
-  aabb_intersection = AABB()
-  aabb_intersection.min = wp.max(aabb1.min, aabb2.min)
-  aabb_intersection.max = wp.min(aabb1.max, aabb2.max)
-  # A broadphase candidate gap can admit pairs with no geometric intersection.
-  if (
-    aabb_intersection.min[0] > aabb_intersection.max[0]
-    or aabb_intersection.min[1] > aabb_intersection.max[1]
-    or aabb_intersection.min[2] > aabb_intersection.max[2]
-  ):
-    return
+    g1_to_g2_rot = wp.transpose(geom1.rot) * geom2.rot
+    g1_to_g2_pos = wp.transpose(geom1.rot) * (geom2.pos - geom1.pos)
+    aabb_pos = geom_aabb[aabb_id, g1, 0]
+    aabb_size = geom_aabb[aabb_id, g1, 1]
+    identity = wp.identity(3, dtype=float)
+    aabb1 = transform_aabb(aabb_pos, aabb_size, wp.vec3(0.0), identity)
+    aabb_pos = geom_aabb[aabb_id, g2, 0]
+    aabb_size = geom_aabb[aabb_id, g2, 1]
+    aabb2 = transform_aabb(aabb_pos, aabb_size, g1_to_g2_pos, g1_to_g2_rot)
+    aabb_intersection = AABB()
+    aabb_intersection.min = wp.max(aabb1.min, aabb2.min)
+    aabb_intersection.max = wp.min(aabb1.max, aabb2.max)
+    # A broadphase candidate gap can admit pairs with no geometric intersection.
+    if (
+      aabb_intersection.min[0] > aabb_intersection.max[0]
+      or aabb_intersection.min[1] > aabb_intersection.max[1]
+      or aabb_intersection.min[2] > aabb_intersection.max[2]
+    ):
+      continue
 
-  pos2 = geom2.pos
-  rot2 = geom2.rot
-  pos1 = geom1.pos
-  rot1 = geom1.rot
+    pos2 = geom2.pos
+    rot2 = geom2.rot
+    pos1 = geom1.pos
+    rot1 = geom1.rot
 
-  dataid_setid = worldid % geom_dataid.shape[0]
+    dataid_setid = worldid % geom_dataid.shape[0]
 
-  attr1, g1_plugin_id, volume_data1, mesh_data1 = get_sdf_params(
-    oct_child,
-    oct_aabb,
-    oct_coeff,
-    mesh_octadr,
-    plugin,
-    plugin_attr,
-    type1,
-    geom1.size,
-    g1_plugin,
-    geom_dataid[dataid_setid, g1],
-  )
+    attr1, g1_plugin_id, volume_data1, mesh_data1 = get_sdf_params(
+      oct_child,
+      oct_aabb,
+      oct_coeff,
+      mesh_octadr,
+      plugin,
+      plugin_attr,
+      type1,
+      geom1.size,
+      g1_plugin,
+      geom_dataid[dataid_setid, g1],
+    )
 
-  attr2, g2_plugin_id, volume_data2, mesh_data2 = get_sdf_params(
-    oct_child,
-    oct_aabb,
-    oct_coeff,
-    mesh_octadr,
-    plugin,
-    plugin_attr,
-    type2,
-    geom2.size,
-    g2_plugin,
-    geom_dataid[dataid_setid, g2],
-  )
+    attr2, g2_plugin_id, volume_data2, mesh_data2 = get_sdf_params(
+      oct_child,
+      oct_aabb,
+      oct_coeff,
+      mesh_octadr,
+      plugin,
+      plugin_attr,
+      type2,
+      geom2.size,
+      g2_plugin,
+      geom_dataid[dataid_setid, g2],
+    )
 
-  mesh_data1.nmeshface = nmeshface
-  mesh_data1.mesh_vertadr = mesh_vertadr
-  mesh_data1.mesh_vert = mesh_vert
-  mesh_data1.mesh_faceadr = mesh_faceadr
-  mesh_data1.mesh_face = mesh_face
-  mesh_data1.data_id = geom_dataid[dataid_setid, g1]
-  mesh_data1.pos = geom1.pos
-  mesh_data1.mat = geom1.rot
-  mesh_data1.size = geom1.size
-  mesh_data1.pnt = wp.vec3(-1.0)
-  mesh_data1.vec = wp.vec3(0.0)
-  mesh_data1.valid = True
+    mesh_data1.nmeshface = nmeshface
+    mesh_data1.mesh_vertadr = mesh_vertadr
+    mesh_data1.mesh_vert = mesh_vert
+    mesh_data1.mesh_faceadr = mesh_faceadr
+    mesh_data1.mesh_face = mesh_face
+    mesh_data1.data_id = geom_dataid[dataid_setid, g1]
+    mesh_data1.pos = geom1.pos
+    mesh_data1.mat = geom1.rot
+    mesh_data1.size = geom1.size
+    mesh_data1.pnt = wp.vec3(-1.0)
+    mesh_data1.vec = wp.vec3(0.0)
+    mesh_data1.valid = True
 
-  mesh_data2.nmeshface = nmeshface
-  mesh_data2.mesh_vertadr = mesh_vertadr
-  mesh_data2.mesh_vert = mesh_vert
-  mesh_data2.mesh_faceadr = mesh_faceadr
-  mesh_data2.mesh_face = mesh_face
-  mesh_data2.data_id = geom_dataid[dataid_setid, g2]
-  mesh_data2.pos = geom2.pos
-  mesh_data2.mat = geom2.rot
-  mesh_data2.size = geom2.size
-  mesh_data2.pnt = wp.vec3(-1.0)
-  mesh_data2.vec = wp.vec3(0.0)
-  mesh_data2.valid = True
+    mesh_data2.nmeshface = nmeshface
+    mesh_data2.mesh_vertadr = mesh_vertadr
+    mesh_data2.mesh_vert = mesh_vert
+    mesh_data2.mesh_faceadr = mesh_faceadr
+    mesh_data2.mesh_face = mesh_face
+    mesh_data2.data_id = geom_dataid[dataid_setid, g2]
+    mesh_data2.pos = geom2.pos
+    mesh_data2.mat = geom2.rot
+    mesh_data2.size = geom2.size
+    mesh_data2.pnt = wp.vec3(-1.0)
+    mesh_data2.vec = wp.vec3(0.0)
+    mesh_data2.valid = True
 
-  x_g2 = wp.vec3(
-    aabb_intersection.min[0] + (aabb_intersection.max[0] - aabb_intersection.min[0]) * halton(i, 2),
-    aabb_intersection.min[1] + (aabb_intersection.max[1] - aabb_intersection.min[1]) * halton(i, 3),
-    aabb_intersection.min[2] + (aabb_intersection.max[2] - aabb_intersection.min[2]) * halton(i, 5),
-  )
-  x = geom1.rot * x_g2 + geom1.pos
-  x0_initial = wp.transpose(rot2) * (x - pos2)
-  dist, pos, n = gradient_descent(
-    type1,
-    x0_initial,
-    attr1,
-    attr2,
-    pos1,
-    rot1,
-    pos2,
-    rot2,
-    g1_plugin_id,
-    g2_plugin_id,
-    sdf_iterations,
-    linesearch_alpha0,
-    volume_data1,
-    volume_data2,
-    mesh_data1,
-    mesh_data2,
-  )
-  write_contact(
-    naconmax_in,
-    0,
-    dist,
-    pos,
-    make_frame(n),
-    margin,
-    gap,
-    condim,
-    friction,
-    solref,
-    solreffriction,
-    solimp,
-    adhesion,
-    geoms,
-    collision_pairid_in[contact_tid],
-    worldid,
-    contact_dist_out,
-    contact_pos_out,
-    contact_frame_out,
-    contact_includemargin_out,
-    contact_friction_out,
-    contact_solref_out,
-    contact_solreffriction_out,
-    contact_solimp_out,
-    contact_dim_out,
-    contact_geom_out,
-    contact_efc_address_out,
-    contact_worldid_out,
-    contact_type_out,
-    contact_geomcollisionid_out,
-    contact_adhesion_out,
-    nacon_out,
-  )
+    x_g2 = wp.vec3(
+      aabb_intersection.min[0] + (aabb_intersection.max[0] - aabb_intersection.min[0]) * halton(i, 2),
+      aabb_intersection.min[1] + (aabb_intersection.max[1] - aabb_intersection.min[1]) * halton(i, 3),
+      aabb_intersection.min[2] + (aabb_intersection.max[2] - aabb_intersection.min[2]) * halton(i, 5),
+    )
+    x = geom1.rot * x_g2 + geom1.pos
+    x0_initial = wp.transpose(rot2) * (x - pos2)
+    dist, pos, n = gradient_descent(
+      type1,
+      x0_initial,
+      attr1,
+      attr2,
+      pos1,
+      rot1,
+      pos2,
+      rot2,
+      g1_plugin_id,
+      g2_plugin_id,
+      sdf_iterations,
+      linesearch_alpha0,
+      volume_data1,
+      volume_data2,
+      mesh_data1,
+      mesh_data2,
+    )
+    write_contact(
+      naconmax_in,
+      0,
+      dist,
+      pos,
+      make_frame(n),
+      margin,
+      gap,
+      condim,
+      friction,
+      solref,
+      solreffriction,
+      solimp,
+      adhesion,
+      geoms,
+      collision_pairid_in[contact_tid],
+      worldid,
+      contact_dist_out,
+      contact_pos_out,
+      contact_frame_out,
+      contact_includemargin_out,
+      contact_friction_out,
+      contact_solref_out,
+      contact_solreffriction_out,
+      contact_solimp_out,
+      contact_dim_out,
+      contact_geom_out,
+      contact_efc_address_out,
+      contact_worldid_out,
+      contact_type_out,
+      contact_geomcollisionid_out,
+      contact_adhesion_out,
+      nacon_out,
+    )
 
 
 def prepare_sdf_context(d: Data, ctx: CollisionContext):
@@ -1098,9 +1103,12 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
     outputs=[ctx.nsdf, ctx.sdf_collisionid],
   )
 
+  grid = d.naconmax
+  if _SDF_GRID and not d.ncollision.device.is_cpu:
+    grid = min(d.naconmax, max(1, _SDF_GRID_PER_SM * d.ncollision.device.sm_count // m.opt.sdf_initpoints))
   wp.launch(
     _sdf_narrowphase,
-    dim=(m.opt.sdf_initpoints, d.naconmax) if _SDF_T else (d.naconmax, m.opt.sdf_initpoints),
+    dim=(m.opt.sdf_initpoints, grid) if _SDF_T else (grid, m.opt.sdf_initpoints),
     inputs=[
       m.nmeshface,
       m.oct_child,
@@ -1158,6 +1166,7 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       m.opt.sdf_iterations,
       # initial line-search step; passed at launch so NVRTC 13.1+ cannot unroll the line search
       2.0,
+      grid,
     ],
     outputs=[
       d.contact.dist,
