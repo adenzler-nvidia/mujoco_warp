@@ -2158,6 +2158,28 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         bits |= 1 << int(mjm.body_dofadr[b] + k)
       dmask[b] = np.uint64(bits)
   m._body_dofmask = wp.array(dmask, dtype=wp.uint64)
+  # (collision_gjk.support, MJW_HULLV): per mesh with a convex graph, its hull vertices copied contiguously after the
+  # mesh vertices (in the graph's order), their start appended to the mesh's graph block
+  from mujoco_warp._src import collision_gjk as _cgjk  # noqa: PLC0415
+
+  if _cgjk._HULLV and mjm.nmesh and (mjm.mesh_graphadr >= 0).any():
+    graph, gadr = np.asarray(mjm.mesh_graph), np.asarray(mjm.mesh_graphadr)
+    flat, adr, verts, nvert = [], [], [np.asarray(mjm.mesh_vert, dtype=np.float32)], mjm.nmeshvert
+    for i in range(mjm.nmesh):
+      a0 = int(gadr[i])
+      if a0 < 0:
+        adr.append(-1)
+        continue
+      nv, nf = int(graph[a0]), int(graph[a0 + 1])
+      block = graph[a0 : a0 + 2 + 3 * nv + 6 * nf]
+      adr.append(len(flat))
+      flat.extend(int(x) for x in block)
+      flat.append(nvert)
+      verts.append(np.asarray(mjm.mesh_vert[mjm.mesh_vertadr[i] + block[2 + nv : 2 + 2 * nv]], dtype=np.float32))
+      nvert += nv
+    m.mesh_graph = wp.array(np.array(flat, dtype=np.int32), dtype=int)
+    m.mesh_graphadr = wp.array(np.array(adr, dtype=np.int32), dtype=int)
+    m.mesh_vert = wp.array(np.concatenate(verts), dtype=wp.vec3)
   # (sensor._sensor_tactile_sensor: a thread group per world and tactile sensor)
   m._tactile_sensorid = wp.array(np.nonzero(mjm.sensor_type == mujoco.mjtSensor.mjSENS_TACTILE)[0].astype(np.int32), dtype=int)
   # experiment: per geom pair (g1, g2) its contact's static handles (contact_cw): geom bodies, weld bodies, their

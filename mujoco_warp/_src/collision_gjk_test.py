@@ -1337,7 +1337,7 @@ class GJKTest(parameterized.TestCase):
       sp = support(geom, GeomType.MESH, wp.normalize(mesh_vert[vertid]))
       vertex_index_out[vertid, index] = sp.vertex_index
 
-    nvert = m.mesh_vert.shape[0]
+    nvert = m.nmeshvert  # (mesh_vert may hold the hulls' copies after the meshes' vertices)
     vertex_index = wp.empty((nvert, nvert + 1), dtype=int)
     wp.launch(
       _support_kernel,

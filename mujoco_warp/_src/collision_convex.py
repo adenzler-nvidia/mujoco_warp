@@ -225,6 +225,7 @@ def ccd_hfield_kernel_builder(
     naccdmax_in: int,
     ncollision_in: wp.array[int],
     # In:
+    collision_order_in: wp.array[int],
     collision_pair_in: wp.array[wp.vec2i],
     collision_pairid_in: wp.array[wp.vec2i],
     collision_worldid_in: wp.array[int],
@@ -258,6 +259,8 @@ def ccd_hfield_kernel_builder(
     collisionid = wp.tid()
     if collisionid >= ncollision_in[0]:
       return
+    if collision_order_in:  # (_pair_order)
+      collisionid = collision_order_in[collisionid]
 
     geoms = collision_pair_in[collisionid]
     g1 = geoms[0]
@@ -1083,6 +1086,7 @@ def ccd_kernel_builder(
     ncollision_in: wp.array[int],
     # In:
     grid_stride_in: int,
+    collision_order_in: wp.array[int],
     collision_pair_in: wp.array[wp.vec2i],
     collision_pairid_in: wp.array[wp.vec2i],
     collision_worldid_in: wp.array[int],
@@ -1126,7 +1130,10 @@ def ccd_kernel_builder(
     overflow_out: wp.array[int],
   ):
     tid = wp.tid()
-    for collisionid in range(tid, wp.min(ncollision_in[0], naconmax_in), grid_stride_in):
+    for icollision in range(tid, wp.min(ncollision_in[0], naconmax_in), grid_stride_in):
+      collisionid = icollision
+      if collision_order_in:  # (candidates grouped by geom pair: a warp's lanes run the same pair in other worlds)
+        collisionid = collision_order_in[icollision]
       geoms = collision_pair_in[collisionid]
       g1 = geoms[0]
       g2 = geoms[1]
@@ -1236,6 +1243,76 @@ def ccd_kernel_builder(
   return ccd_kernel
 
 
+_SORT = __import__("os").environ.get("MJW_CCD_SORT", "1") == "1"
+_SORT_MAXKEY = 1 << 22
+_SORT_BUF = {}
+
+
+@wp.kernel(enable_backward=False)
+def _pair_rank(
+  # In:
+  ngeom: int,
+  nthread: int,
+  naconmax_in: int,
+  ncollision_in: wp.array[int],
+  collision_pair_in: wp.array[wp.vec2i],
+  # Out:
+  count_out: wp.array[int],
+  rank_out: wp.array[int],
+):
+  for cid in range(wp.tid(), wp.min(ncollision_in[0], naconmax_in), nthread):
+    p = collision_pair_in[cid]
+    rank_out[cid] = wp.atomic_add(count_out, p[0] * ngeom + p[1], 1)  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel(enable_backward=False)
+def _pair_scatter(
+  # In:
+  ngeom: int,
+  nthread: int,
+  naconmax_in: int,
+  ncollision_in: wp.array[int],
+  collision_pair_in: wp.array[wp.vec2i],
+  offset_in: wp.array[int],
+  rank_in: wp.array[int],
+  # Out:
+  order_out: wp.array[int],
+):
+  for cid in range(wp.tid(), wp.min(ncollision_in[0], naconmax_in), nthread):
+    p = collision_pair_in[cid]
+    order_out[offset_in[p[0] * ngeom + p[1]] + rank_in[cid]] = cid
+
+
+def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp.array | None:
+  """The candidates ordered by geom pair (counting sort).
+
+  A warp's lanes then run one geom pair in several worlds, which take similar paths through GJK /
+  EPA, instead of different pairs.
+  """
+  nkey = m.ngeom * m.ngeom
+  if not _SORT or nkey > _SORT_MAXKEY or d.ncollision.device.is_cpu:
+    return None
+  key = id(ctx.collision_pair)
+  if key not in _SORT_BUF or _SORT_BUF[key][0] is not ctx.collision_pair:
+    dev = d.ncollision.device
+    n = ctx.collision_pair.shape[0]
+    _SORT_BUF[key] = (
+      ctx.collision_pair,
+      wp.zeros(nkey, dtype=int, device=dev),
+      wp.zeros(nkey, dtype=int, device=dev),
+      wp.zeros(n, dtype=int, device=dev),
+      wp.zeros(n, dtype=int, device=dev),
+    )
+  _, count, offset, rank, order = _SORT_BUF[key]
+  nthread = min(ctx.collision_pair.shape[0], 256 * 8 * d.ncollision.device.sm_count)
+  count.zero_()
+  ins = [m.ngeom, nthread, d.naconmax, d.ncollision, ctx.collision_pair]
+  wp.launch(_pair_rank, dim=nthread, inputs=ins, outputs=[count, rank])
+  wp.utils.array_scan(count, offset, inclusive=False)
+  wp.launch(_pair_scatter, dim=nthread, inputs=[*ins, offset, rank], outputs=[order])
+  return order
+
+
 def _ccd_grid_size(kernel, naconmax: int, device) -> int:
   # Grid-stride launch width for the CCD kernel: a few device waves, capped at the contact
   # capacity. The kernel strides over the actual candidate count, so we avoid launching one
@@ -1330,7 +1407,10 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   ctx.multiccd_face1 = wp.empty(shape=(d.naccdmax, npolygonmax), dtype=wp.vec3)
   ctx.multiccd_face2 = wp.empty(shape=(d.naccdmax, npolygonmax), dtype=wp.vec3)
   if not wp.get_device(dev).is_capturing:
-    _SCRATCH[key] = (d.contact.dist, {k: v for k, v in vars(ctx).items() if k not in before or k.startswith(("epa_", "multiccd_", "nccd"))})
+    _SCRATCH[key] = (
+      d.contact.dist,
+      {k: v for k, v in vars(ctx).items() if k not in before or k.startswith(("epa_", "multiccd_", "nccd"))},
+    )
 
 
 @event_scope
@@ -1383,6 +1463,8 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     d.contact.adhesion,
     d.nacon,
   ]
+
+  order = _pair_order(m, d, ctx, collision_table)
 
   # Launch heightfield collision kernels (no multiccd args, 72 args total)
   for geom_pair in collision_table:
@@ -1440,6 +1522,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           d.naconmax,
           d.naccdmax,
           d.ncollision,
+          order,
           ctx.collision_pair,
           ctx.collision_pairid,
           ctx.collision_worldid,
@@ -1517,6 +1600,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           d.naccdmax,
           d.ncollision,
           ccd_grid,
+          order,
           ctx.collision_pair,
           ctx.collision_pairid,
           ctx.collision_worldid,

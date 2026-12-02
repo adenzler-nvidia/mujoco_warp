@@ -25,6 +25,12 @@ from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import mat63
 
+# the meshes' hull vertices contiguous (io.put_model; their start after each graph block): the hill
+# climb loads a neighbor's position by its local index; hulls of at most _HULL_EXH vertices are
+# searched exhaustively (experiment, off: ties may pick another vertex)
+_HULLV = __import__("os").environ.get("MJW_HULLV", "1") == "1"
+_HULL_EXH = int(__import__("os").environ.get("MJW_HULL_EXH", "0"))
+
 # TODO(team): improve compile time to enable backward pass
 wp.set_module_options({"enable_backward": False})
 
@@ -174,6 +180,47 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
           sp.point = vert
           sp.cached_index = geom.vertadr + i
       sp.vertex_index = sp.cached_index - geom.vertadr
+    elif wp.static(_HULLV):
+      numvert = geom.graph[geom.graphadr]
+      vert_edgeadr = geom.graphadr + 2
+      vert_globalid = geom.graphadr + 2 + numvert
+      edge_localid = geom.graphadr + 2 + 2 * numvert
+      hull = geom.graph[edge_localid + numvert + 6 * geom.graph[geom.graphadr + 1]]  # (the hull's first vertex)
+      imax = wp.where(geom.index > -1, geom.index, 0)
+      max_dist = wp.dot(local_dir, geom.vert[hull + imax])
+      if numvert <= wp.static(_HULL_EXH):
+        for j in range(numvert):
+          dj = wp.dot(local_dir, geom.vert[hull + j])
+          if dj > max_dist:
+            imax = j
+            max_dist = dj
+      else:
+        prev = int(-1)
+        # hillclimb until no change
+        while imax != prev:
+          prev = imax
+          i = geom.graph[vert_edgeadr + imax]
+          more = int(1)
+          while more != 0:
+            near = wp.vec4i()
+            for k in range(4):
+              near[k] = geom.graph[edge_localid + i + k]
+            for k in range(4):
+              if near[k] < 0:
+                more = 0
+              if more == 0:
+                near[k] = -1
+            near_dist = wp.vec4()
+            for k in range(4):
+              near_dist[k] = wp.dot(local_dir, geom.vert[hull + wp.max(near[k], 0)])
+            for k in range(4):
+              if near[k] >= 0 and near_dist[k] > max_dist:
+                imax = near[k]
+                max_dist = near_dist[k]
+            i += 4
+      sp.cached_index = imax
+      sp.vertex_index = geom.graph[vert_globalid + imax]
+      sp.point = geom.vert[hull + imax]
     else:
       numvert = geom.graph[geom.graphadr]
       vert_edgeadr = geom.graphadr + 2
