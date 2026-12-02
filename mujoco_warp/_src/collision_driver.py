@@ -1851,6 +1851,7 @@ _BP_SAPW = os.environ.get("MJW_BP_SAPW", "1") == "1"
 _BP_SAPW_MINPAIR = int(os.environ.get("MJW_BP_SAPW_MINPAIR", "2048"))
 _BP_SAPW_TPB = 256
 _BP_SAPW_SLEEP = os.environ.get("MJW_BP_SAPW_SLEEP", "1") == "1"
+_BP_SAPW_UNR = int(os.environ.get("MJW_BP_SAPW_UNR", "4"))
 _BP_SAPW_WPB = int(os.environ.get("MJW_BP_SAPW_WPB", "1"))  # (worlds per block: 4 measured slower on aloha_pot)
 
 _SAPW_SRC = r"""
@@ -1905,8 +1906,17 @@ for (int t = tid; t < WPB * NG; t += NT) {
 }
 __syncthreads();
 const int cap = cand_out.shape[1];
-for (int e = tid; e < packed.shape[0]; e += NT) {
-  const int pk = A1(int, packed, e);  // (geom1 | geom2 << 11 | explicit or sensor pair << 22)
+const int np = packed.shape[0];
+// (UNR pairs per thread and pass, their loads issued together: the list misses L1)
+for (int e0 = tid; e0 < np; e0 += UNR * NT) {
+ int pks[UNR];
+#pragma unroll
+ for (int u = 0; u < UNR; u++) pks[u] = e0 + u * NT < np ? A1(int, packed, e0 + u * NT) : 0;
+#pragma unroll
+ for (int u = 0; u < UNR; u++) {
+  const int e = e0 + u * NT;
+  if (e >= np) break;
+  const int pk = pks[u];  // (geom1 | geom2 << 11 | explicit or sensor pair << 22)
   const int g0 = pk & 2047, h0 = (pk >> 11) & 2047;
   for (int k = 0; k < WPB; k++) {
     const int w = wid * WPB + k;
@@ -1940,6 +1950,7 @@ for (int e = tid; e < packed.shape[0]; e += NT) {
     const int slot = atomicAdd(&sCnt[k], 1);
     if (slot < cap) A2(int, cand_out, w, slot) = e;
   }
+ }
 }
 __syncthreads();
 if (tid < WPB && wid * WPB + tid < nw) A1(int, count_out, wid * WPB + tid) = sCnt[tid] <= cap ? sCnt[tid] : -1;
@@ -1955,7 +1966,7 @@ def _sapw_wpb(ngeom: int) -> int:
 def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False):
   box = bool(bp_filter & (BroadphaseFilter.AABB | BroadphaseFilter.OBB))
   src = (
-    f"#define SLEEP {int(sleep)}\n#define AWAKE {int(SleepState.AWAKE)}\n"
+    f"#define SLEEP {int(sleep)}\n#define AWAKE {int(SleepState.AWAKE)}\n#define UNR {_BP_SAPW_UNR}\n"
     f"#define NG {ngeom}\n#define NT {_BP_SAPW_TPB}\n#define WPB {_sapw_wpb(ngeom)}\n#define SPH {int(bool(bp_filter & BroadphaseFilter.SPHERE))}\n"
     f"#define PLANE {int(bool(bp_filter & BroadphaseFilter.PLANE))}\n#define BOX {int(box)}\n"
   ) + _SAPW_SRC
