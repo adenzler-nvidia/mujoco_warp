@@ -765,7 +765,7 @@ def ccd_hfield_kernel_builder(
 
 
 _CCD_OVERSUBSCRIBE_WAVES = 2
-_CCD_MIN_BLOCKS = 8
+_CCD_MIN_BLOCKS = int(__import__("os").environ.get("MJW_CCD_MINB", "8"))
 
 
 @cache_kernel
