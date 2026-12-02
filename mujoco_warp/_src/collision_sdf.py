@@ -37,9 +37,6 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
-_SDF_BOTH = __import__("os").environ.get("MJW_SDF_BOTH", "1") == "1"  # (value and gradient in one descent)
-
-
 @wp.struct
 class OptimizationParams:
   rel_mat: wp.mat33
@@ -578,98 +575,6 @@ def sdf_grad(
 
 
 @wp.func
-def _oct_leaf(oct_child: wp.array[vec8i], oct_aabb: wp.array2d[wp.vec3], p: wp.vec3, root: int) -> Tuple[int, wp.vec3, wp.vec3]:
-  """find_oct's descent: the leaf containing p, its cell coordinates of p and its size."""
-  stack = root
-  niter = int(100)
-  eps = 1e-6
-  while niter > 0:
-    niter -= 1
-    node = stack
-    if node == -1:
-      wp.printf("ERROR: Invalid node number\n")
-      return -1, wp.vec3(0.0), wp.vec3(1.0)
-    vmin = oct_aabb[node, 0] - oct_aabb[node, 1]
-    vmax = oct_aabb[node, 0] + oct_aabb[node, 1]
-    if (
-      p[0] + eps < vmin[0]
-      or p[0] - eps > vmax[0]
-      or p[1] + eps < vmin[1]
-      or p[1] - eps > vmax[1]
-      or p[2] + eps < vmin[2]
-      or p[2] - eps > vmax[2]
-    ):
-      continue
-    coord = wp.cw_div(p - vmin, vmax - vmin)
-    child0 = oct_child[node][0]
-    if (
-      int(child0 == -1)
-      & int(oct_child[node][1] == -1)
-      & int(oct_child[node][2] == -1)
-      & int(oct_child[node][3] == -1)
-      & int(oct_child[node][4] == -1)
-      & int(oct_child[node][5] == -1)
-      & int(oct_child[node][6] == -1)
-      & int(oct_child[node][7] == -1)
-    ) != 0:
-      return node, coord, vmax - vmin
-    x = 0 if coord[0] < 0.5 else 1
-    y = 0 if coord[1] < 0.5 else 1
-    z = 0 if coord[2] < 0.5 else 1
-    child = oct_child[node][4 * z + 2 * y + x]
-    stack = child + root if child != -1 else -1
-  wp.print("ERROR: Node not found\n")
-  return -1, wp.vec3(0.0), wp.vec3(1.0)
-
-
-@wp.func
-def sample_volume_sdf_grad(xyz: wp.vec3, volume_data: VolumeData) -> Tuple[float, wp.vec3]:
-  """The volume SDF value and gradient with one descent of the octree (same results)."""
-  dist0, point = box_project(volume_data.center, volume_data.half_size, xyz)
-  node, coord, cell = _oct_leaf(volume_data.oct_child, volume_data.oct_aabb, point, volume_data.root)
-  rx = vec8(0.0)
-  for j in range(8):
-    rx[j] = (
-      (coord[0] if j & 1 else 1.0 - coord[0])
-      * (coord[1] if j & 2 else 1.0 - coord[1])
-      * (coord[2] if j & 4 else 1.0 - coord[2])
-    )
-  f = dist0 + wp.dot(rx, volume_data.oct_coeff[node])
-  if dist0 > 0:
-    h = 1e-4
-    grad_x = (sample_volume_sdf(xyz + wp.vec3(h, 0.0, 0.0), volume_data) - f) / h
-    grad_y = (sample_volume_sdf(xyz + wp.vec3(0.0, h, 0.0), volume_data) - f) / h
-    grad_z = (sample_volume_sdf(xyz + wp.vec3(0.0, 0.0, h), volume_data) - f) / h
-    return f, wp.vec3(grad_x, grad_y, grad_z)
-  inv_cell = wp.cw_div(wp.vec3(1.0), cell)
-  gx = vec8(0.0)
-  gy = vec8(0.0)
-  gz = vec8(0.0)
-  for j in range(8):
-    # fmt: off
-    gx[j] = ((1.0 if j & 1 else -1.0) * (coord[1] if j & 2 else 1.0 - coord[1])
-             * (coord[2] if j & 4 else 1.0 - coord[2]) * inv_cell[0])
-    gy[j] = ((coord[0] if j & 1 else 1.0 - coord[0]) * (1.0 if j & 2 else -1.0)
-             * (coord[2] if j & 4 else 1.0 - coord[2]) * inv_cell[1])
-    gz[j] = ((coord[0] if j & 1 else 1.0 - coord[0]) * (coord[1] if j & 2 else 1.0 - coord[1])
-             * (1.0 if j & 4 else -1.0) * inv_cell[2])
-    # fmt: on
-  c = volume_data.oct_coeff[node]
-  return f, wp.vec3(wp.dot(gx, c), wp.dot(gy, c), wp.dot(gz, c))
-
-
-@wp.func
-def sdf_and_grad(
-  type: int, p: wp.vec3, attr: vec_pluginattr, sdf_type: int, volume_data: VolumeData, mesh_data: MeshData
-) -> Tuple[float, wp.vec3]:
-  """The SDF value and gradient (a volume SDF sampled with one octree descent for both)."""
-  if wp.static(_SDF_BOTH):
-    if (type == GeomType.SDF and sdf_type == -1) or (type == GeomType.MESH and not mesh_data.valid and volume_data.valid):
-      return sample_volume_sdf_grad(p, volume_data)
-  return sdf(type, p, attr, sdf_type, volume_data, mesh_data), sdf_grad(type, p, attr, sdf_type, volume_data, mesh_data)
-
-
-@wp.func
 def clearance(
   # In:
   type1: int,
@@ -708,8 +613,10 @@ def compute_grad(
   mesh_data1: MeshData,
   mesh_data2: MeshData,
 ) -> Tuple[wp.vec3, float]:
-  A, grad1 = sdf_and_grad(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
-  B, grad2 = sdf_and_grad(GeomType.SDF, p2, params.attr2, sdf_type2, volume_data2, mesh_data2)
+  A = sdf(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
+  B = sdf(GeomType.SDF, p2, params.attr2, sdf_type2, volume_data2, mesh_data2)
+  grad1 = sdf_grad(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
+  grad2 = sdf_grad(GeomType.SDF, p2, params.attr2, sdf_type2, volume_data2, mesh_data2)
   grad1_transformed = wp.transpose(params.rel_mat) * grad1
   if sfd_intersection:
     dist = wp.max(A, B)
