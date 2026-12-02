@@ -1333,19 +1333,22 @@ def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp
   nkey = m.ngeom * m.ngeom
   if not _SORT or nkey > _SORT_MAXKEY or d.ncollision.device.is_cpu:
     return None
-  key = id(ctx.collision_pair)
-  if key not in _SORT_BUF or _SORT_BUF[key][0] is not ctx.collision_pair:
+  # (per Data: the collision context is made anew each step)
+  key = id(d.ncollision)
+  buf = _SORT_BUF.get(key)
+  if buf is None or buf[0] is not d.ncollision:
     dev = d.ncollision.device
-    n = ctx.collision_pair.shape[0]
-    _SORT_BUF[key] = (
-      ctx.collision_pair,
+    buf = (
+      d.ncollision,
       wp.zeros(nkey, dtype=int, device=dev),
       wp.zeros(nkey, dtype=int, device=dev),
-      wp.zeros(n, dtype=int, device=dev),
+      wp.zeros(d.naconmax, dtype=int, device=dev),
       wp.zeros(_SCAN_BLOCKS, dtype=int, device=dev),
       wp.zeros(_SCAN_BLOCKS, dtype=int, device=dev),
     )
-  _, count, offset, order, block_sum, block_offset = _SORT_BUF[key]
+    if not wp.get_device(dev).is_capturing:
+      _SORT_BUF[key] = buf
+  _, count, offset, order, block_sum, block_offset = buf
   nthread = min(ctx.collision_pair.shape[0], 256 * 8 * d.ncollision.device.sm_count)
   count.zero_()
   ins = [m.ngeom, nthread, d.naconmax, d.ncollision, ctx.collision_pair]
