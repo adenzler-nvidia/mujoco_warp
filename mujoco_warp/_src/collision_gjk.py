@@ -2701,7 +2701,8 @@ def _inflate(
         is_side = True
         break
 
-    if is_side:
+    # (only if the inflated geoms touch: GJK may stop with the distance of a separated pair)
+    if is_side and dist <= margin1 + margin2:
       n = wp.vec3(0.0, 0.0, 1.0)
       sp = support(geom2, geomtype2, x2)
       x2 = sp.point - margin2 * n
