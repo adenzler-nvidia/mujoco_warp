@@ -1972,12 +1972,28 @@ for (int size = 2; size <= SP; size <<= 1) {
     const int g = sId[i];
     const float hi = XHI(g);
     const float lim = hi + 1e-5f * fabsf(hi) + 1e-6f;
+    const float4 a = sP[g];
+#if BOX
+    const float4 c1 = sB0[g], h1 = sB1[g];
+#endif
     for (int j = i + 1; j < NS && sKey[j] <= lim; j++) {
       const int hh = sId[j];
-      const int e = A1(int, pairmap, g * NG + hh);
+      // (PAIR_TEST's tests of two geoms with a bounding radius, before the pair's lookup)
+      const float4 b = sP[hh];
+      const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+      if (SPH) {
+        const float bd = a.w + b.w + 1e-4f * (fabsf(dx) + fabsf(dy) + fabsf(dz));
+        if (dx * dx + dy * dy + dz * dz > bd * bd) continue;
+      }
+#if BOX
+      const float4 c2 = sB0[hh], h2 = sB1[hh];
+      if (fabsf(c1.x - c2.x) > h1.x + h2.x || fabsf(c1.y - c2.y) > h1.y + h2.y || fabsf(c1.z - c2.z) > h1.z + h2.z)
+        continue;
+#endif
+      const int e = __ldg((const int*)pairmap.data + g * NG + hh);
       if (e < 0) continue;
-      const int pk = A1(int, packed, e);
-      PAIR_TEST(0, pk & 2047, (pk >> 11) & 2047)
+      const int slot = atomicAdd(&sCnt[0], 1);
+      if (slot < cap) A2(int, cand_out, w, slot) = e;
     }
   }
   for (int b = tid; b < brute.shape[0]; b += NT) {
