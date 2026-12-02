@@ -860,8 +860,8 @@ def _sdf_narrowphase(
   contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
-  # (_SDF_T: a warp's lanes take one initial point of candidates in several worlds, which take similar paths,
-  # instead of a candidate's initial points)
+  # (_SDF_T: a warp's lanes take one initial point of candidates in several worlds, which take
+  # similar paths, instead of a candidate's initial points)
   if wp.static(_SDF_T):
     i, sdfid = wp.tid()
   else:

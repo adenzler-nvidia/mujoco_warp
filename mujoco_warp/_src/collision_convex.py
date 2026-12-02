@@ -1254,11 +1254,12 @@ def ccd_kernel_builder(
 _SORT = __import__("os").environ.get("MJW_CCD_SORT", "1") == "1"
 _HF_GRID = __import__("os").environ.get("MJW_HF_GRID", "1") == "1"
 _SORT_MAXKEY = 1 << 22
+_SORT_HEADROOM = int(float(__import__("os").environ.get("MJW_CCD_SORT_HEADROOM_GB", "2")) * 2**30)
 _SCAN_TILE = 1024
 _SCAN_BLOCKS = _SORT_MAXKEY // _SCAN_TILE
 
 
-@wp.kernel(enable_backward=False)
+@wp.kernel(module="unique", enable_backward=False)
 def _scan_tiles(
   # In:
   count_in: wp.array[int],
@@ -1273,7 +1274,7 @@ def _scan_tiles(
   wp.tile_store(block_sum_out, wp.tile_sum(t), offset=bid)
 
 
-@wp.kernel(enable_backward=False)
+@wp.kernel(module="unique", enable_backward=False)
 def _scan_blocks(
   # In:
   block_sum_in: wp.array[int],
@@ -1290,11 +1291,13 @@ _SORT_BUF = {}
 
 @wp.kernel(enable_backward=False)
 def _pair_tally(
-  # In:
+  # Model:
   ngeom: int,
-  nthread: int,
+  # Data in:
   naconmax_in: int,
   ncollision_in: wp.array[int],
+  # In:
+  nthread: int,
   collision_pair_in: wp.array[wp.vec2i],
   # Out:
   count_out: wp.array[int],
@@ -1306,11 +1309,13 @@ def _pair_tally(
 
 @wp.kernel(enable_backward=False)
 def _pair_scatter(
-  # In:
+  # Model:
   ngeom: int,
-  nthread: int,
+  # Data in:
   naconmax_in: int,
   ncollision_in: wp.array[int],
+  # In:
+  nthread: int,
   collision_pair_in: wp.array[wp.vec2i],
   block_offset_in: wp.array[int],
   # Out:
@@ -1338,6 +1343,10 @@ def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp
   buf = _SORT_BUF.get(key)
   if buf is None or buf[0] is not d.ncollision:
     dev = d.ncollision.device
+    # (an optimization, so not when memory is tight: the rest of the first step still allocates)
+    if dev.free_memory < 4 * (d.naconmax + 2 * nkey) + max(_SORT_HEADROOM, 0.15 * dev.total_memory):
+      _SORT_BUF[key] = (d.ncollision, None)
+      return None
     buf = (
       d.ncollision,
       wp.zeros(nkey, dtype=int, device=dev),
@@ -1348,10 +1357,12 @@ def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp
     )
     if not wp.get_device(dev).is_capturing:
       _SORT_BUF[key] = buf
+  if buf[1] is None:
+    return None
   _, count, offset, order, block_sum, block_offset = buf
   nthread = min(ctx.collision_pair.shape[0], 256 * 8 * d.ncollision.device.sm_count)
   count.zero_()
-  ins = [m.ngeom, nthread, d.naconmax, d.ncollision, ctx.collision_pair]
+  ins = [m.ngeom, d.naconmax, d.ncollision, nthread, ctx.collision_pair]
   wp.launch(_pair_tally, dim=nthread, inputs=ins, outputs=[count])
   ntile = (nkey + _SCAN_TILE - 1) // _SCAN_TILE
   wp.launch_tiled(_scan_tiles, dim=ntile, inputs=[count], outputs=[offset, block_sum], block_dim=256)
@@ -1423,8 +1434,9 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   ncollision, epa_iterations, _, npolygonmax, nmeshdegmax = _convex_scratch_dims(m, collision_table)
   if ncollision == 0:
     return
-  # (the scratch persists per Data outside graph capture: a capture-paused first step (forward._prime_capture) can't
-  # free its temporaries until the capture ends, so per-step scratch added to the graph's memory)
+  # (the scratch persists per Data outside graph capture: a capture-paused first step
+  # (forward._prime_capture) can't free its temporaries until the capture ends, so per-step scratch
+  # added to the graph's memory)
   dev = d.contact.dist.device
   key = (id(d.contact.dist), d.naccdmax, epa_iterations, npolygonmax, nmeshdegmax)
   cached = _SCRATCH.get(key)

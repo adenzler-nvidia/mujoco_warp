@@ -519,7 +519,7 @@ def prisms_kernel_builder(geomtype1: int, geomtype2: int, gjk_iterations: int):
         e = wp.atomic_add(count_out, _NEPA, 1)  # kernel_analyzer: ignore[atomic]
         if e < epa_cap:
           epa_prism_out[e] = q
-        elif wp.atomic_exch(sv_deep_out, s, 1) == 0:
+        elif wp.atomic_exch(sv_deep_out, s, 1) == 0:  # kernel_analyzer: ignore[atomic]
           d = wp.atomic_add(count_out, _NDEEP, 1)  # kernel_analyzer: ignore[atomic]
           deep_col_out[d] = collisionid
           deep_ccd_out[d] = sv_ccd_in[s]
