@@ -414,7 +414,9 @@ def _broadphase_filter(
               center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2
             ):
               return False
-          elif not _obb_filter(center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2):
+          elif not _obb_filter(
+            center1, center2, size1, size2, effective_margin1, effective_margin2, xpos1, xpos2, xmat1, xmat2
+          ):
             return False
 
     return True
@@ -1848,6 +1850,7 @@ _BP_SAPW = os.environ.get("MJW_BP_SAPW", "1") == "1"
 # (above the per-world kernel's range: sharpa_wave's 2528 pairs 155 vs 204 us, three_humanoids' 1566 131 vs 103)
 _BP_SAPW_MINPAIR = int(os.environ.get("MJW_BP_SAPW_MINPAIR", "2048"))
 _BP_SAPW_TPB = 256
+_BP_SAPW_SLEEP = os.environ.get("MJW_BP_SAPW_SLEEP", "1") == "1"
 _BP_SAPW_WPB = int(os.environ.get("MJW_BP_SAPW_WPB", "1"))  # (worlds per block: 4 measured slower on aloha_pot)
 
 _SAPW_SRC = r"""
@@ -1862,12 +1865,19 @@ __shared__ float4 sP[WPB * NG], sB0[WPB * NG];
 __shared__ float4 sB1[WPB * NG];
 #endif
 __shared__ int sCnt[WPB];
+#if SLEEP
+// (whether the geom's body is awake: the filter skips the pairs of two bodies that are not)
+__shared__ unsigned char sA[WPB * NG];
+#endif
 const int tid = threadIdx.x;
 const int nw = geom_xpos.shape[0];
 if (tid < WPB) sCnt[tid] = 0;
 for (int t = tid; t < WPB * NG; t += NT) {
   const int k = t / NG, g = t - k * NG, w = wid * WPB + k;
   if (w >= nw) continue;
+#if SLEEP
+  sA[t] = A2(int, body_awake, w, A1(int, geom_bodyid, g)) == AWAKE;
+#endif
   const int rid = w % geom_rbound.shape[0], mid = w % geom_margin.shape[0], gid = w % geom_gap.shape[0];
   const int aid = w % geom_aabb.shape[0];
   const float* p = &A2(float, geom_xpos, w, g);
@@ -1902,6 +1912,9 @@ for (int e = tid; e < packed.shape[0]; e += NT) {
     const int w = wid * WPB + k;
     if (w >= nw) break;
     const int g = k * NG + g0, h = k * NG + h0;
+#if SLEEP
+    if (!sA[g] && !sA[h]) continue;
+#endif
     if (!(pk >> 22)) {  // (explicit and sensor pairs: always to the filter)
       const float4 a = sP[g], b = sP[h];
       const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
@@ -1939,9 +1952,10 @@ def _sapw_wpb(ngeom: int) -> int:
 
 
 @cache_kernel
-def _sapw_candidates(ngeom: int, bp_filter: int):
+def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False):
   box = bool(bp_filter & (BroadphaseFilter.AABB | BroadphaseFilter.OBB))
   src = (
+    f"#define SLEEP {int(sleep)}\n#define AWAKE {int(SleepState.AWAKE)}\n"
     f"#define NG {ngeom}\n#define NT {_BP_SAPW_TPB}\n#define WPB {_sapw_wpb(ngeom)}\n#define SPH {int(bool(bp_filter & BroadphaseFilter.SPHERE))}\n"
     f"#define PLANE {int(bool(bp_filter & BroadphaseFilter.PLANE))}\n#define BOX {int(box)}\n"
   ) + _SAPW_SRC
@@ -1956,6 +1970,8 @@ def _sapw_candidates(ngeom: int, bp_filter: int):
     geom_gap: wp.array2d[float],
     geom_xpos: wp.array2d[wp.vec3],
     geom_xquat: wp.array2d[wp.quat],
+    geom_bodyid: wp.array[int],
+    body_awake: wp.array2d[int],
     cand_out: wp.array2d[int],
     count_out: wp.array[int],
   ): ...
@@ -1969,11 +1985,26 @@ def _sapw_candidates(ngeom: int, bp_filter: int):
     geom_gap: wp.array2d[float],
     geom_xpos: wp.array2d[wp.vec3],
     geom_xquat: wp.array2d[wp.quat],
+    geom_bodyid: wp.array[int],
+    body_awake: wp.array2d[int],
     cand_out: wp.array2d[int],
     count_out: wp.array[int],
   ):
     wid, lane = wp.tid()
-    scan(wid, packed, geom_aabb, geom_rbound, geom_margin, geom_gap, geom_xpos, geom_xquat, cand_out, count_out)
+    scan(
+      wid,
+      packed,
+      geom_aabb,
+      geom_rbound,
+      geom_margin,
+      geom_gap,
+      geom_xpos,
+      geom_xquat,
+      geom_bodyid,
+      body_awake,
+      cand_out,
+      count_out,
+    )
 
   return kernel
 
@@ -2043,9 +2074,7 @@ def _sapw_filter(
       pairid = nxn_pairid[elementid]
       if (
         wp.static(
-          _broadphase_filter(
-            opt_broadphase_filter, ngeom_aabb, ngeom_rbound, ngeom_margin, ngeom_gap, npair_margin, npair_gap
-          )
+          _broadphase_filter(opt_broadphase_filter, ngeom_aabb, ngeom_rbound, ngeom_margin, ngeom_gap, npair_margin, npair_gap)
         )(
           geom_aabb,
           geom_rbound,
@@ -2119,7 +2148,7 @@ def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: b
     _SAPW_PACK[pkey] = (m.nxn_pairid_filtered, packed)
   packed = _SAPW_PACK[pkey][1]
   wp.launch_tiled(
-    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter)),
+    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter), bool(enable_sleep and _BP_SAPW_SLEEP)),
     dim=(d.nworld + _sapw_wpb(m.ngeom) - 1) // _sapw_wpb(m.ngeom),
     inputs=[
       packed,
@@ -2129,6 +2158,8 @@ def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: b
       m.geom_gap,
       d.geom_xpos,
       d.geom_xquat,
+      m.geom_bodyid,
+      d.body_awake,
     ],
     outputs=[cand, count],
     block_dim=_BP_SAPW_TPB,
