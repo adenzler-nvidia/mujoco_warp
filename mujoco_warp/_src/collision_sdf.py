@@ -779,6 +779,9 @@ def _sdf_candidates(
     sdf_collisionid_out[sdfid] = collisionid
 
 
+_SDF_T = __import__("os").environ.get("MJW_SDF_T", "1") == "1"
+
+
 @wp.kernel
 def _sdf_narrowphase(
   # Model:
@@ -857,8 +860,12 @@ def _sdf_narrowphase(
   contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
-  # a candidate's initial points are adjacent threads, so a warp works on one geom pair
-  sdfid, i = wp.tid()
+  # (_SDF_T: a warp's lanes take one initial point of candidates in several worlds, which take similar paths,
+  # instead of a candidate's initial points)
+  if wp.static(_SDF_T):
+    i, sdfid = wp.tid()
+  else:
+    sdfid, i = wp.tid()
   if sdfid >= nsdf_in[0]:
     return
   contact_tid = sdf_collisionid_in[sdfid]
@@ -1083,7 +1090,7 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
 
   wp.launch(
     _sdf_narrowphase,
-    dim=(d.naconmax, m.opt.sdf_initpoints),
+    dim=(m.opt.sdf_initpoints, d.naconmax) if _SDF_T else (d.naconmax, m.opt.sdf_initpoints),
     inputs=[
       m.nmeshface,
       m.oct_child,
