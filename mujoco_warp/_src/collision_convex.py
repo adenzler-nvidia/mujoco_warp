@@ -17,6 +17,7 @@ from typing import Tuple
 
 import warp as wp
 
+from mujoco_warp._src import collision_hfield
 from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import contact_margin_gap
@@ -237,6 +238,7 @@ def ccd_hfield_kernel_builder(
     epa_horizon_in: wp.array2d[int],
     nccd_in: wp.array[int],
     grid_stride_in: int,
+    ccdid_in: wp.array[int],
     # Data out:
     contact_dist_out: wp.array[float],
     contact_pos_out: wp.array[wp.vec3],
@@ -294,7 +296,10 @@ def ccd_hfield_kernel_builder(
       if no_hf_collision:
         continue
 
-      ccdid = wp.atomic_add(nccd_in, wp.static(geomgeomid), 1)  # kernel_analyzer: ignore[atomic]
+      if ccdid_in:  # (survivors of collision_hfield, which took their row)
+        ccdid = ccdid_in[icol]
+      else:
+        ccdid = wp.atomic_add(nccd_in, wp.static(geomgeomid), 1)  # kernel_analyzer: ignore[atomic]
       if ccdid >= naccdmax_in:
         if wp.static(bool(warn_overflow & OverflowType.CCD)):
           wp.printf(
@@ -1478,71 +1483,79 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     if (g1 == GeomType.HFIELD or g2 == GeomType.HFIELD) and count:
       hf_k = ccd_hfield_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, geomgeomid, int(m.opt.warn_overflow))
       hf_grid = _ccd_grid_size(hf_k, d.naconmax, d.ncollision.device) if _HF_GRID else d.naconmax
-      wp.launch(
-        hf_k,
-        dim=hf_grid,
-        inputs=[
-          m.opt.ccd_tolerance,
-          m.geom_type,
-          m.geom_condim,
-          m.geom_dataid,
-          m.geom_priority,
-          m.geom_solmix,
-          m.geom_solref,
-          m.geom_solimp,
-          m.geom_size,
-          m.geom_rbound,
-          m.geom_friction,
-          m.geom_margin,
-          m.geom_gap,
-          m.geom_adhesion,
-          m.mesh_vertadr,
-          m.mesh_vertnum,
-          m.mesh_graphadr,
-          m.mesh_vert,
-          m.mesh_graph,
-          m.mesh_polynum,
-          m.mesh_polyadr,
-          m.mesh_polynormal,
-          m.mesh_polyvertadr,
-          m.mesh_polyvertnum,
-          m.mesh_polyvert,
-          m.mesh_polymapadr,
-          m.mesh_polymapnum,
-          m.mesh_polymap,
-          m.hfield_size,
-          m.hfield_nrow,
-          m.hfield_ncol,
-          m.hfield_adr,
-          m.hfield_data,
-          m.pair_dim,
-          m.pair_solref,
-          m.pair_solreffriction,
-          m.pair_solimp,
-          m.pair_margin,
-          m.pair_gap,
-          m.pair_adhesion,
-          m.pair_friction,
-          d.geom_xpos,
-          d.geom_xquat,
-          d.naconmax,
-          d.naccdmax,
-          d.ncollision,
-          order,
-          ctx.collision_pair,
-          ctx.collision_pairid,
-          ctx.collision_worldid,
-          ctx.epa_vert,
-          ctx.epa_vert_index,
-          ctx.epa_face,
-          ctx.epa_pr,
-          ctx.epa_norm2,
-          ctx.epa_horizon,
-          ctx.nccd,
-          hf_grid,
-        ],
-        outputs=contact_outputs + [d.overflow],
-      )
+
+      def _hf_launch(order_, ncollision_, ccdid_, hf_k=hf_k, hf_grid=hf_grid):
+        wp.launch(
+          hf_k,
+          dim=hf_grid,
+          inputs=[
+            m.opt.ccd_tolerance,
+            m.geom_type,
+            m.geom_condim,
+            m.geom_dataid,
+            m.geom_priority,
+            m.geom_solmix,
+            m.geom_solref,
+            m.geom_solimp,
+            m.geom_size,
+            m.geom_rbound,
+            m.geom_friction,
+            m.geom_margin,
+            m.geom_gap,
+            m.geom_adhesion,
+            m.mesh_vertadr,
+            m.mesh_vertnum,
+            m.mesh_graphadr,
+            m.mesh_vert,
+            m.mesh_graph,
+            m.mesh_polynum,
+            m.mesh_polyadr,
+            m.mesh_polynormal,
+            m.mesh_polyvertadr,
+            m.mesh_polyvertnum,
+            m.mesh_polyvert,
+            m.mesh_polymapadr,
+            m.mesh_polymapnum,
+            m.mesh_polymap,
+            m.hfield_size,
+            m.hfield_nrow,
+            m.hfield_ncol,
+            m.hfield_adr,
+            m.hfield_data,
+            m.pair_dim,
+            m.pair_solref,
+            m.pair_solreffriction,
+            m.pair_solimp,
+            m.pair_margin,
+            m.pair_gap,
+            m.pair_adhesion,
+            m.pair_friction,
+            d.geom_xpos,
+            d.geom_xquat,
+            d.naconmax,
+            d.naccdmax,
+            ncollision_,
+            order_,
+            ctx.collision_pair,
+            ctx.collision_pairid,
+            ctx.collision_worldid,
+            ctx.epa_vert,
+            ctx.epa_vert_index,
+            ctx.epa_face,
+            ctx.epa_pr,
+            ctx.epa_norm2,
+            ctx.epa_horizon,
+            ctx.nccd,
+            hf_grid,
+            ccdid_,
+          ],
+          outputs=contact_outputs + [d.overflow],
+        )
+
+      if collision_hfield.supported(d):
+        collision_hfield.launch(m, d, ctx, order, g1, g2, geomgeomid, epa_iterations, contact_outputs, _hf_launch)
+      else:
+        _hf_launch(order, d.ncollision, None)
 
   # Launch non-heightfield collision kernels (no hfield args, 78 args total)
   for geom_pair in collision_table:
