@@ -30,7 +30,6 @@ from mujoco_warp._src.types import mat63
 # searched exhaustively (experiment, off: ties may pick another vertex)
 _HULLV = __import__("os").environ.get("MJW_HULLV", "1") == "1"
 _HULL_EXH = int(__import__("os").environ.get("MJW_HULL_EXH", "0"))
-_HILL_NATIVE = __import__("os").environ.get("MJW_HILL_NATIVE", "1") == "1"
 
 # TODO(team): improve compile time to enable backward pass
 wp.set_module_options({"enable_backward": False})
@@ -125,57 +124,6 @@ def _discrete_geoms(g1: int, g2: int) -> bool:
   )
 
 
-_HILL_SRC = """
-#if defined(__CUDA_ARCH__)
-#define HILL_LD(x) __ldg(x)
-#else
-#define HILL_LD(x) (*(x))
-#endif
-const int* g = graph.data;
-const wp::vec3* v = vert.data + hull;
-int imax = imax0;
-float md = d.c[0] * v[imax].c[0] + d.c[1] * v[imax].c[1] + d.c[2] * v[imax].c[2];
-int prev = -1;
-while (imax != prev) {
-  prev = imax;
-  const int* e = g + edge_localid + HILL_LD(g + vert_edgeadr + imax);
-  for (;; e += 4) {
-    int nn[4] = {HILL_LD(e), HILL_LD(e + 1), HILL_LD(e + 2), HILL_LD(e + 3)};
-    bool more = true;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      if (nn[k] < 0) more = false;
-      if (!more) nn[k] = -1;
-    }
-    float dd[4];
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const wp::vec3 p = v[nn[k] > 0 ? nn[k] : 0];
-      dd[k] = d.c[0] * p.c[0] + d.c[1] * p.c[1] + d.c[2] * p.c[2];
-    }
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      if (nn[k] >= 0 && dd[k] > md) {
-        imax = nn[k];
-        md = dd[k];
-      }
-    }
-    if (!more) break;
-  }
-}
-return imax;
-#undef HILL_LD
-"""
-
-
-@wp.func_native(_HILL_SRC)
-def _hill_native(
-  graph: wp.array[int], vert: wp.array[wp.vec3], vert_edgeadr: int, edge_localid: int, hull: int, imax0: int, d: wp.vec3
-) -> int:
-  """The HULLV hill climb with raw loads (no Warp array index arithmetic), same vertex order."""
-  ...
-
-
 @wp.func
 def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
   sp = SupportPoint()
@@ -246,8 +194,6 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
           if dj > max_dist:
             imax = j
             max_dist = dj
-      elif wp.static(_HILL_NATIVE):
-        imax = _hill_native(geom.graph, geom.vert, vert_edgeadr, edge_localid, hull, imax, local_dir)
       else:
         prev = int(-1)
         # hillclimb until no change
