@@ -49,6 +49,7 @@ _EPA_WARPS_PER_SM = int(os.environ.get("MJW_HF_EPA_WARPS", "8"))  # EPA workers 
 _EPA_WARP = os.environ.get("MJW_HF_EPA_WARP", "1") == "1"
 _PRISM_BLOCK = int(os.environ.get("MJW_HF_PRISM_BLOCK", "64"))
 _BOUND = os.environ.get("MJW_HF_BOUND", "1") == "1"
+_SAT = os.environ.get("MJW_HF_SAT", "1") == "1"
 
 # counters: survivors, prisms, EPA prisms, deep survivors, prisms to run GJK on
 _NSURV, _NPRISM, _NEPA, _NDEEP, _NGJK = 0, 1, 2, 3, 4
@@ -392,9 +393,32 @@ def _heights(
             seg = sv_seg_in[s]
             r = sv_rad_in[s]
             gap = zmg[2]
-            d = _seg_dist(wp.vec3(seg[0], seg[1], seg[2]), wp.vec3(seg[3], seg[4], seg[5]), c) - rp - r
-            if d > gap + 1.0e-3 * (rp + r) + 1.0e-6:
+            sa = wp.vec3(seg[0], seg[1], seg[2])
+            sb = wp.vec3(seg[3], seg[4], seg[5])
+            thr = gap + 1.0e-3 * (rp + r) + 1.0e-6
+            d = _seg_dist(sa, sb, c) - rp - r
+            if d > thr:
               run = 0
+            elif wp.static(_SAT):
+              # separating axes: x, y, z and the top face's normal (the geom above the surface)
+              nt = wp.cross(prism[4] - prism[3], prism[5] - prism[3])
+              nl = wp.length(nt)
+              for ax in range(4):
+                u = wp.vec3(0.0)
+                if ax < 3:
+                  u[ax] = 1.0
+                elif nl > 0.0:
+                  u = nt / nl
+                pmin = float(MJ_MAXVAL)
+                pmax = float(-MJ_MAXVAL)
+                for v in range(6):
+                  pv = wp.dot(prism[v], u)
+                  pmin = wp.min(pmin, pv)
+                  pmax = wp.max(pmax, pv)
+                smin = wp.min(wp.dot(sa, u), wp.dot(sb, u)) - r
+                smax = wp.max(wp.dot(sa, u), wp.dot(sb, u)) + r
+                if smin - pmax > thr or pmin - smax > thr:
+                  run = 0
     m = _ballot(run)
     if m != wp.uint32(0):
       g0 = int(0)
