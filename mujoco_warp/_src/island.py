@@ -113,6 +113,9 @@ def _union_tendon_trees(
       _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
 
 
+_COUNT_STRIDE = int(__import__("os").environ.get("MJW_ISLAND_COUNT_STRIDE", "64"))
+
+
 @wp.kernel
 def _reset_dsu(
   # Data out:
@@ -1162,6 +1165,8 @@ def _island_count_constraints(
   efc_J_in: wp.array3d[float],
   tree_island_in: wp.array2d[int],
   njmax_in: int,
+  # In:
+  stride_in: int,
   # Data out:
   efc_island_out: wp.array2d[int],
   island_nefc_out: wp.array2d[int],
@@ -1169,147 +1174,145 @@ def _island_count_constraints(
   island_nf_out: wp.array2d[int],
 ):
   """Compute the first non-negative tree for each constraint and count constraints per island."""
-  worldid, efcid = wp.tid()
+  worldid, t0 = wp.tid()
+  # (a few threads per world striding over its rows: each thread's large frame is set up once)
+  for efcid in range(t0, wp.min(njmax_in, nefc_in[worldid]), stride_in):
+    efc_type = efc_type_in[worldid, efcid]
+    efc_id = efc_id_in[worldid, efcid]
 
-  if efcid >= wp.min(njmax_in, nefc_in[worldid]):
-    return
+    tree = int(-1)
+    use_generic = int(0)
 
-  efc_type = efc_type_in[worldid, efcid]
-  efc_id = efc_id_in[worldid, efcid]
+    # equality (connect/weld)
+    if efc_type == ConstraintType.EQUALITY:
+      eq_t = eq_type[efc_id]
 
-  tree = int(-1)
-  use_generic = int(0)
+      if eq_t == EqType.CONNECT or eq_t == EqType.WELD:
+        b1 = eq_obj1id[efc_id]
+        b2 = eq_obj2id[efc_id]
 
-  # equality (connect/weld)
-  if efc_type == ConstraintType.EQUALITY:
-    eq_t = eq_type[efc_id]
+        if eq_objtype[efc_id] == ObjType.SITE:
+          b1 = site_bodyid[b1]
+          b2 = site_bodyid[b2]
 
-    if eq_t == EqType.CONNECT or eq_t == EqType.WELD:
-      b1 = eq_obj1id[efc_id]
-      b2 = eq_obj2id[efc_id]
-
-      if eq_objtype[efc_id] == ObjType.SITE:
-        b1 = site_bodyid[b1]
-        b2 = site_bodyid[b2]
-
-      t1 = body_treeid[b1]
-      t2 = body_treeid[b2]
-      if t1 >= 0:
-        tree = t1
+        t1 = body_treeid[b1]
+        t2 = body_treeid[b2]
+        if t1 >= 0:
+          tree = t1
+        else:
+          tree = t2
       else:
-        tree = t2
+        # JOINT, TENDON, FLEX: generic scan
+        use_generic = 1
+
+    # joint friction
+    elif efc_type == ConstraintType.FRICTION_DOF:
+      tree = dof_treeid[efc_id]
+
+    # joint limit
+    elif efc_type == ConstraintType.LIMIT_JOINT:
+      tree = dof_treeid[jnt_dofadr[efc_id]]
+
+    # contact
+    elif (
+      efc_type == ConstraintType.CONTACT_FRICTIONLESS
+      or efc_type == ConstraintType.CONTACT_PYRAMIDAL
+      or efc_type == ConstraintType.CONTACT_ELLIPTIC
+    ):
+      geom_pair = contact_geom_in[efc_id]
+      g1 = geom_pair[0]
+      g2 = geom_pair[1]
+
+      if g1 >= 0 and g2 >= 0:
+        t1 = body_treeid[geom_bodyid[g1]]
+        t2 = body_treeid[geom_bodyid[g2]]
+        if t1 >= 0:
+          tree = t1
+        else:
+          tree = t2
+      else:
+        # flex: first tree of the bodies of both sides
+        bodies0, bodies1 = _flex_contact_bodies(
+          jnt_bodyid,
+          geom_bodyid,
+          flex_dim,
+          flex_interp,
+          flex_cellnum,
+          flex_celladr,
+          flex_nodeadr,
+          flex_vertadr,
+          flex_elemadr,
+          flex_elemnum,
+          flex_elemdataadr,
+          flex_nodebodyid,
+          flex_vertbodyid,
+          flex_cellempty,
+          flex_elem,
+          flex_vert0,
+          flex_rod_has_twist,
+          flex_rod_edgeadr,
+          flex_rod_edgenum,
+          flex_rodedge_jnt,
+          flex_elem_rodedge,
+          flex_vert_rodelem,
+          flexvert_xpos_in,
+          contact_pos_in,
+          contact_geom_in,
+          contact_flex_in,
+          contact_elem_in,
+          contact_vert_in,
+          worldid,
+          efc_id,
+        )
+        for k in range(8):
+          body = bodies0[k % 4]
+          if k >= 4:
+            body = bodies1[k % 4]
+          if body >= 0:
+            t = body_treeid[body]
+            if t >= 0:
+              tree = t
+              break
+
     else:
-      # JOINT, TENDON, FLEX: generic scan
+      # generic: scan Jacobian row
       use_generic = 1
 
-  # joint friction
-  elif efc_type == ConstraintType.FRICTION_DOF:
-    tree = dof_treeid[efc_id]
-
-  # joint limit
-  elif efc_type == ConstraintType.LIMIT_JOINT:
-    tree = dof_treeid[jnt_dofadr[efc_id]]
-
-  # contact
-  elif (
-    efc_type == ConstraintType.CONTACT_FRICTIONLESS
-    or efc_type == ConstraintType.CONTACT_PYRAMIDAL
-    or efc_type == ConstraintType.CONTACT_ELLIPTIC
-  ):
-    geom_pair = contact_geom_in[efc_id]
-    g1 = geom_pair[0]
-    g2 = geom_pair[1]
-
-    if g1 >= 0 and g2 >= 0:
-      t1 = body_treeid[geom_bodyid[g1]]
-      t2 = body_treeid[geom_bodyid[g2]]
-      if t1 >= 0:
-        tree = t1
-      else:
-        tree = t2
-    else:
-      # flex: first tree of the bodies of both sides
-      bodies0, bodies1 = _flex_contact_bodies(
-        jnt_bodyid,
-        geom_bodyid,
-        flex_dim,
-        flex_interp,
-        flex_cellnum,
-        flex_celladr,
-        flex_nodeadr,
-        flex_vertadr,
-        flex_elemadr,
-        flex_elemnum,
-        flex_elemdataadr,
-        flex_nodebodyid,
-        flex_vertbodyid,
-        flex_cellempty,
-        flex_elem,
-        flex_vert0,
-        flex_rod_has_twist,
-        flex_rod_edgeadr,
-        flex_rod_edgenum,
-        flex_rodedge_jnt,
-        flex_elem_rodedge,
-        flex_vert_rodelem,
-        flexvert_xpos_in,
-        contact_pos_in,
-        contact_geom_in,
-        contact_flex_in,
-        contact_elem_in,
-        contact_vert_in,
-        worldid,
-        efc_id,
-      )
-      for k in range(8):
-        body = bodies0[k % 4]
-        if k >= 4:
-          body = bodies1[k % 4]
-        if body >= 0:
-          t = body_treeid[body]
-          if t >= 0:
-            tree = t
-            break
-
-  else:
-    # generic: scan Jacobian row
-    use_generic = 1
-
-  if use_generic:
-    count = nv
-    rowadr = 0
-    if is_sparse:
-      count = efc_J_rownnz_in[worldid, efcid]
-      rowadr = efc_J_rowadr_in[worldid, efcid]
-
-    for i in range(count):
-      dof = i
+    if use_generic:
+      count = nv
+      rowadr = 0
       if is_sparse:
-        sparseid = rowadr + i
-        dof = efc_J_colind_in[worldid, 0, sparseid]
-      else:
-        J_val = efc_J_in[worldid, efcid, dof]
-        if J_val == 0.0:
-          continue
+        count = efc_J_rownnz_in[worldid, efcid]
+        rowadr = efc_J_rowadr_in[worldid, efcid]
 
-      t = dof_treeid[dof]
-      if t >= 0:
-        tree = t
-        break
+      for i in range(count):
+        dof = i
+        if is_sparse:
+          sparseid = rowadr + i
+          dof = efc_J_colind_in[worldid, 0, sparseid]
+        else:
+          J_val = efc_J_in[worldid, efcid, dof]
+          if J_val == 0.0:
+            continue
 
-  if tree < 0:
-    efc_island_out[worldid, efcid] = -1
-    return
-  island_id = tree_island_in[worldid, tree]
-  efc_island_out[worldid, efcid] = island_id
+        t = dof_treeid[dof]
+        if t >= 0:
+          tree = t
+          break
 
-  if island_id >= 0:
-    wp.atomic_add(island_nefc_out, worldid, island_id, 1)  # kernel_analyzer: ignore[atomic]
+    if tree < 0:
+      efc_island_out[worldid, efcid] = -1
+      continue
+    island_id = tree_island_in[worldid, tree]
+    efc_island_out[worldid, efcid] = island_id
 
-    if efc_type == ConstraintType.EQUALITY:
-      wp.atomic_add(island_ne_out, worldid, island_id, 1)  # kernel_analyzer: ignore[atomic]
-    elif efc_type == ConstraintType.FRICTION_DOF or efc_type == ConstraintType.FRICTION_TENDON:
-      wp.atomic_add(island_nf_out, worldid, island_id, 1)  # kernel_analyzer: ignore[atomic]
+    if island_id >= 0:
+      wp.atomic_add(island_nefc_out, worldid, island_id, 1)  # kernel_analyzer: ignore[atomic]
+
+      if efc_type == ConstraintType.EQUALITY:
+        wp.atomic_add(island_ne_out, worldid, island_id, 1)  # kernel_analyzer: ignore[atomic]
+      elif efc_type == ConstraintType.FRICTION_DOF or efc_type == ConstraintType.FRICTION_TENDON:
+        wp.atomic_add(island_nf_out, worldid, island_id, 1)  # kernel_analyzer: ignore[atomic]
 
 
 @wp.kernel
@@ -1428,9 +1431,10 @@ def compute_island_mapping(m: types.Model, d: types.Data):
   )
 
   # Count Constraints per island
+  stride = min(d.njmax, _COUNT_STRIDE)
   wp.launch(
     _island_count_constraints,
-    dim=(d.nworld, d.njmax),
+    dim=(d.nworld, stride),
     inputs=[
       m.nv,
       m.body_treeid,
@@ -1479,6 +1483,7 @@ def compute_island_mapping(m: types.Model, d: types.Data):
       d.efc.J,
       d.tree_island,
       d.njmax,
+      stride,
     ],
     outputs=[d.efc.island, d.island_nefc, d.island_ne, d.island_nf],
   )
