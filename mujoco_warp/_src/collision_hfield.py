@@ -47,7 +47,7 @@ ENABLED = os.environ.get("MJW_HF_PAR", "1") == "1"
 _PRISMS_PER_CONTACT = int(os.environ.get("MJW_HF_PRISMS", "4"))  # prism buffer: naconmax times this
 _EPA_WARPS_PER_SM = int(os.environ.get("MJW_HF_EPA_WARPS", "8"))  # EPA workers (and scratch rows) per SM
 _EPA_WARP = os.environ.get("MJW_HF_EPA_WARP", "1") == "1"
-_EPA_G = int(os.environ.get("MJW_HF_EPA_G", "8"))  # (lanes per EPA: a power of two up to 32)
+_EPA_G = int(os.environ.get("MJW_HF_EPA_G", "4"))  # (lanes per EPA: a power of two up to 32)
 _PRISM_BLOCK = int(os.environ.get("MJW_HF_PRISM_BLOCK", "64"))
 _BOUND = os.environ.get("MJW_HF_BOUND", "1") == "1"
 _SAT = os.environ.get("MJW_HF_SAT", "1") == "1"
