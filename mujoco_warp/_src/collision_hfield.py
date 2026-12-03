@@ -47,6 +47,7 @@ ENABLED = os.environ.get("MJW_HF_PAR", "1") == "1"
 _PRISMS_PER_CONTACT = int(os.environ.get("MJW_HF_PRISMS", "4"))  # prism buffer: naconmax times this
 _EPA_WARPS_PER_SM = int(os.environ.get("MJW_HF_EPA_WARPS", "8"))  # EPA workers (and scratch rows) per SM
 _EPA_WARP = os.environ.get("MJW_HF_EPA_WARP", "1") == "1"
+_EPA_G = int(os.environ.get("MJW_HF_EPA_G", "8"))  # (lanes per EPA: a power of two up to 32)
 _PRISM_BLOCK = int(os.environ.get("MJW_HF_PRISM_BLOCK", "64"))
 _BOUND = os.environ.get("MJW_HF_BOUND", "1") == "1"
 _SAT = os.environ.get("MJW_HF_SAT", "1") == "1"
@@ -561,9 +562,9 @@ def prisms_kernel_builder(geomtype1: int, geomtype2: int, gjk_iterations: int):
 
 @cache_kernel
 def epa_kernel_builder(
-  geomtype1: int, geomtype2: int, gjk_iterations: int, epa_iterations: int, warn_overflow: int, warp: bool
+  geomtype1: int, geomtype2: int, gjk_iterations: int, epa_iterations: int, warn_overflow: int, warp: bool, gsize: int
 ):
-  """EPA of the listed prisms: a thread each, or a warp each (warp)."""
+  """EPA of the listed prisms: a thread each, or a group of gsize lanes each (warp)."""
 
   @wp.kernel(module="unique", enable_backward=False)
   def epa(
@@ -622,7 +623,9 @@ def epa_kernel_builder(
     lane = int(0)
     first = int(0)
     if wp.static(warp):
-      first, lane = wp.tid()
+      # (a group of gsize lanes per prism)
+      bid, lane = wp.tid()
+      first = bid * wp.static(32 // gsize) + lane / wp.static(gsize)
     else:
       first = wp.tid()
     for e in range(first, wp.min(count_in[_NEPA], epa_cap), nthread):
@@ -692,6 +695,7 @@ def epa_kernel_builder(
           wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
           worldid,
           lane,
+          wp.static(gsize),
           overflow_out,
         )
       else:
@@ -713,7 +717,7 @@ def epa_kernel_builder(
           worldid,
           overflow_out,
         )
-      if lane != 0 or ncontact == 0 or dist >= margin + zmg[2]:
+      if lane % wp.static(gsize) != 0 or ncontact == 0 or dist >= margin + zmg[2]:
         continue
       pr_dist_out[q] = dist
       pr_pos_out[q] = hf_mat @ (0.5 * (w1 + w2)) + hf_pos
@@ -933,7 +937,7 @@ def _buffers(d, ctx, epa_iterations: int):
   n = d.naconmax
   pc = max(1024, _PRISMS_PER_CONTACT * n)
   sm = dev.sm_count if dev.is_cuda else 1
-  ne = (_EPA_WARPS_PER_SM if _EPA_WARP else 128) * sm  # (a scratch row per EPA worker)
+  ne = (_EPA_WARPS_PER_SM * (32 // _EPA_G) if _EPA_WARP else 128) * sm  # (a scratch row per EPA worker)
   b = dict(
     ref=d.contact.dist,
     epa_iterations=epa_iterations,
@@ -1115,11 +1119,12 @@ def launch(m, d, ctx, order, g1: int, g2: int, geomgeomid: int, epa_iterations: 
   )
   nt3 = b["epa_workers"]
   if _EPA_WARP:
-    launch_epa = lambda k, inputs, outputs: wp.launch_tiled(k, dim=nt3, inputs=inputs, outputs=outputs, block_dim=32)  # noqa: E731
+    nblk = nt3 // (32 // _EPA_G)
+    launch_epa = lambda k, inputs, outputs: wp.launch_tiled(k, dim=nblk, inputs=inputs, outputs=outputs, block_dim=32)  # noqa: E731
   else:
     launch_epa = lambda k, inputs, outputs: wp.launch(k, dim=nt3, inputs=inputs, outputs=outputs)  # noqa: E731
   launch_epa(
-    epa_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, warn, _EPA_WARP),
+    epa_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, warn, _EPA_WARP, _EPA_G),
     inputs=[
       *geo,
       nt3,

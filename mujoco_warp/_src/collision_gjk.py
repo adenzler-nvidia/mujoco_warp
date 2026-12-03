@@ -1635,12 +1635,12 @@ def _epa(
   return 0.0, wp.vec3(), wp.vec3(), -1
 
 
-@wp.func_native("__syncwarp();")
-def _syncwarp(): ...
+@wp.func_native("__syncwarp(mask);")
+def _syncwarp(mask: wp.uint32): ...
 
 
-@wp.func_native("return __ballot_sync(0xffffffffu, p);")
-def _ballot(p: int) -> wp.uint32: ...
+@wp.func_native("return (__ballot_sync(mask, p) & mask) >> shift;")
+def _ballot(mask: wp.uint32, shift: int, p: int) -> wp.uint32: ...
 
 
 @wp.func_native("return __ffs(x) - 1;")
@@ -1651,12 +1651,16 @@ def _lowbit(x: wp.uint32) -> int: ...
 def _popcount(x: wp.uint32) -> int: ...
 
 
-@wp.func_native("return __shfl_xor_sync(0xffffffffu, v, m);")
-def _xor_f(v: float, m: int) -> float: ...
+@wp.func_native("return __shfl_xor_sync(mask, v, m);")
+def _xor_f(mask: wp.uint32, v: float, m: int) -> float: ...
 
 
-@wp.func_native("return __shfl_xor_sync(0xffffffffu, v, m);")
-def _xor_i(v: int, m: int) -> int: ...
+@wp.func_native("return __shfl_xor_sync(mask, v, m);")
+def _xor_i(mask: wp.uint32, v: int, m: int) -> int: ...
+
+
+@wp.func_native("return (gsize >= 32 ? 0xffffffffu : ((1u << gsize) - 1u) << (lane & ~(gsize - 1)));")
+def _group_mask(lane: int, gsize: int) -> wp.uint32: ...
 
 
 @wp.func
@@ -1693,13 +1697,18 @@ def _epa_warp(
   warn_overflow: bool,
   worldid: int,
   lane: int,
+  gsize: int,
   # Data out:
   overflow_out: wp.array[int],
 ) -> Tuple[float, wp.vec3, wp.vec3, int]:
   """_epa on a warp: the lanes split the loops over faces, vertices and horizon edges.
 
-  All 32 lanes call it with the same polytope; the rest runs on every lane with the same values.
+  The gsize lanes of a group (a power of two dividing 32, aligned) call it with the same polytope;
+  the rest runs on every lane with the same values.
   """
+  mask = _group_mask(lane, gsize)
+  shift = lane & ~(gsize - 1)
+  glane = lane - shift
   upper = FLOAT_MAX
   upper2 = FLOAT_MAX
   idx = int(-1)
@@ -1711,20 +1720,22 @@ def _epa_warp(
   epa_iterations = wp.min(epa_iterations, 1000)
   for _ in range(epa_iterations):
     pidx = idx
-    _syncwarp()
+    _syncwarp(mask)
 
     # the face closest to the origin: the first face of least norm2 among the valid faces
     li = int(-1)
     lv = float(FLOAT_MAX)
-    for i in range(lane, pt.nface, 32):
+    for i in range(glane, pt.nface, gsize):
       fi = pt.face[i]
       n2 = pt.face_norm2[i]
       if not _is_invalid_face(fi) and n2 < lv:
         li = i
         lv = n2
-    for k in range(5):
-      ov = _xor_f(lv, 16 >> k)
-      oi = _xor_i(li, 16 >> k)
+    xm = gsize >> 1
+    while xm > 0:
+      ov = _xor_f(mask, lv, xm)
+      oi = _xor_i(mask, li, xm)
+      xm = xm >> 1
       if oi >= 0 and (li < 0 or ov < lv or (ov == lv and oi < li)):
         lv = ov
         li = oi
@@ -1759,10 +1770,10 @@ def _epa_warp(
       vi1 = pt.vert_index[2 * wi]
       vi2 = pt.vert_index[2 * wi + 1]
       rep = int(0)
-      for i in range(lane, pt.nvert - 1, 32):
+      for i in range(glane, pt.nvert - 1, gsize):
         if pt.vert_index[2 * i] == vi1 and pt.vert_index[2 * i + 1] == vi2:
           rep = 1
-      if _ballot(rep) != wp.uint32(0):
+      if _ballot(mask, shift, rep) != wp.uint32(0):
         break
 
     nvalid -= 1
@@ -1778,17 +1789,17 @@ def _epa_warp(
 
     # horizon for w: the visible faces of each chunk of 32, in order
     nf = pt.nface
-    for base in range(0, nf, 32):
-      i = base + lane
+    for base in range(0, nf, gsize):
+      i = base + glane
       vis = int(0)
       if i < nf:
         fi = pt.face[i]
         if not _is_face_deleted(fi) and wp.dot(pt.face_pr[i], w) - pt.face_norm2[i] > 1e-10:
           vis = 1
-      mask = _ballot(vis)
-      while mask != wp.uint32(0):
-        j = base + _lowbit(mask)
-        mask = mask & (mask - wp.uint32(1))
+      vmask = _ballot(mask, shift, vis)
+      while vmask != wp.uint32(0):
+        j = base + _lowbit(vmask)
+        vmask = vmask & (vmask - wp.uint32(1))
         fj = pt.face[j]
         nvalid = wp.where(_is_invalid_face(fj), nvalid, nvalid - 1)
         pt.face[j] = _delete_face(fj)
@@ -1804,19 +1815,19 @@ def _epa_warp(
         break
 
     # insert w as new vertex and attach faces along the horizon (a face per lane)
-    _syncwarp()
+    _syncwarp(mask)
     nh = pt.nhorizon
-    for base in range(0, nh, 32):
-      i = base + lane
+    for base in range(0, nh, gsize):
+      i = base + glane
       dist2 = float(1.0)
       if i < nh:
         edge = _get_edge(pt.horizon[i])
-        dist2 = _attach_face_at(pt, pt.nface + lane, wi, edge[0], edge[1])
+        dist2 = _attach_face_at(pt, pt.nface + glane, wi, edge[0], edge[1])
       ok = i < nh and dist2 >= lower2 and dist2 <= upper2
       if i < nh and not ok and dist2 != 0.0:
-        pt.face[pt.nface + lane] = _invalidate_face(pt.face[pt.nface + lane])
-      zero = _ballot(int(i < nh and dist2 == 0.0))
-      valid = _ballot(int(ok))
+        pt.face[pt.nface + glane] = _invalidate_face(pt.face[pt.nface + glane])
+      zero = _ballot(mask, shift, int(i < nh and dist2 == 0.0))
+      valid = _ballot(mask, shift, int(ok))
       if zero != wp.uint32(0):
         z = _lowbit(zero)
         nvalid += _popcount(valid & ((wp.uint32(1) << wp.uint32(z)) - wp.uint32(1)))
@@ -1824,7 +1835,7 @@ def _epa_warp(
         idx = -1
         break
       nvalid += _popcount(valid)
-      pt.nface += wp.min(32, nh - base)
+      pt.nface += wp.min(gsize, nh - base)
 
     if nvalid == 0 or idx == -1:
       break
@@ -1832,7 +1843,7 @@ def _epa_warp(
     pt.nhorizon = 0
 
   if overflowed:
-    if warn_overflow and lane == 0:
+    if warn_overflow and glane == 0:
       wp.printf(
         "Warning: EPA horizon = %d isn't large enough.\n"
         "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.EPA_HORIZON (or = 0 for all)\n",
@@ -1840,7 +1851,7 @@ def _epa_warp(
       )
     wp.atomic_or(overflow_out, worldid, OverflowType.EPA_HORIZON)
 
-  _syncwarp()
+  _syncwarp(mask)
   if idx > -1:
     x1, x2, dist = _epa_witness(pt, geom1, geom2, geomtype1, geomtype2, idx)
     return dist, x1, x2, idx
@@ -3241,6 +3252,7 @@ def epa_phase_warp(
   warn_overflow: bool,
   worldid: int,
   lane: int,
+  gsize: int,
   # Data out:
   overflow_out: wp.array[int],
 ) -> Tuple[float, int, wp.vec3, wp.vec3, int]:
@@ -3315,7 +3327,19 @@ def epa_phase_warp(
 
   is_discrete = _discrete_geoms(geomtype1, geomtype2) and (geom1.margin == 0.0 and geom2.margin == 0.0)
   dist, x1, x2, idx = _epa_warp(
-    tolerance, epa_iterations, pt, geom1, geom2, geomtype1, geomtype2, is_discrete, warn_overflow, worldid, lane, overflow_out
+    tolerance,
+    epa_iterations,
+    pt,
+    geom1,
+    geom2,
+    geomtype1,
+    geomtype2,
+    is_discrete,
+    warn_overflow,
+    worldid,
+    lane,
+    gsize,
+    overflow_out,
   )
   if idx == -1:
     return FLOAT_MAX, 0, wp.vec3(), wp.vec3(), -1
