@@ -113,7 +113,7 @@ def _union_tendon_trees(
       _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
 
 
-_COUNT_STRIDE = int(__import__("os").environ.get("MJW_ISLAND_COUNT_STRIDE", "64"))
+_COUNT_STRIDE = int(__import__("os").environ.get("MJW_ISLAND_COUNT_STRIDE", "32"))
 
 
 @wp.kernel
