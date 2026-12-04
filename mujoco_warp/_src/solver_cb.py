@@ -48,6 +48,29 @@ def _cap_env(nv: int, njmax: int, ell: bool, envcap: int) -> int:
   return envcap if 4 * envcap + _vec_bytes(nv, njmax, ell) <= 48 * 1024 else 1
 
 
+_GROW = os.environ.get("MJW_CB_GROW", "1") == "1"
+
+
+def _smem(nv: int, njmax: int, ell: bool, envcap: int) -> int:
+  """_solve_cb's lower bound of the static shared memory (without the M and Jacobian caches)."""
+  nwarp = _nwarp(njmax)
+  return 4 * (envcap + (13 + nwarp) * nv + 1 + 8 * (_CAP + 1) + 4 * nwarp + 4 + 4 * njmax * ell) + 6
+
+
+def _minb(nv: int, njmax: int, ell: bool, envcap: int) -> int:
+  """Worlds per SM: the registers (>= 80 per thread) and the shared memory (100 KB per SM, 1 KB per block)."""
+  return min(65536 // (80 * 32 * _nwarp(njmax)), 100 * 1024 // (_smem(nv, njmax, ell, envcap) + 1024))
+
+
+def _grow_env(nv: int, njmax: int, ell: bool, envcap: int) -> int:
+  """The factor's shared capacity grown into the shared memory the worlds per SM leave (coupled trees' envelopes)."""
+  b = _minb(nv, njmax, ell, envcap)
+  if not _GROW or _CACHE or envcap <= 1 or b < 1:
+    return envcap
+  room = min(100 * 1024 // b - 1024 - _smem(nv, njmax, ell, envcap), 48 * 1024 - 4 * envcap - _vec_bytes(nv, njmax, ell))
+  return min(nv * (nv + 1) // 2, envcap + max(0, room) // 4)
+
+
 def _nwarp(njmax: int) -> int:
   """Warps per world: 4, 8 above 256 rows (each lane keeps its rows in registers: at most 4 then)."""
   return _NWARP or (8 if njmax > 256 else 4)
@@ -1447,7 +1470,7 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
   if not m.is_sparse:  # (dense rows: the full triangle)
     envcap = m.nv * (m.nv + 1) // 2
   ell = m.opt.cone == types.ConeType.ELLIPTIC
-  envcap = _cap_env(m.nv, d.njmax, ell, envcap)
+  envcap = _grow_env(m.nv, d.njmax, ell, _cap_env(m.nv, d.njmax, ell, envcap))
   kernel = _solve_cb(
     m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d), envcap, ell, not m.is_sparse
   )
