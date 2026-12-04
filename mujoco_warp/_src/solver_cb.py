@@ -1565,7 +1565,7 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
   if sls:
     spill_count.zero_()
     launch(_solve_cb(*args, True), d.nworld, None, None, None, None, 0, spill_list, spill_count)
-    nb = min(d.nworld, 2 * d.qacc.device.sm_count)
+    nb = min(d.nworld, max(1, _minb(m.nv, d.njmax, ell, envcap)) * d.qacc.device.sm_count)  # (a full wave)
     launch(_solve_cb(*args), nb, scr, None, spill_list, spill_count, nb, None, None)
   elif wlist is None:
     launch(_solve_cb(*args), d.nworld, scr, worlds, None, None, 0, None, None)
