@@ -5246,7 +5246,7 @@ def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
   from mujoco_warp._src import solver_c  # noqa: PLC0415
 
   lean = lean and solver_c._fb_static_safe(m)
-  return True, lean
+  return True, lean and getattr(d, "_in_forward", False)  # (a fused solve follows: e.g. not inverse)
 
 
 _CONTACT_K = {}  # id(m.body_tree): (largest contact Jacobian support, largest condim), from put_model
