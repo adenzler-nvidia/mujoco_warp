@@ -52,9 +52,9 @@ _GROW = os.environ.get("MJW_CB_GROW", "1") == "1"
 
 
 def _smem(nv: int, njmax: int, ell: bool, envcap: int) -> int:
-  """_solve_cb's lower bound of the static shared memory (without the M and Jacobian caches)."""
+  """The static shared memory (without the M and Jacobian caches), from above: sW1 included, 256 bytes spare."""
   nwarp = _nwarp(njmax)
-  return 4 * (envcap + (13 + nwarp) * nv + 1 + 8 * (_CAP + 1) + 4 * nwarp + 4 + 4 * njmax * ell) + 6
+  return 4 * (envcap + (14 + nwarp) * nv + 1 + 8 * (_CAP + 1) + 4 * nwarp + 4 + 4 * njmax * ell) + 6 + 256
 
 
 def _minb(nv: int, njmax: int, ell: bool, envcap: int) -> int:
