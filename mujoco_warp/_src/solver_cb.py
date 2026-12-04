@@ -49,7 +49,30 @@ def _cap_env(nv: int, njmax: int, ell: bool, envcap: int) -> int:
 
 
 _GROW = os.environ.get("MJW_CB_GROW", "1") == "1"
-_SLS = os.environ.get("MJW_CB_SLS", "1") == "1"  # (the factor in shared memory, its spills in a second launch)
+# the factor's pointer: "dup" the code after it twice, shared and global (per world); "spill" shared, the worlds
+# whose envelope exceeds it in a second launch; "gen" one generic pointer (generic loads throughout)
+_SL = os.environ.get("MJW_CB_SL", "dup")
+_SLS = _SL == "spill"
+
+
+def _sl_src(sls: bool) -> str:
+  head, tail = _SRC.split("@SL@\n")
+  if sls:
+    return head + (
+      "if (sEnv > ENVCAP) {  // (the world goes to the launch with the factor in global scratch)\n"
+      "  if (tid == 0) A1(int, spill_list, atomicAdd(&A1(int, spill_count, 0), 1)) = w;\n"
+      "  return;\n}\nfloat* const sL = sLe;\n" + tail
+    )
+  if _SL == "dup":  # (each copy's loads and stores in their own address space)
+    return (
+      head
+      + "if (sEnv <= ENVCAP) {\nfloat* const sL = sLe;\n"
+      + tail
+      + "} else {\nfloat* const sL = &A2(float, L_scr, w, 0);\n"
+      + tail.replace("woodbury_retry", "woodbury_retry_g")
+      + "}\n"
+    )
+  return head + "float* const sL = sEnv <= ENVCAP ? sLe : &A2(float, L_scr, w, 0);\n" + tail
 
 
 def _smem(nv: int, njmax: int, ell: bool, envcap: int) -> int:
@@ -472,15 +495,7 @@ if (tid == 0) {
 }
 __syncthreads();
 const int T = sT;
-#if SLS  // (the factor in shared memory, else the world goes to the launch with it in global scratch)
-if (sEnv > ENVCAP) {
-  if (tid == 0) A1(int, spill_list, atomicAdd(&A1(int, spill_count, 0), 1)) = w;
-  return;
-}
-float* const sL = sLe;
-#else
-float* const sL = sEnv <= ENVCAP ? sLe : &A2(float, L_scr, w, 0);
-#endif
+@SL@
 int ucs[NDL], uce[NDL], ufi[NDL], uro[NDL];
 #pragma unroll
 for (int u = 0; u < NDL; u++) {
@@ -1268,7 +1283,8 @@ def _solve_cb(
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
   src += (
-    _SRC.replace("@S_SAT@", str(int(types.ConstraintState.SATISFIED.value)))
+    _sl_src(sls)
+    .replace("@S_SAT@", str(int(types.ConstraintState.SATISFIED.value)))
     .replace("@S_QUAD@", str(int(types.ConstraintState.QUADRATIC.value)))
     .replace("@S_LNEG@", str(int(types.ConstraintState.LINEARNEG.value)))
     .replace("@S_LPOS@", str(int(types.ConstraintState.LINEARPOS.value)))
