@@ -1117,6 +1117,7 @@ def split_collision(m: Model, d: Data) -> bool:
     and getattr(d, "_in_forward", False)
     and m.opt.run_collision_detection
     and not (m.opt.enableflags & EnableBit.SLEEP)
+    and not speculative_enabled(m)  # (its sweeps read subtree_com and cdof)
     and kin_cn.frc_supported(m, d)
     and bool(kin_cn.rows_supported(m, d))  # (the kinematics kernel zeroes the counters, not the broadphase)
   )
@@ -1133,8 +1134,10 @@ def launch_geoms_only(m: Model, d: Data):
 def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   d._kin_ftf = False
   _, _, nlevel, body_depth = _kin_levels(m)
-  lean = lean_of(m)
-  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, lean, sites_of(m))
+  # (standalone kinematics: a separate com_pos reads the frames lean skips)
+  lean = lean_of(m) and (with_com or getattr(d, "_kin_geom_mode", 0) == 1)
+  sites = not lean or _lean_needs(m)[1]
+  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, lean, sites)
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
   vel = False
@@ -1173,7 +1176,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       kin_cn.ftf_of(m, d, frc, vel) and lean,
     )
     d._kin_ftf = kin_fac[-1]
-    kernel = kin_cn._kinematics_native(*kin_fac, (), sites_of(m))
+    kernel = kin_cn._kinematics_native(*kin_fac, (), sites)
   d._kin_vel_done = vel
   d._kin_frc = frc
   d._kin_velderiv = _velderiv_buffer(m, d) if (frc and not (lean and kin_cn._KIN_SKIP & 64 and kin_cn.skip64_ok())) else None
@@ -1330,7 +1333,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     *extra,
   ]
   if native and kin_cn._BAKE:  # (array layouts as compile-time constants: kin_cn.layout_of)
-    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites_of(m))
+    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites)
   wp.launch_tiled(
     kernel,
     dim=(kin_cn.persist_grid(d) or d.nworld) if native else d.nworld,
