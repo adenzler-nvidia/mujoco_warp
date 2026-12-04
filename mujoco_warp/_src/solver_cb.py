@@ -53,6 +53,7 @@ _GROW = os.environ.get("MJW_CB_GROW", "1") == "1"
 # whose envelope exceeds it in a second launch; "gen" one generic pointer (generic loads throughout)
 _SL = os.environ.get("MJW_CB_SL", "dup")
 _SLS = _SL == "spill"
+_ENVSCAN = os.environ.get("MJW_CB_ENVSCAN", "1") == "1"  # (the envelope's blocks and offsets by warp scans)
 _ROWB = os.environ.get("MJW_CB_ROWB", "1") == "1"  # (the rows balanced over the warps)
 _HSHFL = os.environ.get("MJW_CB_HSHFL", "1") == "1"  # (H from a row's entries loaded once, paired by shuffles)
 
@@ -478,6 +479,64 @@ __syncthreads();
 for (int t = 0; t < RT; t++)
   for (int q = 0; q < rn[t]; q++) atomicMin(&sF[JC_(ra[t] + q)], rcm[t]);
 __syncthreads();
+#if ENVSCAN
+if (wrp == 0) {  // (the serial version below by warp scans over chunks of 32, with carries)
+  int carry = NV;
+  for (int base = ((NV - 1) / 32) * 32; base >= 0; base -= 32) {  // splits: suffix minimum of the envelope
+    const int i = base + lane;
+    int v = i < NV ? sF[i] : NV;
+    for (int o = 1; o < 32; o <<= 1) {
+      const int u = __shfl_down_sync(FULL, v, o);
+      if (lane + o < 32) v = min(v, u);
+    }
+    v = min(v, carry);
+    if (i < NV) sCS[i] = v >= i ? 1 : 0;
+    carry = __shfl_sync(FULL, v, 0);
+  }
+  __syncwarp();
+  int cmax = -1, Tm = 0, off = 0;
+  for (int base = 0; base < NV; base += 32) {  // block starts, lengths, row offsets: prefix scans
+    const int i = base + lane;
+    int bs = (i < NV && sCS[i]) ? i : -1;
+    const int wd = i < NV ? i - sF[i] + 1 : 0;
+    int x = wd;
+    for (int o = 1; o < 32; o <<= 1) {
+      const int u = __shfl_up_sync(FULL, bs, o), y = __shfl_up_sync(FULL, x, o);
+      if (lane >= o) {
+        bs = max(bs, u);
+        x += y;
+      }
+    }
+    bs = max(bs, cmax);
+    if (i < NV) {
+      sCS[i] = bs;
+      sRo[i] = off + x - wd - sF[i];
+      Tm = max(Tm, i - bs + 1);
+    }
+    cmax = __shfl_sync(FULL, bs, 31);
+    off += __shfl_sync(FULL, x, 31);
+  }
+  for (int o = 16; o > 0; o >>= 1) Tm = max(Tm, __shfl_xor_sync(FULL, Tm, o));
+  __syncwarp();
+  int c2 = NV;
+  for (int base = ((NV - 1) / 32) * 32; base >= 0; base -= 32) {  // block ends: the next block's start - 1
+    const int i = base + lane;
+    int v = (i + 1 < NV && sCS[i + 1] == i + 1) ? i + 1 : NV;
+    for (int o = 1; o < 32; o <<= 1) {
+      const int u = __shfl_down_sync(FULL, v, o);
+      if (lane + o < 32) v = min(v, u);
+    }
+    v = min(v, c2);
+    __syncwarp();
+    if (i < NV) sCE[i] = v - 1;
+    c2 = __shfl_sync(FULL, v, 0);
+  }
+  if (lane == 0) {
+    sT = Tm;
+    sEnv = off;
+  }
+}
+#else
 if (tid == 0) {
   int mn = NV, cs = NV, len = 0, T = 0;
   for (int i = NV - 1; i >= 0; i--) {  // (suffix minimum of the envelope: a split where it reaches i)
@@ -503,6 +562,7 @@ if (tid == 0) {
   }
   sEnv = off;
 }
+#endif
 __syncthreads();
 const int T = sT;
 @SL@
@@ -1314,7 +1374,7 @@ def _solve_cb(
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
-    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n"
+    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n#define ENVSCAN {int(_ENVSCAN)}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
