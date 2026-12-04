@@ -426,6 +426,36 @@ class NativeTest(parameterized.TestCase):
     self.assertGreater(len(out[0]), 100)
     self.assertEqual(out[1], out[0])
 
+  def test_broadphase_world(self):
+    """The per-world nxn broadphase (a warp per world, without the fused narrowphase): main's contacts."""
+    from mujoco_warp._src import collision_driver  # noqa: PLC0415
+
+    bodies = "".join(
+      f'<body pos="{0.09 * (i % 5)} {0.09 * (i // 5)} .06"><freejoint/><geom type="sphere" size=".05"/></body>'
+      for i in range(20)
+    )
+    mjm = mujoco.MjModel.from_xml_string(f'<mujoco><worldbody><geom type="plane" size="5 5 .1"/>{bodies}</worldbody></mujoco>')
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    nworld = wp.get_device().sm_count
+    out = []
+    on = collision_driver._BP_WORLD, collision_driver._BP_FUSED
+    try:
+      collision_driver._BP_FUSED = False
+      for world in (False, True):
+        collision_driver._BP_WORLD = world
+        d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=64, njmax=256)
+        self.assertEqual(collision_driver.nxn_broadphase_world_supported(m, d, False), world)
+        mjw.forward(m, d)
+        n = d.nacon.numpy()[0]
+        g, w, dist = d.contact.geom.numpy()[:n], d.contact.worldid.numpy()[:n], d.contact.dist.numpy()[:n]
+        out.append(sorted((int(a), int(b), int(c), round(float(e), 5)) for (a, b), c, e in zip(g, w, dist)))
+    finally:
+      collision_driver._BP_WORLD, collision_driver._BP_FUSED = on
+    self.assertGreater(len(out[0]), 20 * nworld)
+    self.assertEqual(out[1], out[0])
+
   def test_capture_first(self):
     """A step captured without an eager call first matches the eager step."""
     mjm = mujoco.MjModel.from_xml_string(_XML.format(jacobian="sparse"))
