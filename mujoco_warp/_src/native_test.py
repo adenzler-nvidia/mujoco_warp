@@ -57,9 +57,12 @@ class NativeTest(parameterized.TestCase):
     self.assertEqual(d.nl.numpy()[0], mjd.nl)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=5e-3)
 
-  @parameterized.parameters(7, 32)
-  def test_large_solve_coupled_trees(self, nbox):
-    """Touching trees (a stack of free boxes, 42 and 192 dofs) solve coupled: as the generic solver."""
+  @parameterized.product(nbox=(7, 32), grow=(False, True))
+  def test_large_solve_coupled_trees(self, nbox, grow):
+    """Touching trees (a stack of free boxes, 42 and 192 dofs) solve coupled: as the generic solver.
+
+    grow: the factor's shared capacity grown to fit the coupled envelope (else global scratch).
+    """
     from mujoco_warp._src import solver_cb  # noqa: PLC0415
 
     boxes = "".join(
@@ -74,10 +77,10 @@ class NativeTest(parameterized.TestCase):
     m = mjw.put_model(mjm)
     d = mjw.put_data(mjm, mjd, nworld=2, nconmax=8 * nbox, njmax=24 * nbox)
     self.assertTrue(solver_cb.supported(m, d))
-    on = solver_cb._ON
+    on = solver_cb._ON, solver_cb._GROW
     out = []
     try:
-      solver_cb._ON = False
+      solver_cb._ON, solver_cb._GROW = False, grow
       for _ in range(20):  # (the stack settles: every box touches the next)
         mjw.step(m, d)
       state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
@@ -88,7 +91,7 @@ class NativeTest(parameterized.TestCase):
         mjw.forward(m, d)
         out.append(d.qacc.numpy().copy())
     finally:
-      solver_cb._ON = on
+      solver_cb._ON, solver_cb._GROW = on
     self.assertGreater(d.nacon.numpy()[0], 2 * nbox)
     np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
 
