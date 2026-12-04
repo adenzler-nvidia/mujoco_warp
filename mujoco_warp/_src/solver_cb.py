@@ -53,6 +53,7 @@ _GROW = os.environ.get("MJW_CB_GROW", "1") == "1"
 # whose envelope exceeds it in a second launch; "gen" one generic pointer (generic loads throughout)
 _SL = os.environ.get("MJW_CB_SL", "dup")
 _SLS = _SL == "spill"
+_ROWB = os.environ.get("MJW_CB_ROWB", "1") == "1"  # (the rows balanced over the warps)
 _HSHFL = os.environ.get("MJW_CB_HSHFL", "1") == "1"  # (H from a row's entries loaded once, paired by shuffles)
 
 
@@ -179,6 +180,14 @@ auto bsum3 = [&](float a, float b, float c) {
 };
 auto bsum = [&](float a) { return bsum3(a, 0.f, 0.f).x; };
 const int nefc = min(A1(int, nefc_in, w), NJ);
+// a thread's rows: ROWB a contiguous run of ceil(nefc / NWARP) per warp (balanced over the warps, coalesced), else
+// row r on thread r % NT; a slot past the warp's run gets no row
+const int RK = (nefc + NWARP - 1) / NWARP;
+#if ROWB
+#define RID(t) (lane + 32 * (t) < RK ? wrp * RK + lane + 32 * (t) : (1 << 30))
+#else
+#define RID(t) (tid + NT * (t))
+#endif
 const int ne = min(A1(int, ne_in, w), nefc);
 const int nf = min(A1(int, nf_in, w), nefc - ne);
 const float tol = A1(float, opt_tolerance, w % opt_tolerance.shape[0]);
@@ -409,7 +418,7 @@ int rk[RT], re0[RT], rdim[RT];  // (kind: 0 equality, 1 friction, 2 limit / cont
                                 // an elliptic row's contact: its first row, its dimension)
 #pragma unroll
 for (int t = 0; t < RT; t++) {
-  const int r = tid + NT * t;
+  const int r = RID(t);
   rx[t] = rD[t] = rf[t] = 0.f;
   rs[t] = S_SAT;
   rn[t] = ra[t] = rcm[t] = 0;
@@ -567,7 +576,7 @@ for (;;) {
   float* const jtfw = sJTFw + wrp * NV;
 #pragma unroll
   for (int t = 0; t < RT; t++) {
-    const int r = tid + NT * t;
+    const int r = RID(t);
     float fo = 0.f;
     if (r < nefc) {
 #if ELL
@@ -621,7 +630,7 @@ for (;;) {
     __syncthreads();
 #pragma unroll
     for (int t = 0; t < RT; t++) {
-      const int r = tid + NT * t;
+      const int r = RID(t);
       const int q = r < nefc && rs[t] == S_QUAD;
       if (q != fq[t]) {
         const int slot = atomicAdd(&sNch, 1);
@@ -642,7 +651,7 @@ for (;;) {
   // (the cone Hessian moves with every step: a factor with cone rows is rebuilt)
   int ncone_ = 0;
 #pragma unroll
-  for (int t = 0; t < RT; t++) ncone_ |= tid + NT * t < nefc && rs[t] == S_CONE;
+  for (int t = 0; t < RT; t++) ncone_ |= RID(t) < nefc && rs[t] == S_CONE;
   const int ncone = __syncthreads_or(ncone_);
   refac = refac || ncone || fcone;
 #endif
@@ -660,7 +669,7 @@ woodbury_retry:
     __syncthreads();
 #pragma unroll
     for (int t = 0; t < RT; t++) {  // (each warp its rows one at a time, the lanes over the row's entry pairs)
-      fq[t] = tid + NT * t < nefc && rs[t] == S_QUAD;
+      fq[t] = RID(t) < nefc && rs[t] == S_QUAD;
       for (unsigned b = __ballot_sync(FULL, fq[t]); b; b &= b - 1) {
         const int l = __ffs(b) - 1;
         const float D = __shfl_sync(FULL, rD[t], l);
@@ -711,7 +720,7 @@ woodbury_retry:
       float* const vr = sJTFw + wrp * NV;
 #pragma unroll
       for (int t = 0; t < RT; t++) {
-        const int r = tid + NT * t;
+        const int r = RID(t);
         const bool pc = r < nefc && rk[t] == 3 && re0[t] == r && rs[t] == S_CONE;
         for (unsigned b = __ballot_sync(FULL, pc); b; b &= b - 1) {
           const int l = __ffs(b) - 1;
@@ -926,7 +935,7 @@ woodbury_retry:
       goto woodbury_retry;
     }
 #pragma unroll
-    for (int t = 0; t < RT; t++) fq[t] = tid + NT * t < nefc && rs[t] == S_QUAD;
+    for (int t = 0; t < RT; t++) fq[t] = RID(t) < nefc && rs[t] == S_QUAD;
     if (prof_out.data && tid == 0) A2(long long, prof_out, w, 6) += k;
     k = 0;
   }
@@ -1058,7 +1067,7 @@ woodbury_retry:
   }
 #pragma unroll
   for (int t = 0; t < RT; t++) {
-    const int r = tid + NT * t;
+    const int r = RID(t);
     rj[t] = 0.f;
     if (r < nefc) {
       rj[t] = jrow(rn[t], ra[t], P);
@@ -1077,13 +1086,13 @@ woodbury_retry:
   int est[RT];
 #pragma unroll
   for (int t = 0; t < RT; t++) {
-    const int r = tid + NT * t;
+    const int r = RID(t);
     if (r < nefc) sPe[r] = rj[t];
   }
   __syncthreads();
 #pragma unroll
   for (int t = 0; t < RT; t++) {
-    const int r = tid + NT * t;
+    const int r = RID(t);
     est[t] = -1;
     ec0[t] = eT0[t] = er0[t] = 0.f;
     if (r < nefc && rk[t] == 3 && re0[t] == r) {
@@ -1130,7 +1139,7 @@ woodbury_retry:
   int zprev = 0, newton = 1, nev = 0;
 #pragma unroll
   for (int t = 0; t < RT; t++) {
-    const int r = tid + NT * t;
+    const int r = RID(t);
 #if ELL
     if (rk[t] >= 3 && est[t] < 0) continue;
 #endif
@@ -1142,7 +1151,7 @@ woodbury_retry:
     int z = 0, curved = 0;
 #pragma unroll
     for (int t = 0; t < RT; t++) {
-      const int r = tid + NT * t;
+      const int r = RID(t);
 #if ELL
       if (rk[t] >= 3) {
         if (est[t] >= 0) {
@@ -1195,7 +1204,7 @@ woodbury_retry:
   float dc = 0.f;
 #pragma unroll
   for (int t = 0; t < RT; t++) {
-    const int r = tid + NT * t;
+    const int r = RID(t);
 #if ELL
     if (rk[t] >= 3) {
       int st;
@@ -1219,7 +1228,7 @@ woodbury_retry:
   for (int t = 0; t < RT; t++) {
     rx[t] += alpha * rj[t];
 #if ELL
-    if (tid + NT * t < nefc) sXe[tid + NT * t] = rx[t];
+    if (RID(t) < nefc) sXe[RID(t)] = rx[t];
 #endif
   }
   __syncthreads();
@@ -1234,7 +1243,7 @@ for (int i = tid; i < NV; i += NT) {
 }
 #pragma unroll
 for (int t = 0; t < RT; t++) {
-  const int r = tid + NT * t;
+  const int r = RID(t);
   if (r < nefc) {
     float ds, dd, f;
     int s;
@@ -1305,7 +1314,7 @@ def _solve_cb(
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
-    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n"
+    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
