@@ -29,13 +29,23 @@ from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import taped
 
-NV_MAX = int(os.environ.get("MJW_CB_NV_MAX", "160"))
+NV_MAX = int(os.environ.get("MJW_CB_NV_MAX", "512"))  # (and the per-dof vectors fit the static shared memory)
 NJ_MAX = int(os.environ.get("MJW_CB_NJ_MAX", "1024"))  # (rows per lane in registers: at most 4 with 8 warps)
 _ON = os.environ.get("MJW_CB", "1") == "1"
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
 _PREFER = os.environ.get("MJW_CB_PREFER", "0") == "1"  # (experiment: models with rows the native solve can't take; myoarm +34%)
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "0"))  # (warps per world; 0: _nwarp)
+
+
+def _vec_bytes(nv: int, njmax: int, ell: bool) -> int:
+  """Static shared memory besides the factor (the per-dof vectors, the elliptic rows, the rest)."""
+  return 4 * ((14 + _nwarp(njmax)) * nv + 4 * njmax * ell) + 1024
+
+
+def _cap_env(nv: int, njmax: int, ell: bool, envcap: int) -> int:
+  """The factor's shared capacity within the 48 KB static limit (1: the factor in global scratch)."""
+  return envcap if 4 * envcap + _vec_bytes(nv, njmax, ell) <= 48 * 1024 else 1
 
 
 def _nwarp(njmax: int) -> int:
@@ -1176,6 +1186,7 @@ def supported(m: types.Model, d: types.Data, min_nv: int = _MIN_NV, dense: bool 
     # and aloha_pot (23) 2.59M -> 2.44M here on RTX PRO 4500)
     and min_nv <= m.nv <= NV_MAX
     and d.njmax <= NJ_MAX
+    and _vec_bytes(m.nv, d.njmax, m.opt.cone == types.ConeType.ELLIPTIC) <= 47 * 1024
     and (m.is_sparse or m.opt.cone == types.ConeType.ELLIPTIC or dense)
     and d.qacc.device.is_cuda
     and not taped()
@@ -1436,6 +1447,7 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
   if not m.is_sparse:  # (dense rows: the full triangle)
     envcap = m.nv * (m.nv + 1) // 2
   ell = m.opt.cone == types.ConeType.ELLIPTIC
+  envcap = _cap_env(m.nv, d.njmax, ell, envcap)
   kernel = _solve_cb(
     m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d), envcap, ell, not m.is_sparse
   )
