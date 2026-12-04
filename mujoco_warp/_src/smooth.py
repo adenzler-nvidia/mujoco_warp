@@ -689,6 +689,7 @@ def _kinematics_fused(nbody: int, njnt: int = 0, nv: int = 0, with_com: bool = F
     M_rowadr: wp.array[int],
     M_colind: wp.array[int],
     M_hinit_i: wp.array[int],
+    flg_gravcomp: wp.array[int],  # (kin_cn's: this kernel always writes xipos)
     # Data in:
     qpos_in: wp.array2d[float],
     mocap_pos_in: wp.array2d[wp.vec3],
