@@ -5481,11 +5481,9 @@ _FRC_SCRATCH = {}
 
 
 def _frc_gravcomp(m: Model, d: Data):
-  """Gravity compensation switched on after put_model (set_const): the generic forces.
+  """Redo the forces generically while gravcomp is on (set_const after put_model).
 
-  The native kinematics' actuation and passive stage (kin_cn.frc_supported) takes gravcomp off, so while
-  flg_gravcomp is set the transmission, actuation, passive forces and qfrc_smooth are redone here
-  (a conditional node: graphs captured with it off stay valid).
+  kin_cn.frc_supported assumes no gravcomp; a conditional node keeps captured graphs valid.
   """
   if not getattr(d, "_kin_frc", False):
     return
