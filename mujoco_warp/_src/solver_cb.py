@@ -49,6 +49,7 @@ def _cap_env(nv: int, njmax: int, ell: bool, envcap: int) -> int:
 
 
 _GROW = os.environ.get("MJW_CB_GROW", "1") == "1"
+_SLS = os.environ.get("MJW_CB_SLS", "1") == "1"  # (the factor in shared memory, its spills in a second launch)
 
 
 def _smem(nv: int, njmax: int, ell: bool, envcap: int) -> int:
@@ -471,7 +472,11 @@ if (tid == 0) {
 }
 __syncthreads();
 const int T = sT;
-#if SLS  // experiment: the factor always in shared memory (only if the envelope always fits)
+#if SLS  // (the factor in shared memory, else the world goes to the launch with it in global scratch)
+if (sEnv > ENVCAP) {
+  if (tid == 0) A1(int, spill_list, atomicAdd(&A1(int, spill_count, 0), 1)) = w;
+  return;
+}
 float* const sL = sLe;
 #else
 float* const sL = sEnv <= ENVCAP ? sLe : &A2(float, L_scr, w, 0);
@@ -1239,7 +1244,9 @@ def preferred(m: types.Model, d: types.Data) -> bool:
 
 
 @cache_kernel
-def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bool, envcap: int, ell: bool, dense: bool):
+def _solve_cb(
+  nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bool, envcap: int, ell: bool, dense: bool, sls: bool = False
+):
   nwarp = _nwarp(njmax)
   nt = 32 * nwarp
   rt = (njmax + nt - 1) // nt
@@ -1256,7 +1263,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
-    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(os.environ.get('MJW_CB_SLS', '0') == '1')}\n"
+    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
@@ -1318,6 +1325,8 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
     world_mask: wp.array[int],
     world_list: wp.array[int],
     prof_out: wp.array2d[wp.int64],
+    spill_list: wp.array[int],
+    spill_count: wp.array[int],
   ): ...
 
   @wp.kernel(
@@ -1374,6 +1383,8 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
     world_count: wp.array[int],
     nblk: int,
     prof_out: wp.array2d[wp.int64],
+    spill_list: wp.array[int],
+    spill_count: wp.array[int],
   ):
     wid, lane = wp.tid()
     n = int(1)
@@ -1427,6 +1438,8 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
         world_mask,
         world_list,
         prof_out,
+        spill_list,
+        spill_count,
       )
 
   return kernel
@@ -1479,63 +1492,82 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
     envcap = m.nv * (m.nv + 1) // 2
   ell = m.opt.cone == types.ConeType.ELLIPTIC
   envcap = _grow_env(m.nv, d.njmax, ell, _cap_env(m.nv, d.njmax, ell, envcap))
-  kernel = _solve_cb(
-    m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d), envcap, ell, not m.is_sparse
-  )
   ntri = m.nv * (m.nv + 1) // 2
+  # (the factor in shared memory; the worlds whose envelope exceeds it go to a second launch, the factor in global)
+  sls = _SLS and wlist is None and worlds is None and 1 < envcap < ntri
+  args = (m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d), envcap, ell, not m.is_sparse)
   scr = None
   if envcap < ntri:  # (kept off Data: its array set stays the one put_data made)
     key = id(d.qacc)
     if key not in _SCR or _SCR[key][0] is not d.qacc or _SCR[key][1].shape != (d.nworld, ntri):
-      _SCR[key] = (d.qacc, wp.empty((d.nworld, ntri), dtype=float, device=d.qacc.device))
-    scr = _SCR[key][1]
-  wp.launch_tiled(
-    kernel,
-    dim=d.nworld if wlist is None else wlist[2],
-    inputs=[
-      m.opt.tolerance,
-      m.opt.ls_tolerance,
-      m.opt.iterations,
-      m.opt.ls_iterations,
-      m.M_rownnz,
-      m.M_rowadr,
-      m.M_colind,
-      m.M_hinit_i,
-      *aux,
-      d.M,
-      d.ne,
-      d.nf,
-      d.nefc,
-      d.efc.J_rownnz,
-      d.efc.J_rowadr,
-      d.efc.J_colind,
-      d.efc.J,
-      d.efc.D,
-      d.efc.aref,
-      d.efc.frictionloss,
-      d.efc.type,
-      d.efc.id,
-      m.opt.impratio_invsqrt,
-      d.nacon,
-      d.contact.dim,
-      d.contact.friction,
-      d.contact.efc_address,
-      d.qfrc_smooth,
-      d.qacc_warmstart,
-      d.qacc_smooth,
-      d.qacc,
-      d.efc.Ma,
-      d.efc.force,
-      d.efc.state,
-      d.qfrc_constraint,
-      d.solver_niter,
-      d.overflow,
-      scr,
-      worlds,
-      None if wlist is None else wlist[0],
-      None if wlist is None else wlist[1],
-      0 if wlist is None else wlist[2],
-      PROF,
-    ],
-    block_dim=32 * _nwarp(d.njmax),
-  )
+      _SCR[key] = (
+        d.qacc,
+        wp.empty((d.nworld, ntri), dtype=float, device=d.qacc.device),
+        wp.empty(d.nworld, dtype=int, device=d.qacc.device),
+        wp.zeros(1, dtype=int, device=d.qacc.device),
+      )
+    scr, spill_list, spill_count = _SCR[key][1:]
+
+  def launch(kernel, dim, scr, wmask, wl, wc, nblk, sl, sc):
+    wp.launch_tiled(
+      kernel,
+      dim=dim,
+      inputs=[
+        m.opt.tolerance,
+        m.opt.ls_tolerance,
+        m.opt.iterations,
+        m.opt.ls_iterations,
+        m.M_rownnz,
+        m.M_rowadr,
+        m.M_colind,
+        m.M_hinit_i,
+        *aux,
+        d.M,
+        d.ne,
+        d.nf,
+        d.nefc,
+        d.efc.J_rownnz,
+        d.efc.J_rowadr,
+        d.efc.J_colind,
+        d.efc.J,
+        d.efc.D,
+        d.efc.aref,
+        d.efc.frictionloss,
+        d.efc.type,
+        d.efc.id,
+        m.opt.impratio_invsqrt,
+        d.nacon,
+        d.contact.dim,
+        d.contact.friction,
+        d.contact.efc_address,
+        d.qfrc_smooth,
+        d.qacc_warmstart,
+        d.qacc_smooth,
+        d.qacc,
+        d.efc.Ma,
+        d.efc.force,
+        d.efc.state,
+        d.qfrc_constraint,
+        d.solver_niter,
+        d.overflow,
+        scr,
+        wmask,
+        wl,
+        wc,
+        nblk,
+        PROF,
+        sl,
+        sc,
+      ],
+      block_dim=32 * _nwarp(d.njmax),
+    )
+
+  if sls:
+    spill_count.zero_()
+    launch(_solve_cb(*args, True), d.nworld, None, None, None, None, 0, spill_list, spill_count)
+    nb = min(d.nworld, 2 * d.qacc.device.sm_count)
+    launch(_solve_cb(*args), nb, scr, None, spill_list, spill_count, nb, None, None)
+  elif wlist is None:
+    launch(_solve_cb(*args), d.nworld, scr, worlds, None, None, 0, None, None)
+  else:
+    launch(_solve_cb(*args), wlist[2], scr, worlds, wlist[0], wlist[1], wlist[2], None, None)
