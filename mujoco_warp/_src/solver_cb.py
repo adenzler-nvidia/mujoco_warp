@@ -53,6 +53,7 @@ _GROW = os.environ.get("MJW_CB_GROW", "1") == "1"
 # whose envelope exceeds it in a second launch; "gen" one generic pointer (generic loads throughout)
 _SL = os.environ.get("MJW_CB_SL", "dup")
 _SLS = _SL == "spill"
+_HSHFL = os.environ.get("MJW_CB_HSHFL", "1") == "1"  # (H from a row's entries loaded once, paired by shuffles)
 
 
 def _sl_src(sls: bool) -> str:
@@ -664,16 +665,42 @@ woodbury_retry:
         const int l = __ffs(b) - 1;
         const float D = __shfl_sync(FULL, rD[t], l);
         const int n = __shfl_sync(FULL, rn[t], l), a = __shfl_sync(FULL, ra[t], l);
-        for (int pq = lane; pq < n * (n + 1) / 2; pq += 32) {
-          int pa = (int)((sqrtf((float)(8 * pq + 1)) - 1.f) * 0.5f);
-          if ((pa + 1) * (pa + 2) / 2 <= pq) pa++;
-          if (pa * (pa + 1) / 2 > pq) pa--;
-          const int pb = pq - pa * (pa + 1) / 2;
-          const int ca = JC_(a + pa), cb = JC_(a + pb);
-          const int e = ca >= cb ? TRI(ca, cb) : TRI(cb, ca);
-          const float v = D * JV(a + pa) * JV(a + pb);
-          if (NWARP == 1) sL[e] += v;
-          else atomicAdd(&sL[e], v);  // (other warps' rows may share the entry)
+        if (HSHFL && n <= 32) {  // (the row's entries loaded once, lane q its q-th; the pairs by shuffles)
+          int cq = 0, roq = 0;
+          float vq = 0.f;
+          if (lane < n) {
+            cq = JC_(a + lane);
+            vq = sqrtf(D) * JV(a + lane);
+            roq = sRo[cq];
+          }
+          const int np = n * (n + 1) / 2;
+          for (int p0 = 0; p0 < np; p0 += 32) {  // (all lanes: the shuffles need them)
+            const int pq = min(p0 + lane, np - 1);
+            int pa = (int)((sqrtf((float)(8 * pq + 1)) - 1.f) * 0.5f);
+            if ((pa + 1) * (pa + 2) / 2 <= pq) pa++;
+            if (pa * (pa + 1) / 2 > pq) pa--;
+            const int pb = pq - pa * (pa + 1) / 2;
+            const int ca = __shfl_sync(FULL, cq, pa), cb = __shfl_sync(FULL, cq, pb);
+            const int ra_ = __shfl_sync(FULL, roq, pa), rb_ = __shfl_sync(FULL, roq, pb);
+            const float v = __shfl_sync(FULL, vq, pa) * __shfl_sync(FULL, vq, pb);
+            if (p0 + lane < np) {
+              const int e = ca >= cb ? ra_ + cb : rb_ + ca;
+              if (NWARP == 1) sL[e] += v;
+              else atomicAdd(&sL[e], v);  // (other warps' rows may share the entry)
+            }
+          }
+        } else {
+          for (int pq = lane; pq < n * (n + 1) / 2; pq += 32) {
+            int pa = (int)((sqrtf((float)(8 * pq + 1)) - 1.f) * 0.5f);
+            if ((pa + 1) * (pa + 2) / 2 <= pq) pa++;
+            if (pa * (pa + 1) / 2 > pq) pa--;
+            const int pb = pq - pa * (pa + 1) / 2;
+            const int ca = JC_(a + pa), cb = JC_(a + pb);
+            const int e = ca >= cb ? TRI(ca, cb) : TRI(cb, ca);
+            const float v = D * JV(a + pa) * JV(a + pb);
+            if (NWARP == 1) sL[e] += v;
+            else atomicAdd(&sL[e], v);  // (other warps' rows may share the entry)
+          }
         }
         __syncwarp();
       }
@@ -1278,7 +1305,7 @@ def _solve_cb(
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
-    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n"
+    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
