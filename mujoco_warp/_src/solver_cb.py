@@ -471,7 +471,11 @@ if (tid == 0) {
 }
 __syncthreads();
 const int T = sT;
+#if SLS  // experiment: the factor always in shared memory (only if the envelope always fits)
+float* const sL = sLe;
+#else
 float* const sL = sEnv <= ENVCAP ? sLe : &A2(float, L_scr, w, 0);
+#endif
 int ucs[NDL], uce[NDL], ufi[NDL], uro[NDL];
 #pragma unroll
 for (int u = 0; u < NDL; u++) {
@@ -700,6 +704,7 @@ woodbury_retry:
     float usq[NDL];
 #pragma unroll
     for (int u = 0; u < NDL; u++) usq[u] = 0.f;
+    const long long tf0 = prof_out.data ? clock64() : 0;
     for (int t = 0; t < T; t++) {
 #pragma unroll
       for (int u = 0; u < NDL; u++) {  // the pivots of this step
@@ -734,7 +739,10 @@ woodbury_retry:
       }
       __syncthreads();
     }
-    if (prof_out.data && tid == 0) A2(long long, prof_out, w, 7) += 1;
+    if (prof_out.data && tid == 0) {
+      A2(long long, prof_out, w, 7) += 1;
+      if (prof_out.shape[1] > 8) A2(long long, prof_out, w, 8) += clock64() - tf0;  // (the full factorizations' cycles)
+    }
   } else if (!UPD && prof_out.data && tid == 0) {
     A2(long long, prof_out, w, 6) += k;
   }
@@ -1248,7 +1256,7 @@ def _solve_cb(nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bo
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
-    f"#define NMC {nmc}\n#define JC {jc}\n"
+    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(os.environ.get('MJW_CB_SLS', '0') == '1')}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )

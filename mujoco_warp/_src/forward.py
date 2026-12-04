@@ -5739,7 +5739,10 @@ def _prime_capture(fn, m: Model, d: Data) -> bool:
     arrays = [a for a in _arrays(d, []) if id(a) not in skip]
     snap = [wp.clone(a) for a in arrays]
     private = {k: v for k, v in vars(d).items() if k.startswith("_")}
-    fn(m, d)
+    # (frees while a capture exists are deferred to its end: from the pool they would stay reserved, e.g. flex
+    # collision's per-call workspace; plain allocations go back to the device)
+    with wp.ScopedMempool(dev, False):
+      fn(m, d)
     wp.synchronize_device(dev)
     for a, b in zip(arrays, snap):
       wp.copy(a, b)
