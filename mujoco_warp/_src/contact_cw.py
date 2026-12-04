@@ -200,19 +200,15 @@ for (int c0 = 0; __any_sync(FULL, c0 < ncw); c0 += G) {{
       const float* im = &A2(float, pair_solimp, w % pair_solimp.shape[0], pid);
       for (int q = 0; q < 5; q++) psi[q] = im[q];
     }} else {{
-      const int sm = w % geom_solmix.shape[0], fr = w % geom_friction.shape[0];
+      const int fr = w % geom_friction.shape[0];
       const int rf = w % geom_solref.shape[0], im = w % geom_solimp.shape[0];
-      const float s1 = A2(float, geom_solmix, sm, g0), s2 = A2(float, geom_solmix, sm, g1);
       const int p1 = A1(int, geom_priority, g0), p2 = A1(int, geom_priority, g1);
       const float f1 = A2(float, geom_friction, fr, g0), f2 = A2(float, geom_friction, fr, g1);
       float mix;
       if (p1 > p2) {{ mix = 1.f; pf0 = f1; }}
       else if (p2 > p1) {{ mix = 0.f; pf0 = f2; }}
       else {{
-        mix = s1 / (s1 + s2 != 0.f ? s1 + s2 : MINVAL);
-        if (s1 < MINVAL && s2 < MINVAL) mix = 0.5f;
-        else if (s1 < MINVAL) mix = 0.f;
-        else if (s2 < MINVAL) mix = 1.f;
+        mix = 0.5f;
         pf0 = fmaxf(f1, f2);
       }}
       pf0 = fmaxf(MINMU, pf0);
@@ -480,7 +476,6 @@ def _rows_world(hk: int, lean_rows: bool, leanrec: bool, layout: tuple = ()):
     hJ_out: wp.array2d[float],
     hncs: int,
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_friction: wp.array2d[wp.vec3],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[types.vec5],
@@ -533,7 +528,6 @@ def _rows_world(hk: int, lean_rows: bool, leanrec: bool, layout: tuple = ()):
     hJ_out: wp.array2d[float],
     hncs: int,
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_friction: wp.array2d[wp.vec3],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[types.vec5],
@@ -586,7 +580,6 @@ def _rows_world(hk: int, lean_rows: bool, leanrec: bool, layout: tuple = ()):
       hJ_out,
       hncs,
       geom_priority,
-      geom_solmix,
       geom_friction,
       geom_solref,
       geom_solimp,
@@ -658,7 +651,6 @@ def launch(m: types.Model, d: types.Data, hk: int, efc_nnz, frame2d, hand, hncs:
     *hand,
     hncs,
     m.geom_priority,
-    m.geom_solmix,
     m.geom_friction,
     m.geom_solref,
     m.geom_solimp,

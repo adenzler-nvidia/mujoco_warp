@@ -282,19 +282,15 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     for (int q = 0; q < 5; q++) psi[q] = im[q];
   }} else {{
     const int g1 = gg[0], g2 = gg[1];
-    const int sm = w % geom_solmix.shape[0], fr = w % geom_friction.shape[0];
+    const int fr = w % geom_friction.shape[0];
     const int rf = w % geom_solref.shape[0], im = w % geom_solimp.shape[0];
-    const float s1 = A2(float, geom_solmix, sm, g1), s2 = A2(float, geom_solmix, sm, g2);
     const int p1 = A1(int, geom_priority, g1), p2 = A1(int, geom_priority, g2);
     const float f1 = A2(float, geom_friction, fr, g1), f2 = A2(float, geom_friction, fr, g2);
     float mix;
     if (p1 > p2) {{ mix = 1.f; pf0 = f1; }}
     else if (p2 > p1) {{ mix = 0.f; pf0 = f2; }}
     else {{
-      mix = s1 / (s1 + s2 != 0.f ? s1 + s2 : MINVAL);
-      if (s1 < MINVAL && s2 < MINVAL) mix = 0.5f;
-      else if (s1 < MINVAL) mix = 0.f;
-      else if (s2 < MINVAL) mix = 1.f;
+      mix = 0.5f;
       pf0 = fmaxf(f1, f2);
     }}
     pf0 = fmaxf(MINMU, pf0);
@@ -817,7 +813,6 @@ def _contact_rows_native(
     hJ_out: wp.array2d[float],
     hncs: int,
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_friction: wp.array2d[wp.vec3],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[types.vec5],
@@ -886,7 +881,6 @@ def _contact_rows_native(
     hJ_out: wp.array2d[float],
     hncs: int,
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_friction: wp.array2d[wp.vec3],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[types.vec5],
@@ -955,7 +949,6 @@ def _contact_rows_native(
       hJ_out,
       hncs,
       geom_priority,
-      geom_solmix,
       geom_friction,
       geom_solref,
       geom_solimp,
@@ -1045,7 +1038,6 @@ def launch(m: types.Model, d: types.Data, hk: int, per_pass: int, efc_nnz, frame
     *hand,
     hncs,
     m.geom_priority,
-    m.geom_solmix,
     m.geom_friction,
     m.geom_solref,
     m.geom_solimp,

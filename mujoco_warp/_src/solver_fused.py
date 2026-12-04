@@ -283,7 +283,16 @@ def _solve_fused(
   from mujoco_warp._src import solver as S  # noqa: PLC0415 (solver imports this module)
 
   ev_zero = S._compute_efc_eval_pt_alpha_zero_pyramidal
-  ev_one = S._compute_efc_eval_pt_pyramidal
+  ev_one4 = S._compute_efc_eval_pt_pyramidal
+
+  @wp.func
+  def ev_one(
+    efcid: int, alpha: float, ne: int, nf: int, efc_D: float, efc_frictionloss: wp.array[float], jaref: float, jv: float
+  ) -> wp.vec3:
+    # (cost(alpha) - cost(0), grad, hessian of the row; the fourth component is cost(0))
+    v = ev_one4(efcid, alpha, ne, nf, efc_D, efc_frictionloss, jaref, jv)
+    return wp.vec3(v[0], v[1], v[2])
+
   ev_three = S._compute_efc_eval_pt_3alphas_pyramidal
   ev_quad = S._eval_pt
   ev_quad3 = S._eval_pt_3alphas
