@@ -53,6 +53,7 @@ _GROW = os.environ.get("MJW_CB_GROW", "1") == "1"
 # whose envelope exceeds it in a second launch; "gen" one generic pointer (generic loads throughout)
 _SL = os.environ.get("MJW_CB_SL", "dup")
 _SLS = _SL == "spill"
+_JTFF = os.environ.get("MJW_CB_JTFF", "1") == "1"  # (J' f over the warp's rows' entries flattened)
 _ENVSCAN = os.environ.get("MJW_CB_ENVSCAN", "1") == "1"  # (the envelope's blocks and offsets by warp scans)
 _ROWB = os.environ.get("MJW_CB_ROWB", "1") == "1"  # (the rows balanced over the warps)
 _HSHFL = os.environ.get("MJW_CB_HSHFL", "1") == "1"  # (H from a row's entries loaded once, paired by shuffles)
@@ -650,6 +651,29 @@ for (;;) {
         fo = -ds;
       }
     }
+#if JTFF
+    {  // (the warp's rows' entries flattened, lane e of each round the e-th: its row by a search over the offsets)
+      const int mine = fo != 0.f ? rn[t] : 0;
+      int inc = mine;
+      for (int o = 1; o < 32; o <<= 1) {
+        const int u = __shfl_up_sync(FULL, inc, o);
+        if (lane >= o) inc += u;
+      }
+      const int tot = __shfl_sync(FULL, inc, 31), ex = inc - mine;
+      for (int e0 = 0; e0 < tot; e0 += 32) {
+        const int e = e0 + lane;
+        int own = 0;  // (the last lane whose offset is <= e: the offsets are non-decreasing)
+        for (int st = 16; st > 0; st >>= 1) {
+          const int x = __shfl_sync(FULL, ex, min(own + st, 31));
+          if (own + st < 32 && x <= e) own += st;
+        }
+        const float f = __shfl_sync(FULL, fo, own);
+        const int a = __shfl_sync(FULL, ra[t], own), q = e - __shfl_sync(FULL, ex, own);
+        if (e < tot) atomicAdd(&jtfw[JC_(a + q)], f * JV(a + q));
+      }
+      __syncwarp();
+    }
+#else
     for (unsigned b = __ballot_sync(FULL, fo != 0.f); b; b &= b - 1) {  // (the warp's rows one at a time)
       const int l = __ffs(b) - 1;
       const float f = __shfl_sync(FULL, fo, l);
@@ -657,6 +681,7 @@ for (;;) {
       for (int q = lane; q < n; q += 32) jtfw[JC_(a + q)] += f * JV(a + q);
       __syncwarp();
     }
+#endif
   }
   __syncthreads();
   float gd = 0.f;
@@ -1374,7 +1399,7 @@ def _solve_cb(
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
-    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n#define ENVSCAN {int(_ENVSCAN)}\n"
+    f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n#define ENVSCAN {int(_ENVSCAN)}\n#define JTFF {int(_JTFF)}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
