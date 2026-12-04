@@ -4442,9 +4442,7 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
 
 
 @cache_kernel
-def _efc_contact_jac_dense(
-  nv_pad: int, cone_type: types.ConeType, nmaxcondim: int, compact: bool = False, nojac: bool = False
-):
+def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: int, compact: bool = False, nojac: bool = False):
   # one tile spans the DOFs (dense Jacobians have at most 60); without DOFs it still writes Jqvel
   TILE_SIZE = max(nv_pad, 1)
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
@@ -5387,6 +5385,7 @@ def contact_fused_supported(m: types.Model, d: types.Data) -> bool:
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
     and m.opt.noslip_iterations == 0
     and d.nefc.device.is_cuda
+    and not speculative_enabled(m)  # (speculative contact rows: make_constraint's kernels)
   )
 
 
@@ -5552,7 +5551,7 @@ def _efc_contact_fused(
           rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, ndim, rownnz, efc_nnz_out)
           if rowadr >= 0:
             base_efcid = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
-            if base_efcid < njmax_in:
+            if base_efcid + ndim <= njmax_in:
               hs = wp.atomic_add(hcount_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
               if hs >= hncs_in or rownnz > HK:
                 hs = -1
@@ -5564,13 +5563,13 @@ def _efc_contact_fused(
         if rowadr >= 0:
           base_efcid = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
           if wp.static(newton):
-            if base_efcid < njmax_in:
+            if base_efcid + ndim <= njmax_in:
               jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
               efc_jtdaj_adr_out[worldid, jgid] = base_efcid
-              efc_jtdaj_nrow_out[worldid, jgid] = wp.min(ndim, njmax_in - base_efcid)
+              efc_jtdaj_nrow_out[worldid, jgid] = ndim
       if wp.static(not SLIM):
         if wp.static(HAND):
-          if lane == 0 and rowadr >= 0 and base_efcid < njmax_in:
+          if lane == 0 and rowadr >= 0 and base_efcid + ndim <= njmax_in:
             hs = wp.atomic_add(hcount_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
             if hs >= hncs_in:
               hs = -1
@@ -5581,7 +5580,18 @@ def _efc_contact_fused(
         for dim in range(lane, ndim, NL):
           contact_efc_address_out[conid, dim] = -1
         continue
-      nrow = wp.min(ndim, njmax_in - base_efcid)  # rows below njmax
+      if base_efcid + ndim > njmax_in:  # (_reject_contact_efc: a contact straddling njmax is dropped whole)
+        for dim in range(lane, ndim, NL):
+          contact_efc_address_out[conid, dim] = -1
+        for efcid in range(base_efcid + lane, njmax_in, NL):
+          efc_J_rownnz_out[worldid, efcid] = 0
+          efc_J_rowadr_out[worldid, efcid] = njmax_nnz_in
+          efc_D_out[worldid, efcid] = 0.0
+          efc_aref_out[worldid, efcid] = 0.0
+          efc_type_out[worldid, efcid] = -1
+          efc_id_out[worldid, efcid] = -1
+        continue
+      nrow = ndim
 
       for dim in range(lane, ndim, NL):
         efcid = base_efcid + dim
@@ -5894,6 +5904,7 @@ def _contact_fold_reserve(
   efc_pos_out: wp.array2d[float],
   efc_margin_out: wp.array2d[float],
   efc_D_out: wp.array2d[float],
+  efc_aref_out: wp.array2d[float],
   efc_frictionloss_out: wp.array2d[float],
   # Out:
   efc_nnz_out: wp.array[int],
@@ -5935,7 +5946,28 @@ def _contact_fold_reserve(
     any_flag_out[0] = 1
     return
   base = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
-  nrow = wp.min(ndim, njmax_in - base)
+  if base + ndim > njmax_in:  # (_reject_contact_efc: a contact straddling njmax is dropped whole; an empty record)
+    _reject_contact_efc(
+      True,
+      njmax_in,
+      njmax_nnz_in,
+      worldid,
+      conid,
+      base,
+      ndim,
+      contact_efc_address_out,
+      efc_type_out,
+      efc_id_out,
+      efc_J_rownnz_out,
+      efc_J_rowadr_out,
+      efc_D_out,
+      efc_aref_out,
+    )
+    hmeta_out[worldid, hs] = wp.vec4(float(base), 0.0, 0.0, 0.0)
+    hconid_out[worldid, hs] = wp.vec4i(conid, body1, body2, condim)
+    hab_out[worldid, hs] = wp.vec2(0.0, 0.0)
+    return
+  nrow = ndim
   for dim in range(ndim):
     if dim < nrow:
       contact_efc_address_out[conid, dim] = base + dim
@@ -7309,6 +7341,7 @@ def _make_constraint(
             d.efc.pos,
             d.efc.margin,
             d.efc.D,
+            d.efc.aref,
             d.efc.frictionloss,
             efc_nnz,
             hand[0],

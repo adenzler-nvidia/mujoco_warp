@@ -335,7 +335,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     rowadr = __shfl_sync(gm, v, 0, NL);
     base = __shfl_sync(gm, v, 1, NL);
     nnz_bad = nr0 > 0 && rowadr + nr0 * rownnz > njmax_nnz;
-    if (lane == 0 && !nnz_bad && base < njmax) {{
+    if (lane == 0 && !nnz_bad && base + ndim <= njmax) {{
       hs = atomicAdd(&hcount_out.data[w], 1);
       if (hs >= hncs || rownnz > HK) hs = -1;
     }}
@@ -351,7 +351,7 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     }}
     if (rowadr >= 0) {{
       base = atomicAdd(&nefc_out.data[w], ndim);
-      if (base < njmax) {{
+      if (base + ndim <= njmax) {{
         hs = atomicAdd(&hcount_out.data[w], 1);
         if (hs >= hncs || rownnz > HK) hs = -1;
       }}
@@ -378,7 +378,19 @@ for (int conid = tid >> NLB; conid < ncon; conid += per_pass) {{
     for (int dim = lane; dim < ndim; dim += NL) A2(int, efc_address_out, conid, dim) = -1;
     continue;
   }}
-  const int nrow = min(ndim, njmax - base);
+  if (base + ndim > njmax) {{  // (constraint._reject_contact_efc: a contact straddling njmax is dropped whole)
+    for (int dim = lane; dim < efc_address_out.shape[1]; dim += NL) A2(int, efc_address_out, conid, dim) = -1;
+    for (int dim = lane; dim < njmax - base; dim += NL) {{
+      A2(int, J_rownnz_out, w, base + dim) = 0;
+      A2(int, J_rowadr_out, w, base + dim) = njmax_nnz;
+      A2(float, D_out, w, base + dim) = 0.f;
+      A2(float, aref_out, w, base + dim) = 0.f;
+      A2(int, type_out, w, base + dim) = -1;
+      A2(int, id_out, w, base + dim) = -1;
+    }}
+    continue;
+  }}
+  const int nrow = ndim;
 #if NPLEAN
   for (int dim = ndim + lane; dim < efc_address_out.shape[1]; dim += NL) A2(int, efc_address_out, conid, dim) = -1;
 #endif

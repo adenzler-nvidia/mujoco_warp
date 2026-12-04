@@ -594,12 +594,14 @@ for (int kk = 0; kk < NBK; kk++) {  // kind 3: anchors and axes from the parents
 }
 #endif
 KMARK(2);
+// gravity compensation switched on after put_model (forward._frc_gravcomp reads xipos)
+const bool GRAVC = FTF && AT1(int, flg_gravcomp, 0) != 0;
 for (int b = lane; b < NBODY; b += 32) {  // inertial frames
   float xipos[3], xiquat[4];
   rot(sQ + 4 * b, &BAT(float, body_ipos, b), xipos);
   xipos[0] += sP[3 * b]; xipos[1] += sP[3 * b + 1]; xipos[2] += sP[3 * b + 2];
   qmul(sQ + 4 * b, &BAT(float, body_iquat, b), xiquat);
-  if (!(FLATW && WITH_COM) && GEOMMODE != 1 && !FTF) st3(&AT(float, xipos_out, w, b), xipos);
+  if ((!(FLATW && WITH_COM) && GEOMMODE != 1 && !FTF) || (FTF && GRAVC)) st3(&AT(float, xipos_out, w, b), xipos);
 #if !LEAN
   st4(&AT(float, xiquat_out, w, b), xiquat);
 #endif
@@ -1893,6 +1895,7 @@ def _kinematics_native(
     M_rowadr: wp.array[int],
     M_colind: wp.array[int],
     M_hinit_i: wp.array[int],
+    flg_gravcomp: wp.array[int],
     qpos_in: wp.array2d[float],
     mocap_pos_in: wp.array2d[wp.vec3],
     mocap_quat_in: wp.array2d[wp.quat],
@@ -2046,6 +2049,7 @@ def _kinematics_native(
     M_rowadr: wp.array[int],
     M_colind: wp.array[int],
     M_hinit_i: wp.array[int],
+    flg_gravcomp: wp.array[int],
     qpos_in: wp.array2d[float],
     mocap_pos_in: wp.array2d[wp.vec3],
     mocap_quat_in: wp.array2d[wp.quat],
@@ -2194,6 +2198,7 @@ def _kinematics_native(
       M_rowadr,
       M_colind,
       M_hinit_i,
+      flg_gravcomp,
       qpos_in,
       mocap_pos_in,
       mocap_quat_in,

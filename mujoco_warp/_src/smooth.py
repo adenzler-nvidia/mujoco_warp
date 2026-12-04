@@ -533,6 +533,8 @@ def lean_of(m: Model) -> bool:
 def sites_of(m: Model) -> bool:
   """Whether the kinematics writes the site frames: always outside lean mode."""
   return not lean_of(m) or _lean_needs(m)[1]
+
+
 # experiment: the fused kinematics builds M one entry per lane (MJW_KIN_MELEM=0: per dof along ancestors)
 _M_ELEM = __import__("os").environ.get("MJW_KIN_MELEM", "1") == "1"
 _KIN_FUSED_MAX_BODY = 256
@@ -541,6 +543,8 @@ _KIN_FUSED_MAX_BODY = 256
 def _kin_fits(m: Model) -> bool:
   """The fused kinematics' static shared memory (both kernels' worst case) fits the 48 KB static limit."""
   return m.nbody <= _KIN_FUSED_MAX_BODY and 4 * (53 * m.nbody + 20 * m.nv + 6 * m.njnt + m.nu) <= 48 * 1024
+
+
 _KIN_LEVELS = {}
 
 
@@ -1307,6 +1311,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     m.M_rowadr,
     m.M_colind,
     pk[2] if pk else m.M_hinit_i,
+    m.flg_gravcomp,
     d.qpos,
     d.mocap_pos,
     d.mocap_quat,
@@ -5389,14 +5394,17 @@ def _transmission_body_moment_scale(
 
 
 @event_scope
-def transmission(m: Model, d: Data):
+def transmission(m: Model, d: Data, moment_nnz: Optional[wp.array] = None):
   """Computes actuator/transmission lengths and moments.
 
   Updates the actuator length and moments for all actuators in the model, including joint
-  and tendon transmissions.
+  and tendon transmissions. moment_nnz: a (nworld,) scratch to use instead of allocating one.
   """
   # TODO(team): investigate pre-computing moment_rownnz, moment_rowadr, moment_colind
-  moment_nnz = wp.zeros((d.nworld,), dtype=int)
+  if moment_nnz is None:
+    moment_nnz = wp.zeros((d.nworld,), dtype=int)
+  else:
+    moment_nnz.zero_()
 
   wp.launch(
     _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS)),

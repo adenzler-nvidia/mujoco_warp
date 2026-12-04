@@ -165,15 +165,24 @@ for (int c0 = 0; __any_sync(FULL, c0 < ncw); c0 += G) {{
     add_nefc = last(base + ndim) - nefc0;
     add_nnz = last(rowadr + nnz) - nnz0;
   }}
-  const bool rows_ok = valid && rowadr >= 0;
-  const int sreq = rows_ok && base < njmax ? 1 : 0;
+  const bool straddle = valid && rowadr >= 0 && base + ndim > njmax;  // (constraint._reject_contact_efc)
+  const bool rows_ok = valid && rowadr >= 0 && !straddle;
+  const int sreq = rows_ok ? 1 : 0;
   int hs = hc0 + scan(sreq) - sreq;
   const int add_hc = last(hs + sreq) - hc0;
   if (!sreq || hs >= hncs || rownnz > HK) hs = -1;
   nefc0 += add_nefc;
   nnz0 += add_nnz;
   hc0 += add_hc;
-  const int nrow = rows_ok ? min(ndim, njmax - base) : 0;
+  const int nrow = rows_ok ? ndim : 0;
+  for (int dim = 0; straddle && dim < njmax - base; dim++) {{  // (a contact straddling njmax is dropped whole)
+    A2(int, J_rownnz_out, w, base + dim) = 0;
+    A2(int, J_rowadr_out, w, base + dim) = njmax_nnz;
+    A2(float, D_out, w, base + dim) = 0.f;
+    A2(float, aref_out, w, base + dim) = 0.f;
+    A2(int, type_out, w, base + dim) = -1;
+    A2(int, id_out, w, base + dim) = -1;
+  }}
 
   // addresses (every slot of the contact: the narrowphase left them to us)
   if (valid) {{

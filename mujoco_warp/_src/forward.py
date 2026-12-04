@@ -5473,7 +5473,44 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   _qfrc_smooth_launch(m, d, enable_sleep)
+  _frc_gravcomp(m, d)
   _fwd_acceleration_solve(m, d, enable_sleep, factorize)
+
+
+_FRC_SCRATCH = {}
+
+
+def _frc_gravcomp(m: Model, d: Data):
+  """Gravity compensation switched on after put_model (set_const): the generic forces.
+
+  The native kinematics' actuation and passive stage (kin_cn.frc_supported) takes gravcomp off, so while
+  flg_gravcomp is set the transmission, actuation, passive forces and qfrc_smooth are redone here
+  (a conditional node: graphs captured with it off stay valid).
+  """
+  if not getattr(d, "_kin_frc", False):
+    return
+  key = id(d.qvel)
+  if key not in _FRC_SCRATCH or _FRC_SCRATCH[key][0] is not d.qvel:
+    _FRC_SCRATCH[key] = (d.qvel, wp.zeros(d.nworld, dtype=int, device=d.qvel.device))
+  nnz = _FRC_SCRATCH[key][1]  # (conditional bodies can't allocate)
+
+  def generic():
+    d._kin_frc = False
+    try:
+      smooth.transmission(m, d, moment_nnz=nnz)
+      wp.launch(
+        _actuator_velocity,
+        dim=(d.nworld, m.nactuator),
+        inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
+        outputs=[d.actuator_velocity],
+      )
+      passive.passive(m, d)
+      fwd_actuation(m, d)
+      _qfrc_smooth_launch(m, d, False)
+    finally:
+      d._kin_frc = True
+
+  wp.capture_if(m.flg_gravcomp, on_true=generic)
 
 
 def _qfrc_smooth_launch(m: Model, d: Data, enable_sleep: bool):
@@ -5640,7 +5677,9 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
   else:
     solver.solve(m, d, update_active_dofs=False)
   d._side_time = None
-  if constraint._side_time_ok(m, d) and not ipc.ipc_skip_constraint(m):  # (time and the overflow flags concurrent with the integration: _advance joins)
+  if constraint._side_time_ok(m, d) and not ipc.ipc_skip_constraint(
+    m
+  ):  # (time and the overflow flags concurrent with the integration: _advance joins)
     side = smooth._side_stream(d.nefc.device, 1)
     with wp.ScopedStream(side, sync_enter=True):
       launch_next_time(m, d)
