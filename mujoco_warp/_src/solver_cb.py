@@ -519,22 +519,82 @@ for (int t = 0; t < RT; t++) {  // (each warp its rows one at a time, the lanes 
   }
 }
 __syncthreads();
+// only rows with entries beyond M's (the dof's ancestors: from rows coupling branches or trees) change anything when
+// merged into their parent (ancestors less the parent are the parent's): warp 0 merges those, from the last
+for (int i = tid; i < NV; i += NT) {
+  int c = 0;
+  for (int x = 0; x < SW; x++) c += __popc(bB[i * SW + x]);
+  sCE[i] = c > A1(int, M_rownnz, i) - 1;
+}
+__syncthreads();
 if (wrp == 0) {
-  for (int k = NV - 1; k > 0; k--) {
-    const unsigned wd = lane < SW ? bB[k * SW + lane] : 0u;
-    const unsigned nz = __ballot_sync(FULL, wd != 0u);
-    if (nz) {
-      const int top = 31 - __clz(nz);
-      const unsigned tw = __shfl_sync(FULL, wd, top);
-      const int pr = top * 32 + 31 - __clz(tw);
-      unsigned mm = wd;
-      if (lane == top) mm &= ~(1u << (pr & 31));
-      if (lane < SW && mm) bB[pr * SW + lane] |= mm;
-      if (lane == 0) sCS[pr] = max(sCS[pr], sCS[k] + 1);
+  int hi = NV;
+  for (int base = ((NV - 1) / 32) * 32; base >= 0; base -= 32) {
+    for (;;) {
+      const int i = base + lane;
+      const unsigned bm = __ballot_sync(FULL, i < hi && i < NV && i > 0 && sCE[i]);
+      if (!bm) break;
+      const int k = base + 31 - __clz(bm);
+      hi = k;
+      const unsigned wd = lane < SW ? bB[k * SW + lane] : 0u;
+      const unsigned nz = __ballot_sync(FULL, wd != 0u);
+      if (nz) {
+        const int top = 31 - __clz(nz);
+        const unsigned tw = __shfl_sync(FULL, wd, top);
+        const int pr = top * 32 + 31 - __clz(tw);
+        unsigned mm = wd, nw = 0u;
+        if (lane == top) mm &= ~(1u << (pr & 31));
+        if (lane < SW) {
+          nw = bB[pr * SW + lane] | mm;
+          bB[pr * SW + lane] = nw;
+        }
+        int c = __popc(nw);
+        for (int o = 16; o > 0; o >>= 1) c += __shfl_xor_sync(FULL, c, o);
+        if (lane == 0 && c > A1(int, M_rownnz, pr) - 1) sCE[pr] = 1;
+      }
+      __syncwarp();
     }
-    __syncwarp();
   }
 }
+__syncthreads();
+// the elimination tree (a row's parent: its last column), the depths by pointer jumping; levels deepest first
+for (int i = tid; i < NV; i += NT) {
+  int pr = -1;
+  for (int x = SW - 1; x >= 0 && pr < 0; x--) {
+    const unsigned m = bB[i * SW + x];
+    if (m) pr = x * 32 + 31 - __clz(m);
+  }
+  sF[i] = pr;
+  sCS[i] = pr >= 0 ? 1 : 0;
+}
+if (tid == 0) sT = 0;
+__syncthreads();
+for (int r = 1; r < NV; r <<= 1) {
+  int np_[NDL], nd_[NDL];
+#pragma unroll
+  for (int u = 0; u < NDL; u++) {
+    const int i = tid + NT * u;
+    if (i < NV) {
+      const int pr = sF[i];
+      nd_[u] = sCS[i] + (pr >= 0 ? sCS[pr] : 0);
+      np_[u] = pr >= 0 ? sF[pr] : -1;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int u = 0; u < NDL; u++) {
+    const int i = tid + NT * u;
+    if (i < NV) {
+      sF[i] = np_[u];
+      sCS[i] = nd_[u];
+    }
+  }
+  __syncthreads();
+}
+for (int i = tid; i < NV; i += NT) atomicMax(&sT, sCS[i]);
+__syncthreads();
+const int mxd = sT;
+for (int i = tid; i < NV; i += NT) sF[i] = 0;
 __syncthreads();
 unsigned short* const pB = (unsigned short*)(sB + NV * SW);
 for (int i = tid; i < NV; i += NT) {
@@ -544,9 +604,10 @@ for (int i = tid; i < NV; i += NT) {
     c += __popc(bB[i * SW + x]);
   }
   sRo[i] = c + 1;
+  sCS[i] = mxd - sCS[i];  // (the level)
   atomicAdd(&sF[sCS[i]], 1);
-  atomicMax(&sT, sCS[i] + 1);
 }
+if (tid == 0) sT = mxd + 1;
 __syncthreads();
 if (wrp == 0) {  // (exclusive scans: the rows' starts, the levels' starts)
   int off = 0, lo = 0;
