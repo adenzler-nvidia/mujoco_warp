@@ -40,7 +40,7 @@ _NWARP = int(os.environ.get("MJW_CB_WARPS", "0"))  # (warps per world; 0: _nwarp
 
 def _vec_bytes(nv: int, njmax: int, ell: bool) -> int:
   """Static shared memory besides the factor (the per-dof vectors, the elliptic rows, the rest)."""
-  return 4 * ((14 + _nwarp(njmax)) * nv + 4 * njmax * ell) + 1024
+  return 4 * ((14 + _nwarp(njmax)) * nv + 4 * njmax * ell + _SPF * max(0, _CAP - 2) * nv) + 1024
 
 
 def _cap_env(nv: int, njmax: int, ell: bool, envcap: int) -> int:
@@ -53,6 +53,7 @@ _GROW = os.environ.get("MJW_CB_GROW", "1") == "1"
 # whose envelope exceeds it in a second launch; "gen" one generic pointer (generic loads throughout)
 _SL = os.environ.get("MJW_CB_SL", "dup")
 _SLS = _SL == "spill"
+_SPF = os.environ.get("MJW_CB_SPF", "0") == "1"  # experiment: the leaf-first sparse factor (elimination-tree levels)
 _JTFF = os.environ.get("MJW_CB_JTFF", "1") == "1"  # (J' f over the warp's rows' entries flattened)
 _ENVSCAN = os.environ.get("MJW_CB_ENVSCAN", "1") == "1"  # (the envelope's blocks and offsets by warp scans)
 _ROWB = os.environ.get("MJW_CB_ROWB", "1") == "1"  # (the rows balanced over the warps)
@@ -82,7 +83,12 @@ def _sl_src(sls: bool) -> str:
 def _smem(nv: int, njmax: int, ell: bool, envcap: int) -> int:
   """The static shared memory (without the M and Jacobian caches), from above: sW1 included, 256 bytes spare."""
   nwarp = _nwarp(njmax)
-  return 4 * (envcap + (14 + nwarp) * nv + 1 + 8 * (_CAP + 1) + 4 * nwarp + 4 + 4 * njmax * ell) + 6 + 256
+  spf = _SPF  # (Woodbury's columns in place of the rank-1 updates)
+  return (
+    4 * (envcap + (14 + nwarp) * nv + 1 + 8 * (_CAP + 1) + 4 * nwarp + 4 + 4 * njmax * ell + spf * max(0, _CAP - 2) * nv)
+    + 6
+    + 256
+  )
 
 
 def _minb(nv: int, njmax: int, ell: bool, envcap: int) -> int:
@@ -137,6 +143,7 @@ long long tp = clock64();
 #define PMARK(k) do { if (prof_out.data) { __syncthreads(); long long tn = clock64(); if (tid == 0) A2(long long, prof_out, w, k) += tn - tp; tp = tn; } } while (0)
 __shared__ float sLe[ENVCAP];  // (the factor when its envelope fits, else L_scr)
 __shared__ int sRo[NV], sEnv;
+__shared__ int sNnz, sVo;  // (SPF: the factor's entries, where its values start)
 __shared__ float sV[7 * NV];
 __shared__ float sY[NV];
 __shared__ float sJTFw[NWARP * NV];  // (J' f per warp: its rows without atomics)
@@ -474,6 +481,102 @@ for (int t = 0; t < RT; t++) {
 // the envelope (each row's first nonzero column) from M and every row, active or not: fixed for this solve, so
 // the factor of one iteration's active set updates within it; and its independent blocks (a split at s where no
 // row from s on reaches left of s: decoupled trees, as islands), whose columns are factored in lockstep
+#if SPF
+// leaf-first sparse factor, H = L' D L (L unit lower, eliminated from the last dof, as MuJoCo factors M: its chains
+// fill nothing): H's pattern from M and every row, active or not, per row a bitset; one warp eliminates, merging each
+// row into its elimination-tree parent (its last column) and taking the levels; a row is [diagonal, columns up]
+#if BITSH
+float* const sB = sLe;
+#else
+float* const sB = &A2(float, L_scr, w, 0);
+#endif
+unsigned* const bB = (unsigned*)sB;
+for (int e = tid; e < NV * SW; e += NT) bB[e] = 0u;
+for (int i = tid; i < NV; i += NT) {
+  sCS[i] = 0;  // (the level)
+  sF[i] = 0;  // (per level its rows, then their end)
+}
+if (tid == 0) sT = 0;
+__syncthreads();
+for (int q = tid; q < nM; q += NT) {
+  const int e = A1(int, M_tri, q), r = e >> 16, c = e & 0xffff;
+  if (c < r) atomicOr(&bB[r * SW + (c >> 5)], 1u << (c & 31));
+}
+#pragma unroll
+for (int t = 0; t < RT; t++) {  // (each warp its rows one at a time, the lanes over the strictly lower pairs)
+  for (unsigned b = __ballot_sync(FULL, rn[t] > 1); b; b &= b - 1) {
+    const int l = __ffs(b) - 1;
+    const int n = __shfl_sync(FULL, rn[t], l), a = __shfl_sync(FULL, ra[t], l);
+    for (int pq = lane; pq < n * (n - 1) / 2; pq += 32) {
+      int pa = (int)((sqrtf((float)(8 * pq + 1)) + 1.f) * 0.5f);
+      if (pa * (pa - 1) / 2 > pq) pa--;
+      if ((pa + 1) * pa / 2 <= pq) pa++;
+      const int pb = pq - pa * (pa - 1) / 2;
+      int ca = JC_(a + pa), cb = JC_(a + pb);
+      if (ca < cb) { const int x = ca; ca = cb; cb = x; }
+      if (ca != cb) atomicOr(&bB[ca * SW + (cb >> 5)], 1u << (cb & 31));
+    }
+  }
+}
+__syncthreads();
+if (wrp == 0) {
+  for (int k = NV - 1; k > 0; k--) {
+    const unsigned wd = lane < SW ? bB[k * SW + lane] : 0u;
+    const unsigned nz = __ballot_sync(FULL, wd != 0u);
+    if (nz) {
+      const int top = 31 - __clz(nz);
+      const unsigned tw = __shfl_sync(FULL, wd, top);
+      const int pr = top * 32 + 31 - __clz(tw);
+      unsigned mm = wd;
+      if (lane == top) mm &= ~(1u << (pr & 31));
+      if (lane < SW && mm) bB[pr * SW + lane] |= mm;
+      if (lane == 0) sCS[pr] = max(sCS[pr], sCS[k] + 1);
+    }
+    __syncwarp();
+  }
+}
+__syncthreads();
+unsigned short* const pB = (unsigned short*)(sB + NV * SW);
+for (int i = tid; i < NV; i += NT) {
+  int c = 0;
+  for (int x = 0; x < SW; x++) {
+    pB[i * SW + x] = (unsigned short)c;
+    c += __popc(bB[i * SW + x]);
+  }
+  sRo[i] = c + 1;
+  atomicAdd(&sF[sCS[i]], 1);
+  atomicMax(&sT, sCS[i] + 1);
+}
+__syncthreads();
+if (wrp == 0) {  // (exclusive scans: the rows' starts, the levels' starts)
+  int off = 0, lo = 0;
+  for (int base = 0; base < NV; base += 32) {
+    const int i = base + lane;
+    const int x0 = i < NV ? sRo[i] : 0, y0 = i < NV ? sF[i] : 0;
+    int x = x0, y = y0;
+    for (int o = 1; o < 32; o <<= 1) {
+      const int u = __shfl_up_sync(FULL, x, o), v = __shfl_up_sync(FULL, y, o);
+      if (lane >= o) {
+        x += u;
+        y += v;
+      }
+    }
+    if (i < NV) {
+      sRo[i] = off + x - x0;
+      sF[i] = lo + y - y0;
+    }
+    off += __shfl_sync(FULL, x, 31);
+    lo += __shfl_sync(FULL, y, 31);
+  }
+  if (lane == 0) {
+    sNnz = off;
+    sVo = BW + (off + 1) / 2;
+    sEnv = BITSH ? sVo + off : ENVCAP + 1;
+  }
+}
+__syncthreads();
+for (int i = tid; i < NV; i += NT) sCE[atomicAdd(&sF[sCS[i]], 1)] = i;  // (then sF[l]: level l's end)
+#else
 for (int i = tid; i < NV; i += NT) sF[i] = A1(int, M_first, i);
 __syncthreads();
 #pragma unroll
@@ -564,9 +667,35 @@ if (tid == 0) {
   sEnv = off;
 }
 #endif
+#endif
 __syncthreads();
 const int T = sT;
 @SL@
+#if SPF
+#if BITSH
+if (sL != sLe) {  // (the factor in global scratch: the pattern with it)
+  for (int e = tid; e < BW; e += NT) sL[e] = sLe[e];
+  __syncthreads();
+}
+#endif
+const int vo = sVo;
+const unsigned* const bS = (const unsigned*)sL;
+const unsigned short* const pS = (const unsigned short*)(sL + NV * SW);
+unsigned short* const cS = (unsigned short*)(sL + BW);
+for (int i = tid; i < NV; i += NT) {  // (each row's columns: diagonal, then up)
+  int a = sRo[i];
+  cS[a++] = (unsigned short)i;
+  for (int x = 0; x < SW; x++)
+    for (unsigned m = bS[i * SW + x]; m; m &= m - 1) cS[a++] = (unsigned short)(x * 32 + __ffs(m) - 1);
+}
+__syncthreads();
+auto hpos = [&](int i, int j) -> int {  // (i >= j: the entry's place in row i)
+  return i == j ? sRo[i] : sRo[i] + 1 + pS[i * SW + (j >> 5)] + __popc(bS[i * SW + (j >> 5)] & ((1u << (j & 31)) - 1u));
+};
+auto rcnt = [&](int i) -> int { return pS[i * SW + SW - 1] + __popc(bS[i * SW + SW - 1]); };
+#define HE(a_, b_) (vo + ((a_) >= (b_) ? hpos((a_), (b_)) : hpos((b_), (a_))))
+#else
+#define HE(a_, b_) ((a_) >= (b_) ? TRI((a_), (b_)) : TRI((b_), (a_)))
 int ucs[NDL], uce[NDL], ufi[NDL], uro[NDL];
 #pragma unroll
 for (int u = 0; u < NDL; u++) {
@@ -576,6 +705,36 @@ for (int u = 0; u < NDL; u++) {
   ufi[u] = i < NV ? sF[i] : NV;
   uro[u] = i < NV ? sRo[i] : 0;
 }
+#endif
+#if SPF
+// H x = b, H = L' D L (in place allowed): L' from the leaves (each row into its columns), D, L from the roots
+auto solve1 = [&](const float* bvec, float* xvec) {
+  if (bvec != xvec)
+    for (int i = tid; i < NV; i += NT) xvec[i] = bvec[i];
+  __syncthreads();
+  for (int lv = 0; lv < T; lv++) {
+    for (int qq = (lv ? sF[lv - 1] : 0) + wrp; qq < sF[lv]; qq += NWARP) {
+      const int kr = sCE[qq], a0 = sRo[kr] + 1, n = rcnt(kr);
+      const float yk = xvec[kr];
+      if (yk != 0.f)
+        for (int q = lane; q < n; q += 32) atomicAdd(&xvec[cS[a0 + q]], -sL[vo + a0 + q] * yk);
+    }
+    __syncthreads();
+  }
+  for (int i = tid; i < NV; i += NT) xvec[i] *= sID[i];
+  __syncthreads();
+  for (int lv = T - 1; lv >= 0; lv--) {
+    for (int qq = (lv ? sF[lv - 1] : 0) + wrp; qq < sF[lv]; qq += NWARP) {
+      const int kr = sCE[qq], a0 = sRo[kr] + 1, n = rcnt(kr);
+      float sacc = 0.f;
+      for (int q = lane; q < n; q += 32) sacc += sL[vo + a0 + q] * xvec[cS[a0 + q]];
+      for (int o = 16; o > 0; o >>= 1) sacc += __shfl_xor_sync(FULL, sacc, o);
+      if (lane == 0) xvec[kr] -= sacc;
+    }
+    __syncthreads();
+  }
+};
+#else
 // L L' x = b (in place allowed), the envelope blocks in lockstep: forward (column-wise), then backward (column k of
 // L' is row k of L from its envelope start; block b's step t its column e_b - t)
 auto solve1 = [&](const float* bvec, float* xvec) {
@@ -624,6 +783,7 @@ auto solve1 = [&](const float* bvec, float* xvec) {
     if (tid + NT * u < NV) xvec[tid + NT * u] = yv[u];
   __syncthreads();
 };
+#endif
 int fq[RT];  // (the rows quadratic in the current factor)
 #pragma unroll
 for (int t = 0; t < RT; t++) fq[t] = 0;
@@ -745,11 +905,15 @@ woodbury_retry:
   if (refac) {
     for (int z = tid; z < CAP; z += NT) sZr[z] = -1;
     // H = M + sum over quadratic rows D J' J
+#if SPF
+    for (int e = tid; e < sNnz; e += NT) sL[vo + e] = 0.f;
+#else
     for (int e = tid; e < sEnv; e += NT) sL[e] = 0.f;
+#endif
     __syncthreads();
     for (int q = tid; q < nM; q += NT) {
       const int e = A1(int, M_tri, q);
-      sL[TRI(e >> 16, e & 0xffff)] = MV(q);
+      sL[HE(e >> 16, e & 0xffff)] = MV(q);
     }
     __syncthreads();
 #pragma unroll
@@ -765,7 +929,9 @@ woodbury_retry:
           if (lane < n) {
             cq = JC_(a + lane);
             vq = sqrtf(D) * JV(a + lane);
+#if !SPF
             roq = sRo[cq];
+#endif
           }
           const int np = n * (n + 1) / 2;
           for (int p0 = 0; p0 < np; p0 += 32) {  // (all lanes: the shuffles need them)
@@ -778,7 +944,11 @@ woodbury_retry:
             const int ra_ = __shfl_sync(FULL, roq, pa), rb_ = __shfl_sync(FULL, roq, pb);
             const float v = __shfl_sync(FULL, vq, pa) * __shfl_sync(FULL, vq, pb);
             if (p0 + lane < np) {
+#if SPF
+              const int e = HE(ca, cb);
+#else
               const int e = ca >= cb ? ra_ + cb : rb_ + ca;
+#endif
               if (NWARP == 1) sL[e] += v;
               else atomicAdd(&sL[e], v);  // (other warps' rows may share the entry)
             }
@@ -790,7 +960,7 @@ woodbury_retry:
             if (pa * (pa + 1) / 2 > pq) pa--;
             const int pb = pq - pa * (pa + 1) / 2;
             const int ca = JC_(a + pa), cb = JC_(a + pb);
-            const int e = ca >= cb ? TRI(ca, cb) : TRI(cb, ca);
+            const int e = HE(ca, cb);
             const float v = D * JV(a + pa) * JV(a + pb);
             if (NWARP == 1) sL[e] += v;
             else atomicAdd(&sL[e], v);  // (other warps' rows may share the entry)
@@ -827,7 +997,7 @@ woodbury_retry:
               if (pa * (pa + 1) / 2 > pq) pa--;
               const int pb = pq - pa * (pa + 1) / 2;
               const int ca = JC_(a + pa), cb = JC_(a + pb);
-              const int e = ca >= cb ? TRI(ca, cb) : TRI(cb, ca);
+              const int e = HE(ca, cb);
               const float v = wgt * vr[pa] * vr[pb];
               if (NWARP == 1) sL[e] += v;
               else atomicAdd(&sL[e], v);
@@ -842,6 +1012,54 @@ woodbury_retry:
     PMARK(1);
     // Cholesky in place within the envelope, left-looking (column k from the finished columns), the blocks in
     // lockstep; each row's owner keeps its sum of squares, so the pivot needs no reduction
+#if SPF
+    // L' D L in place, the elimination tree's levels from the leaves: each row's entries update the rows of its
+    // columns (all on higher levels), a warp per row
+    const long long tf0 = prof_out.data ? clock64() : 0;
+    for (int lv = 0; lv < T; lv++) {
+      for (int qq = (lv ? sF[lv - 1] : 0) + wrp; qq < sF[lv]; qq += NWARP) {
+        const int kr = sCE[qq], a0 = sRo[kr], n = rcnt(kr);
+        const float dk = fmaxf(sL[vo + a0], MINVAL), idk = 1.f / dk;
+        if (n <= 32) {
+          int cq = 0;
+          float vq = 0.f;
+          if (lane < n) {
+            cq = cS[a0 + 1 + lane];
+            vq = sL[vo + a0 + 1 + lane];
+          }
+          const int np = n * (n + 1) / 2;
+          for (int p0 = 0; p0 < np; p0 += 32) {  // (all lanes: the shuffles need them)
+            const int pq = min(p0 + lane, np - 1);
+            int pa = (int)((sqrtf((float)(8 * pq + 1)) - 1.f) * 0.5f);
+            if ((pa + 1) * (pa + 2) / 2 <= pq) pa++;
+            if (pa * (pa + 1) / 2 > pq) pa--;
+            const int pb = pq - pa * (pa + 1) / 2;
+            const int ca = __shfl_sync(FULL, cq, pa), cb = __shfl_sync(FULL, cq, pb);
+            const float v = __shfl_sync(FULL, vq, pa) * __shfl_sync(FULL, vq, pb) * idk;
+            if (p0 + lane < np) atomicAdd(&sL[vo + hpos(ca, cb)], -v);
+          }
+          __syncwarp();
+          if (lane < n) sL[vo + a0 + 1 + lane] = vq * idk;
+        } else {
+          for (int pq = lane; pq < n * (n + 1) / 2; pq += 32) {
+            int pa = (int)((sqrtf((float)(8 * pq + 1)) - 1.f) * 0.5f);
+            if ((pa + 1) * (pa + 2) / 2 <= pq) pa++;
+            if (pa * (pa + 1) / 2 > pq) pa--;
+            const int pb = pq - pa * (pa + 1) / 2;
+            const float v = sL[vo + a0 + 1 + pa] * sL[vo + a0 + 1 + pb] * idk;
+            atomicAdd(&sL[vo + hpos(cS[a0 + 1 + pa], cS[a0 + 1 + pb])], -v);
+          }
+          __syncwarp();
+          for (int q = lane; q < n; q += 32) sL[vo + a0 + 1 + q] *= idk;
+        }
+        if (lane == 0) {
+          sL[vo + a0] = dk;
+          sID[kr] = idk;
+        }
+      }
+      __syncthreads();
+    }
+#else
     float usq[NDL];
 #pragma unroll
     for (int u = 0; u < NDL; u++) usq[u] = 0.f;
@@ -880,6 +1098,7 @@ woodbury_retry:
       }
       __syncthreads();
     }
+#endif
     if (prof_out.data && tid == 0) {
       A2(long long, prof_out, w, 7) += 1;
       if (prof_out.shape[1] > 8) A2(long long, prof_out, w, 8) += clock64() - tf0;  // (the full factorizations' cycles)
@@ -1381,7 +1600,16 @@ def preferred(m: types.Model, d: types.Data) -> bool:
 
 @cache_kernel
 def _solve_cb(
-  nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bool, envcap: int, ell: bool, dense: bool, sls: bool = False
+  nv: int,
+  njmax: int,
+  nm: int,
+  warmstart: bool,
+  run_qacc_smooth: bool,
+  envcap: int,
+  ell: bool,
+  dense: bool,
+  sls: bool = False,
+  spf: bool = False,
 ):
   nwarp = _nwarp(njmax)
   nt = 32 * nwarp
@@ -1395,11 +1623,15 @@ def _solve_cb(
   # (100 KB shared per SM (sm_89, sm_120), 1 KB reserved per block; without the bound the compiler takes registers for
   # fewer worlds than fit: three_humanoids 2300 vs 3270 us per step on RTX PRO 6000)
   smem = 4 * (envcap + (13 + nwarp) * nv + nmc + 8 * (_CAP + 1) + 4 * nwarp + 4 + 4 * njmax * ell) + 6 * jc  # (a lower bound)
+  smem += 4 * max(0, _CAP - 2) * nv if spf else 0  # (SPF: Woodbury's columns in place of the rank-1 updates)
+  sw = (nv + 31) // 32
+  bw = nv * sw + (nv * sw + 1) // 2  # (SPF: the pattern's bitsets and per-word prefix counts)
   minb = _MINB if _MINB >= 0 else min(65536 // (80 * nt), 100 * 1024 // (smem + 1024))  # (>= 80 registers)
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
-    f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
+    f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD and not spf)}\n#define UPAR {int(_UPAR)}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n#define ENVSCAN {int(_ENVSCAN)}\n#define JTFF {int(_JTFF)}\n"
+    f"#define SPF {int(spf)}\n#define SW {sw}\n#define BW {bw}\n#define BITSH {int(spf and 2 * bw <= envcap)}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
@@ -1631,15 +1863,18 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
   envcap = _grow_env(m.nv, d.njmax, ell, _cap_env(m.nv, d.njmax, ell, envcap))
   ntri = m.nv * (m.nv + 1) // 2
   # (the factor in shared memory; the worlds whose envelope exceeds it go to a second launch, the factor in global)
-  sls = _SLS and wlist is None and worlds is None and 1 < envcap < ntri
+  spf = _SPF and m.is_sparse
+  sls = _SLS and wlist is None and worlds is None and 1 < envcap < ntri and not spf
   args = (m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d), envcap, ell, not m.is_sparse)
+  sw = (m.nv + 31) // 32
+  nscr = m.nv * sw + (m.nv * sw + 1) // 2 + ntri + (ntri + 1) // 2 + 8 if spf else ntri  # (SPF: pattern, columns, values)
   scr = None
-  if envcap < ntri:  # (kept off Data: its array set stays the one put_data made)
+  if envcap < ntri or spf:  # (kept off Data: its array set stays the one put_data made)
     key = id(d.qacc)
-    if key not in _SCR or _SCR[key][0] is not d.qacc or _SCR[key][1].shape != (d.nworld, ntri):
+    if key not in _SCR or _SCR[key][0] is not d.qacc or _SCR[key][1].shape != (d.nworld, nscr):
       _SCR[key] = (
         d.qacc,
-        wp.empty((d.nworld, ntri), dtype=float, device=d.qacc.device),
+        wp.empty((d.nworld, nscr), dtype=float, device=d.qacc.device),
         wp.empty(d.nworld, dtype=int, device=d.qacc.device),
         wp.zeros(1, dtype=int, device=d.qacc.device),
       )
@@ -1705,6 +1940,6 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
     nb = min(d.nworld, max(1, _minb(m.nv, d.njmax, ell, envcap)) * d.qacc.device.sm_count)  # (a full wave)
     launch(_solve_cb(*args), nb, scr, None, spill_list, spill_count, nb, None, None)
   elif wlist is None:
-    launch(_solve_cb(*args), d.nworld, scr, worlds, None, None, 0, None, None)
+    launch(_solve_cb(*args, False, spf), d.nworld, scr, worlds, None, None, 0, None, None)
   else:
-    launch(_solve_cb(*args), wlist[2], scr, worlds, wlist[0], wlist[1], wlist[2], None, None)
+    launch(_solve_cb(*args, False, spf), wlist[2], scr, worlds, wlist[0], wlist[1], wlist[2], None, None)
