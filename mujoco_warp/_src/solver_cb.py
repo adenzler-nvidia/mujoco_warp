@@ -40,7 +40,7 @@ _NWARP = int(os.environ.get("MJW_CB_WARPS", "0"))  # (warps per world; 0: _nwarp
 
 def _vec_bytes(nv: int, njmax: int, ell: bool) -> int:
   """Static shared memory besides the factor (the per-dof vectors, the elliptic rows, the rest)."""
-  return 4 * ((14 + _nwarp(njmax)) * nv + 4 * njmax * ell + _SPF * max(0, _CAP - 2) * nv) + 1024
+  return 4 * ((14 + _nwarp(njmax)) * nv + 4 * njmax * ell + _SPF * (not _UPD) * _CAP * nv) + 1024
 
 
 def _cap_env(nv: int, njmax: int, ell: bool, envcap: int) -> int:
@@ -85,7 +85,7 @@ def _smem(nv: int, njmax: int, ell: bool, envcap: int) -> int:
   nwarp = _nwarp(njmax)
   spf = _SPF  # (Woodbury's columns in place of the rank-1 updates)
   return (
-    4 * (envcap + (14 + nwarp) * nv + 1 + 8 * (_CAP + 1) + 4 * nwarp + 4 + 4 * njmax * ell + spf * max(0, _CAP - 2) * nv)
+    4 * (envcap + (14 + nwarp) * nv + 1 + 8 * (_CAP + 1) + 4 * nwarp + 4 + 4 * njmax * ell + spf * (not _UPD) * _CAP * nv)
     + 6
     + 256
   )
@@ -1110,7 +1110,59 @@ woodbury_retry:
   // rank-1 updates (downdates) of the factor by the changed rows' sqrt(D) J, one sweep over each row's columns
   // from its first one to its envelope block's end; the factor keeps them (no capacity), a failed downdate refactors
   if (k > 0) {
-#if UPAR
+#if SPF
+    // L' D L + sg w w' (w = sqrt(D) J' of a changed row, sg its sign), one warp along the elimination tree from the
+    // row's first-eliminated column (its columns form a clique in H: they are on one path) to the root
+    if (tid == 0) sNch = 1;
+    __syncthreads();
+    if (wrp == 0) {
+      for (int c = 0; c < k; c++) {
+        for (int i = lane; i < NV; i += 32) sW1[i] = 0.f;
+        __syncwarp();
+        int c0 = -1;
+        for (int q = lane; q < sWn[c]; q += 32) {
+          const int col = JC_(sWa[c] + q);
+          sW1[col] = sWd[c] * JV(sWa[c] + q);
+          c0 = max(c0, col);
+        }
+        for (int o = 16; o > 0; o >>= 1) c0 = max(c0, __shfl_xor_sync(FULL, c0, o));
+        __syncwarp();
+        float alpha = sWs[c];
+        bool ok = true;
+        for (int j = c0; j >= 0;) {
+          const int a0 = sRo[j], n = rcnt(j);
+          const float pj = sW1[j];
+          if (pj != 0.f) {
+            const float dj = sL[vo + a0], dn = dj + alpha * pj * pj;
+            if (!(dn > 1.0e-6f * dj)) {
+              ok = false;
+              break;
+            }
+            const float beta = alpha * pj / dn;
+            alpha = alpha * dj / dn;
+            for (int q = lane; q < n; q += 32) {
+              const int i = cS[a0 + 1 + q];
+              const float l = sL[vo + a0 + 1 + q], wi = sW1[i] - pj * l;
+              sW1[i] = wi;
+              sL[vo + a0 + 1 + q] = l + beta * wi;
+            }
+            __syncwarp();
+            if (lane == 0) {
+              sL[vo + a0] = dn;
+              sID[j] = 1.f / dn;
+            }
+          }
+          j = n > 0 ? cS[a0 + n] : -1;  // (the parent: the row's last column)
+        }
+        __syncwarp();
+        if (!ok) {
+          if (lane == 0) sNch = 0;
+          break;
+        }
+      }
+    }
+    __syncthreads();
+#elif UPAR
     // rounds of at most one update per envelope block (their columns are disjoint), in lockstep; in a block in order
     if (tid < k) {  // (each update's first column, one thread each)
       int c0 = NV;
@@ -1623,13 +1675,13 @@ def _solve_cb(
   # (100 KB shared per SM (sm_89, sm_120), 1 KB reserved per block; without the bound the compiler takes registers for
   # fewer worlds than fit: three_humanoids 2300 vs 3270 us per step on RTX PRO 6000)
   smem = 4 * (envcap + (13 + nwarp) * nv + nmc + 8 * (_CAP + 1) + 4 * nwarp + 4 + 4 * njmax * ell) + 6 * jc  # (a lower bound)
-  smem += 4 * max(0, _CAP - 2) * nv if spf else 0  # (SPF: Woodbury's columns in place of the rank-1 updates)
+  smem += 4 * _CAP * nv if spf and not _UPD else 0  # (SPF: Woodbury's columns in place of the rank-1 updates)
   sw = (nv + 31) // 32
   bw = nv * sw + (nv * sw + 1) // 2  # (SPF: the pattern's bitsets and per-word prefix counts)
   minb = _MINB if _MINB >= 0 else min(65536 // (80 * nt), 100 * 1024 // (smem + 1024))  # (>= 80 registers)
   src = (
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
-    f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD and not spf)}\n#define UPAR {int(_UPAR)}\n"
+    f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR and not spf)}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n#define ENVSCAN {int(_ENVSCAN)}\n#define JTFF {int(_JTFF)}\n"
     f"#define SPF {int(spf)}\n#define SW {sw}\n#define BW {bw}\n#define BITSH {int(spf and 2 * bw <= envcap)}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"

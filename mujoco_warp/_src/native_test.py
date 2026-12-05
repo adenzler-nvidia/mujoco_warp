@@ -98,7 +98,10 @@ class NativeTest(parameterized.TestCase):
 
   @parameterized.parameters(False, True)
   def test_large_solve_fill(self, spf):
-    """Bridges (a box on two that don't touch, last in dof order): its elimination couples the two below."""
+    """Bridges (a box on two that don't touch, last in dof order): its elimination couples the two below.
+
+    From a perturbed warm start, so the factor's updates run: an inexact factor costs Newton iterations.
+    """
     from mujoco_warp._src import solver_cb  # noqa: PLC0415
 
     bodies = ""
@@ -123,17 +126,21 @@ class NativeTest(parameterized.TestCase):
       for _ in range(20):
         mjw.step(m, d)
       state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
+      state["qacc_warmstart"] += np.random.default_rng(0).standard_normal(state["qacc_warmstart"].shape).astype(np.float32) * 5
+      niter = []
       for cb in (False, True):
         solver_cb._ON = cb
         for k, v in state.items():
           getattr(d, k).assign(v)
         mjw.forward(m, d)
         out.append(d.qacc.numpy().copy())
+        niter.append(d.solver_niter.numpy().copy())
     finally:
       solver_cb._ON, solver_cb._SPF = on
     geom = d.contact.geom.numpy()[: d.nacon.numpy()[0]]
     self.assertTrue(np.any((geom[:, 0] > 6) | (geom[:, 1] > 6)))  # (the top boxes touch)
     np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
+    self.assertTrue(np.all(niter[1] <= niter[0] + 1), niter)
 
   def test_equality_rows_captured(self):
     """A model with rows the native solve can't take (an equality) steps in a graph as eagerly, without NaN."""
