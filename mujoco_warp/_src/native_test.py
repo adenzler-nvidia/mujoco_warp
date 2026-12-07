@@ -57,12 +57,11 @@ class NativeTest(parameterized.TestCase):
     self.assertEqual(d.nl.numpy()[0], mjd.nl)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=5e-3)
 
-  @parameterized.product(nbox=(7, 32), grow=(False, True), spf=(False, True))
-  def test_large_solve_coupled_trees(self, nbox, grow, spf):
+  @parameterized.product(nbox=(7, 32), grow=(False, True))
+  def test_large_solve_coupled_trees(self, nbox, grow):
     """Touching trees (a stack of free boxes, 42 and 192 dofs) solve coupled: as the generic solver.
 
     grow: the factor's shared capacity grown to fit the coupled envelope (else global scratch).
-    spf: the leaf-first sparse factor instead of the envelope.
     """
     from mujoco_warp._src import solver_cb  # noqa: PLC0415
 
@@ -78,10 +77,10 @@ class NativeTest(parameterized.TestCase):
     m = mjw.put_model(mjm)
     d = mjw.put_data(mjm, mjd, nworld=2, nconmax=8 * nbox, njmax=24 * nbox)
     self.assertTrue(solver_cb.supported(m, d))
-    on = solver_cb._ON, solver_cb._GROW, solver_cb._SPF
+    on = solver_cb._ON, solver_cb._GROW
     out = []
     try:
-      solver_cb._ON, solver_cb._GROW, solver_cb._SPF = False, grow, spf
+      solver_cb._ON, solver_cb._GROW = False, grow
       for _ in range(20):  # (the stack settles: every box touches the next)
         mjw.step(m, d)
       state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
@@ -92,47 +91,8 @@ class NativeTest(parameterized.TestCase):
         mjw.forward(m, d)
         out.append(d.qacc.numpy().copy())
     finally:
-      solver_cb._ON, solver_cb._GROW, solver_cb._SPF = on
+      solver_cb._ON, solver_cb._GROW = on
     self.assertGreater(d.nacon.numpy()[0], 2 * nbox)
-    np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
-
-  @parameterized.parameters(False, True)
-  def test_large_solve_fill(self, spf):
-    """Bridges (a box on two that don't touch, last in dof order): its elimination couples the two below."""
-    from mujoco_warp._src import solver_cb  # noqa: PLC0415
-
-    bodies = ""
-    for b in range(3):
-      x = 1.0 * b
-      for dx in (-0.12, 0.12):
-        bodies += f'<body pos="{x + dx} 0 .1"><freejoint/><geom type="box" size=".1 .1 .1"/></body>'
-    for b in range(3):
-      bodies += f'<body pos="{1.0 * b} 0 .299"><freejoint/><geom type="box" size=".2 .1 .1"/></body>'
-    mjm = mujoco.MjModel.from_xml_string(
-      f'<mujoco><option jacobian="sparse"/><worldbody><geom type="plane" size="5 5 .1"/>{bodies}</worldbody></mujoco>'
-    )
-    mjd = mujoco.MjData(mjm)
-    mujoco.mj_forward(mjm, mjd)
-    m = mjw.put_model(mjm)
-    d = mjw.put_data(mjm, mjd, nworld=2, nconmax=96, njmax=384)
-    self.assertTrue(solver_cb.supported(m, d))
-    on = solver_cb._ON, solver_cb._SPF
-    out = []
-    try:
-      solver_cb._ON, solver_cb._SPF = False, spf
-      for _ in range(20):
-        mjw.step(m, d)
-      state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
-      for cb in (False, True):
-        solver_cb._ON = cb
-        for k, v in state.items():
-          getattr(d, k).assign(v)
-        mjw.forward(m, d)
-        out.append(d.qacc.numpy().copy())
-    finally:
-      solver_cb._ON, solver_cb._SPF = on
-    geom = d.contact.geom.numpy()[: d.nacon.numpy()[0]]
-    self.assertTrue(np.any((geom[:, 0] > 6) | (geom[:, 1] > 6)))  # (the top boxes touch)
     np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
 
   def test_equality_rows_captured(self):
