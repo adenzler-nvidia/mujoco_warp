@@ -531,6 +531,19 @@ def lean_of(m: Model) -> bool:
   return not _lean_needs(m)[0]
 
 
+def _site_mode(m: Model, lean: bool) -> int:
+  """The site frames the kinematics writes: 1 all, 2 positions only (lean: spatial tendons read only those), 0 none."""
+  if not lean:
+    return 1
+  if not _lean_needs(m)[1]:
+    return 0
+  sens = m.nsensor > 0 and not (m.opt.disableflags & DisableBit.SENSOR)
+  return 1 if (sens or getattr(m, "_lean_siteq", True) or not _SITE_POS) else 2
+
+
+_SITE_POS = __import__("os").environ.get("MJW_LEAN_SITEPOS", "1") == "1"
+
+
 def sites_of(m: Model) -> bool:
   """Whether the kinematics writes the site frames: always outside lean mode."""
   return not lean_of(m) or _lean_needs(m)[1]
@@ -1137,8 +1150,8 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
   _, _, nlevel, body_depth = _kin_levels(m)
   # (standalone kinematics: a separate com_pos reads the frames lean skips)
   lean = lean_of(m) and (with_com or getattr(d, "_kin_geom_mode", 0) == 1)
-  sites = not lean or _lean_needs(m)[1]
-  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, lean, sites)
+  sites = _site_mode(m, lean)
+  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, lean, bool(sites))
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
   vel = False
