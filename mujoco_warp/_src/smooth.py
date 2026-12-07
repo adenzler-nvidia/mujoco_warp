@@ -4036,6 +4036,7 @@ def rne_postconstraint(m: Model, d: Data):
   Computes `cacc`, `cfrc_ext`, and `cfrc_int`, including the effects of applied forces, equality
   constraints, contacts, and spatial tendons.
   """
+  wrap_pending(m, d)
   # cfrc_ext = perturb
   wp.launch(
     _cfrc_ext,
@@ -7186,7 +7187,20 @@ def tendon(m: Model, d: Data):
   d.ten_J.zero_()
 
   # Cartesian 3D points for geom wrap points
-  wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector)
+  wrap_unread = (  # (lean, inside forward: the wrap path is for rendering and rne_postconstraint, not this step)
+    _LEAN
+    and _LEAN_WRAP
+    and getattr(d, "_in_forward", False)
+    and not m.opt.run_rne_postconstraint
+    and not (m.sensor_rne_postconstraint and not (m.opt.disableflags & DisableBit.SENSOR))
+  )
+  if wrap_unread:  # (kept for wrap_pending: a graph's own allocation would not outlive it)
+    key = id(d.qpos)
+    if key not in _WRAP_BUF or _WRAP_BUF[key][0] is not d.qpos or _WRAP_BUF[key][1].shape != (d.nworld, m.nwrap):
+      _WRAP_BUF[key] = (d.qpos, wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector, device=d.qpos.device))
+    wrap_geom_xpos = _WRAP_BUF[key][1]
+  else:
+    wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector)
 
   # process joint tendons
   wp.launch(
@@ -7268,16 +7282,25 @@ def tendon(m: Model, d: Data):
     block_dim=m.block_dim.spatial_geom_tendon,
   )
 
-  # (lean, inside forward: the wrap path is for rendering and rne_postconstraint, which this step doesn't run)
-  wrap_unread = (
-    _LEAN
-    and _LEAN_WRAP
-    and getattr(d, "_in_forward", False)
-    and not m.opt.run_rne_postconstraint
-    and not (m.sensor_rne_postconstraint and not (m.opt.disableflags & DisableBit.SENSOR))
-  )
+  d._wrap_pending = wrap_geom_xpos if (spatial_site or spatial_geom) and wrap_unread else None
   if (spatial_site or spatial_geom) and not wrap_unread:
-    # wrap path: count points per (world, tendon), scan per world, then write per (world, tendon)
+    _tendon_wrap(m, d, wrap_geom_xpos)
+
+
+_WRAP_BUF = {}
+
+
+def wrap_pending(m: Model, d: Data):
+  """The wrap path a lean forward left out, for its readers outside the step (rne_postconstraint, get_data_into)."""
+  buf = getattr(d, "_wrap_pending", None)
+  if buf is not None:
+    d._wrap_pending = None
+    _tendon_wrap(m, d, buf)
+
+
+def _tendon_wrap(m: Model, d: Data, wrap_geom_xpos: wp.array):
+  # wrap path: count points per (world, tendon), scan per world, then write per (world, tendon)
+  if True:
     wp.launch(
       _spatial_tendon_wrapnum,
       dim=(d.nworld, m.ntendon),
