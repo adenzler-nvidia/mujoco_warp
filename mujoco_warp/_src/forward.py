@@ -1957,6 +1957,7 @@ def euler(m: Model, d: Data):
 
     if (
       _WARP_CHOL
+      and _EULER_BLK
       and not enable_sleep
       and not taped()
       and solver_fused.chol_solve_blocks_supported(m, d)
@@ -3254,6 +3255,7 @@ def _implicitfast_fused_launch(m: Model, d: Data):
 
 # experiment: the implicitfast solve with the warp-per-block Cholesky of the fused solver
 _WARP_CHOL = __import__("os").environ.get("MJW_WARP_CHOL") == "1"
+_EULER_BLK = __import__("os").environ.get("MJW_EULER_BLK", "1") == "1"  # (euler's damping solve on the blocks)
 
 
 @event_scope
