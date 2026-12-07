@@ -127,8 +127,6 @@ _SRC = r"""
 #define S_LPOS @S_LPOS@
 #define S_CONE @S_CONE@
 #define T_ELL @T_ELL@
-#define T_PYR @T_PYR@
-#define T_FRL @T_FRL@
 #define MINVAL @MINVAL@f
 #define NOISE_EPS 9.5367432e-7f
 const int tid = threadIdx.x, lane = tid & 31, wrp = tid >> 5;
@@ -224,36 +222,8 @@ __syncthreads();
 #define JC_(q) ((q) % NV)
 #define RADR(r) ((r) * NV)
 #else
-#if CBC
-// (a compact contact row's entries: its start is -(4 contact + row + 1) CBK, entry q at start + q; the pyramid's
-// row 2 i - 2 (+) or 2 i - 1 (-) is frame 0 +- mu_i frame i of the contact's compact Jacobian, constraint.cb_compact)
-auto cbe = [&](const int i, int& con, int& q) -> int {
-  const int b = (-i - 1) / CBK;
-  q = i + (b + 1) * CBK;
-  con = b >> 2;
-  return b & 3;
-};
-auto cjv = [&](const int i) -> float {
-  int con, q;
-  const int k = cbe(i, con, q);
-  const float j0 = A3(float, cJ_in, con, 0, q);
-  if (A1(int, contact_dim_in, con) == 1) return j0;
-  const int fi = (k >> 1) + 1;
-  const float mu = (&A1(float, contact_friction_in, con))[fi - 1];
-  const float ji = A3(float, cJ_in, con, fi, q);
-  return (k & 1) ? j0 - mu * ji : j0 + mu * ji;
-};
-auto cjc = [&](const int i) -> int {
-  int con, q;
-  cbe(i, con, q);
-  return A2(int, cdof_in, con, q);
-};
-#define JV(q) ((q) < 0 ? cjv(q) : (jc ? sJv[q] : A3(float, J_in, w, 0, q)))
-#define JC_(q) ((q) < 0 ? cjc(q) : (jc ? (int)sJc[q] : A3(int, J_colind, w, 0, q)))
-#else
 #define JV(q) (jc ? sJv[q] : A3(float, J_in, w, 0, q))
 #define JC_(q) (jc ? (int)sJc[q] : A3(int, J_colind, w, 0, q))
-#endif
 #define RADR(r) A2(int, J_rowadr, w, r)
 #endif
 #define MV(k) (mc ? sMv[k] : A2(float, M_in, w, k))
@@ -460,15 +430,7 @@ for (int t = 0; t < RT; t++) {
 #if DENSE
     const int n = NV, a = r * NV;
 #else
-    const int n = A2(int, J_rownnz, w, r);
-    int a = A2(int, J_rowadr, w, r);
-#if CBC
-    const int ty = A2(int, efc_type_in, w, r);
-    if (ty == T_PYR || ty == T_FRL) {  // (a compact contact row, see JV)
-      const int con = A2(int, efc_id_in, w, r);
-      a = -(4 * con + r - A2(int, contact_efc_address_in, con, 0) + 1) * CBK;
-    }
-#endif
+    const int n = A2(int, J_rownnz, w, r), a = A2(int, J_rowadr, w, r);
 #endif
     rn[t] = n;
     ra[t] = a;
@@ -1419,16 +1381,7 @@ def preferred(m: types.Model, d: types.Data) -> bool:
 
 @cache_kernel
 def _solve_cb(
-  nv: int,
-  njmax: int,
-  nm: int,
-  warmstart: bool,
-  run_qacc_smooth: bool,
-  envcap: int,
-  ell: bool,
-  dense: bool,
-  cbk: int = 0,
-  sls: bool = False,
+  nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bool, envcap: int, ell: bool, dense: bool, sls: bool = False
 ):
   nwarp = _nwarp(njmax)
   nt = 32 * nwarp
@@ -1447,7 +1400,6 @@ def _solve_cb(
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n#define ENVSCAN {int(_ENVSCAN)}\n#define JTFF {int(_JTFF)}\n"
-    f"#define CBC {int(cbk > 0)}\n#define CBK {max(cbk, 1)}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
@@ -1459,8 +1411,6 @@ def _solve_cb(
     .replace("@S_LPOS@", str(int(types.ConstraintState.LINEARPOS.value)))
     .replace("@S_CONE@", str(int(types.ConstraintState.CONE.value)))
     .replace("@T_ELL@", str(int(types.ConstraintType.CONTACT_ELLIPTIC.value)))
-    .replace("@T_PYR@", str(int(types.ConstraintType.CONTACT_PYRAMIDAL.value)))
-    .replace("@T_FRL@", str(int(types.ConstraintType.CONTACT_FRICTIONLESS.value)))
     .replace("@MINVAL@", repr(float(types.MJ_MINVAL)))
   )
 
@@ -1498,8 +1448,6 @@ def _solve_cb(
     contact_dim_in: wp.array[int],
     contact_friction_in: wp.array[types.vec5],
     contact_efc_address_in: wp.array2d[int],
-    cJ_in: wp.array3d[float],
-    cdof_in: wp.array2d[int],
     qfrc_smooth_in: wp.array2d[float],
     qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
@@ -1556,8 +1504,6 @@ def _solve_cb(
     contact_dim_in: wp.array[int],
     contact_friction_in: wp.array[types.vec5],
     contact_efc_address_in: wp.array2d[int],
-    cJ_in: wp.array3d[float],
-    cdof_in: wp.array2d[int],
     qfrc_smooth_in: wp.array2d[float],
     qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
@@ -1615,8 +1561,6 @@ def _solve_cb(
         contact_dim_in,
         contact_friction_in,
         contact_efc_address_in,
-        cJ_in,
-        cdof_in,
         qfrc_smooth_in,
         qacc_warmstart_in,
         qacc_smooth_in,
@@ -1688,11 +1632,7 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
   ntri = m.nv * (m.nv + 1) // 2
   # (the factor in shared memory; the worlds whose envelope exceeds it go to a second launch, the factor in global)
   sls = _SLS and wlist is None and worlds is None and 1 < envcap < ntri
-  from mujoco_warp._src import constraint  # noqa: PLC0415
-
-  cbc = None if not m.is_sparse else constraint.cb_compact(m, d)  # (compact contact rows, see JV)
-  cbk = cbc[0].shape[2] if cbc else 0
-  args = (m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d), envcap, ell, not m.is_sparse, cbk)
+  args = (m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d), envcap, ell, not m.is_sparse)
   scr = None
   if envcap < ntri:  # (kept off Data: its array set stays the one put_data made)
     key = id(d.qacc)
@@ -1737,8 +1677,6 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
         d.contact.dim,
         d.contact.friction,
         d.contact.efc_address,
-        cbc[0] if cbc else None,
-        cbc[2] if cbc else None,
         d.qfrc_smooth,
         d.qacc_warmstart,
         d.qacc_smooth,
