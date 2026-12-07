@@ -510,6 +510,7 @@ def _flex_edges(
 _KIN_FUSED = __import__("os").environ.get("MJW_KIN_FUSED") == "1"
 # experiment: skip Data outputs nothing downstream reads in the fused pipeline (sensors off)
 _LEAN = __import__("os").environ.get("MJW_LEAN") == "1"
+_LEAN_WRAP = __import__("os").environ.get("MJW_LEAN_WRAP", "1") == "1"  # (lean: no tendon wrap path in forward)
 
 
 def _lean_needs(m: Model) -> Tuple[bool, bool]:
@@ -7267,7 +7268,15 @@ def tendon(m: Model, d: Data):
     block_dim=m.block_dim.spatial_geom_tendon,
   )
 
-  if spatial_site or spatial_geom:
+  # (lean, inside forward: the wrap path is for rendering and rne_postconstraint, which this step doesn't run)
+  wrap_unread = (
+    _LEAN
+    and _LEAN_WRAP
+    and getattr(d, "_in_forward", False)
+    and not m.opt.run_rne_postconstraint
+    and not (m.sensor_rne_postconstraint and not (m.opt.disableflags & DisableBit.SENSOR))
+  )
+  if (spatial_site or spatial_geom) and not wrap_unread:
     # wrap path: count points per (world, tendon), scan per world, then write per (world, tendon)
     wp.launch(
       _spatial_tendon_wrapnum,
