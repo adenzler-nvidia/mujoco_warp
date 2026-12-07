@@ -654,8 +654,6 @@ def _native_rows_model(mjm: mujoco.MjModel) -> bool:
     and not (mjm.ntendon and (np.any(mjm.tendon_limited != 0) or np.any(mjm.tendon_frictionloss != 0)))
     and condims <= {1, 3}
   )
-
-
 def _is_dense_compact(mjm: mujoco.MjModel, nvmax: int, dense_compact: Optional[bool] = None) -> bool:
   """Whether the compacted solver builds/factors dense cM and cJ at nvmax_pad."""
   if dense_compact is not None:
@@ -2690,7 +2688,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     )
   )
   m._lean_sites = bool(spatial or site_trn or (mjm.eq_objtype == mujoco.mjtObj.mjOBJ_SITE).any())
-  m._lean_siteq = bool(site_trn or (mjm.eq_objtype == mujoco.mjtObj.mjOBJ_SITE).any())  # (site orientations)
   jnt_act = np.full(max(mjm.njnt, 1), -1, dtype=np.int32)  # the joint's actuator (frc_ok: at most one)
   if frc_ok and nact:
     jnt_act[mjm.actuator_trnid[:, 0]] = np.arange(nact)

@@ -1362,7 +1362,7 @@ for (int s = lane; s < nsite; s += 32) {  // site frames
   p[0] += sP[3 * b]; p[1] += sP[3 * b + 1]; p[2] += sP[3 * b + 2];
   qmul(sQ + 4 * b, &BAT(float, site_quat, s), q);
   st3(&AT(float, site_xpos_out, w, s), p);
-  if (SITES != 2) st4(&AT(float, site_xquat_out, w, s), q);
+  st4(&AT(float, site_xquat_out, w, s), q);
 }
 #endif
 KMARK(10);
@@ -1744,7 +1744,7 @@ def _kinematics_native(
   bpk: bool = False,
   ftf: bool = False,
   layout: tuple = (),
-  sites: int = 1,
+  sites: bool = True,
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
   njnt1 = max(njnt, 1)
@@ -1779,7 +1779,7 @@ def _kinematics_native(
     "NV": nv1,
     "WITH_COM": int(with_com),
     "LEAN": int(lean),
-    "SITES": int(sites) if lean else 1,  # (2: positions only)
+    "SITES": int(sites or not lean),
     "VEL": int(vel and with_com),
     "GRAV": int(grav),
     "VWRITE": int(vwrite),
