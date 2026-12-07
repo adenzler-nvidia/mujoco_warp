@@ -208,12 +208,44 @@ if (tid == 0) sT = 0;
 __syncthreads();
 atomicMax(&sT, used);
 const bool jc = JC > 1 && __syncthreads_and(used <= JC);
-const int jused = sT;
+[[maybe_unused]] const int jused = sT;
+#if CBC
+// the contact rows' entries from the compact contact Jacobians (efc.J has none: constraint.cb_compact), the
+// other rows' copied; a warp per row, into shared memory if the entries fit, else into efc.J
+for (int r = tid >> 5; r < nefc; r += NT >> 5) {
+  const int n = A2(int, J_rownnz, w, r), a = A2(int, J_rowadr, w, r);
+  const int ty = A2(int, efc_type_in, w, r);
+  if (ty == T_PYR || ty == T_FRL) {
+    const int con = A2(int, efc_id_in, w, r), k = r - A2(int, contact_efc_address_in, con, 0);
+    const int fi = (k >> 1) + 1;
+    const float mu = ty == T_FRL ? 0.f : (k & 1 ? -1.f : 1.f) * (&A1(float, contact_friction_in, con))[fi - 1];
+    for (int q = tid & 31; q < n; q += 32) {
+      const int kc = n - 1 - q;  // (entries in descending dof order, as efc.J's)
+      float v = A3(float, cJ_in, con, 0, kc);
+      if (ty == T_PYR) v += mu * A3(float, cJ_in, con, fi, kc);
+      const int c = A2(int, cdof_in, con, kc);
+      if (jc) {
+        sJv[a + q] = v;
+        sJc[a + q] = (short)c;
+      } else {
+        A3(float, J_in, w, 0, a + q) = v;
+        A3(int, J_colind, w, 0, a + q) = c;
+      }
+    }
+  } else if (jc)
+    for (int q = tid & 31; q < n; q += 32) {
+      sJv[a + q] = A3(float, J_in, w, 0, a + q);
+      sJc[a + q] = (short)A3(int, J_colind, w, 0, a + q);
+    }
+}
+__threadfence_block();
+#else
 if (jc)
   for (int q = tid; q < jused; q += NT) {
     sJv[q] = A3(float, J_in, w, 0, q);
     sJc[q] = (short)A3(int, J_colind, w, 0, q);
   }
+#endif
 #endif
 const bool mc = nM <= NMC;
 if (mc)
@@ -224,36 +256,8 @@ __syncthreads();
 #define JC_(q) ((q) % NV)
 #define RADR(r) ((r) * NV)
 #else
-#if CBC
-// (a compact contact row's entries: its start is -(4 contact + row + 1) CBK, entry q at start + q; the pyramid's
-// row 2 i - 2 (+) or 2 i - 1 (-) is frame 0 +- mu_i frame i of the contact's compact Jacobian, constraint.cb_compact)
-auto cbe = [&](const int i, int& con, int& q) -> int {
-  const int b = (-i - 1) / CBK;
-  q = i + (b + 1) * CBK;
-  con = b >> 2;
-  return b & 3;
-};
-auto cjv = [&](const int i) -> float {
-  int con, q;
-  const int k = cbe(i, con, q);
-  const float j0 = A3(float, cJ_in, con, 0, q);
-  if (A1(int, contact_dim_in, con) == 1) return j0;
-  const int fi = (k >> 1) + 1;
-  const float mu = (&A1(float, contact_friction_in, con))[fi - 1];
-  const float ji = A3(float, cJ_in, con, fi, q);
-  return (k & 1) ? j0 - mu * ji : j0 + mu * ji;
-};
-auto cjc = [&](const int i) -> int {
-  int con, q;
-  cbe(i, con, q);
-  return A2(int, cdof_in, con, q);
-};
-#define JV(q) ((q) < 0 ? cjv(q) : (jc ? sJv[q] : A3(float, J_in, w, 0, q)))
-#define JC_(q) ((q) < 0 ? cjc(q) : (jc ? (int)sJc[q] : A3(int, J_colind, w, 0, q)))
-#else
 #define JV(q) (jc ? sJv[q] : A3(float, J_in, w, 0, q))
 #define JC_(q) (jc ? (int)sJc[q] : A3(int, J_colind, w, 0, q))
-#endif
 #define RADR(r) A2(int, J_rowadr, w, r)
 #endif
 #define MV(k) (mc ? sMv[k] : A2(float, M_in, w, k))
@@ -460,15 +464,7 @@ for (int t = 0; t < RT; t++) {
 #if DENSE
     const int n = NV, a = r * NV;
 #else
-    const int n = A2(int, J_rownnz, w, r);
-    int a = A2(int, J_rowadr, w, r);
-#if CBC
-    const int ty = A2(int, efc_type_in, w, r);
-    if (ty == T_PYR || ty == T_FRL) {  // (a compact contact row, see JV)
-      const int con = A2(int, efc_id_in, w, r);
-      a = -(4 * con + r - A2(int, contact_efc_address_in, con, 0) + 1) * CBK;
-    }
-#endif
+    const int n = A2(int, J_rownnz, w, r), a = A2(int, J_rowadr, w, r);
 #endif
     rn[t] = n;
     ra[t] = a;
@@ -1447,7 +1443,7 @@ def _solve_cb(
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n#define ENVSCAN {int(_ENVSCAN)}\n#define JTFF {int(_JTFF)}\n"
-    f"#define CBC {int(cbk > 0)}\n#define CBK {max(cbk, 1)}\n"
+    f"#define CBC {int(cbk > 0)}\n"
     f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
