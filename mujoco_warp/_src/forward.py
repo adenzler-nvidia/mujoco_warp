@@ -1955,6 +1955,17 @@ def euler(m: Model, d: Data):
       outputs=[damp_deriv],
     )
 
+    if (
+      _WARP_CHOL
+      and not enable_sleep
+      and not taped()
+      and solver_fused.chol_solve_blocks_supported(m, d)
+      and m.qLD_block_total == d.qLD.shape[1]
+    ):
+      # (one warp per block, the damping added as M is gathered: no copy of M, no factor kept)
+      solver_fused.chol_solve_blocks(m, d, d.M, qacc, d.efc.Ma, diag=damp_deriv)
+      advance(m, d, qacc)
+      return
     # Copy M on awake trees, add damping to the diagonal, and factor-solve. factor_solve_i factors
     # each block per-block (packed dense and/or sparse LDL); the scratch qLD matches d.qLD.
     if enable_sleep:

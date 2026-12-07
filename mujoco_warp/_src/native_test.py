@@ -95,6 +95,35 @@ class NativeTest(parameterized.TestCase):
     self.assertGreater(d.nacon.numpy()[0], 2 * nbox)
     np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
 
+  def test_euler_damping_blocks(self):
+    """Euler's implicit damping on a tree's gathered block (the damping added as M is gathered): as MuJoCo C."""
+    from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+    def limb(k, damping):
+      return (
+        f'<body pos=".3 0 0"><joint type="hinge" axis="0 1 {k % 2}" damping="{damping}"/>'
+        '<geom type="capsule" fromto="0 0 0 .3 0 0" size=".05"/>'
+      )
+
+    mjm = mujoco.MjModel.from_xml_string(
+      '<mujoco><option integrator="Euler" timestep="0.01"/><worldbody><body pos="0 0 1"><freejoint/><geom size=".1"/>'
+      + limb(0, 2)
+      + limb(1, 3)
+      + "</body></body>"
+      + limb(1, 1)
+      + limb(0, 4)
+      + "</body></body></body></worldbody></mujoco>"
+    )
+    mjd = mujoco.MjData(mjm)
+    mjd.qvel[6:] = [2.0, -3.0, 1.0, -1.0]
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=2)
+    self.assertTrue(solver_fused.chol_solve_blocks_supported(m, d))
+    for _ in range(5):
+      mjw.step(m, d)
+      mujoco.mj_step(mjm, mjd)
+    np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=2e-3)
+
   def test_equality_rows_captured(self):
     """A model with rows the native solve can't take (an equality) steps in a graph as eagerly, without NaN."""
     xml = """

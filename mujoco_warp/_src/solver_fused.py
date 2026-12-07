@@ -2642,10 +2642,12 @@ def _chol_solve_block(n: int):
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
   def kernel(
+    opt_timestep: wp.array[float],
     M_in: wp.array2d[float],
     block_elemid: wp.array[int],
     block_dof: wp.array[int],
     y_in: wp.array2d[float],
+    diag_in: wp.array2d[float],
     x_out: wp.array2d[float],
   ):
     w, blk, lane = wp.tid()
@@ -2659,6 +2661,8 @@ def _chol_solve_block(n: int):
       v = float(0.0)
       if idx < nc:
         v = M_in[w, idx]
+      if diag_in and i == j:  # (+ timestep diag: euler's implicit damping)
+        v += opt_timestep[w % opt_timestep.shape[0]] * diag_in[w, start + i]
       sL(1, e, v)
     for i in range(lane, NV, 32):
       sy(1, i, y_in[w, start + i])
@@ -2677,13 +2681,15 @@ def chol_solve_blocks_supported(m: types.Model, d: types.Data) -> bool:
   return all(t.elemid.size > 0 and t.size <= NV_MAX for t in m.M_tiles)
 
 
-def chol_solve_blocks(m: types.Model, d: types.Data, M: wp.array2d[float], x: wp.array2d[float], y: wp.array2d[float]):
-  """Solves M x = y on the dense gathered blocks of M (factor_solve_i without the factor)."""
+def chol_solve_blocks(
+  m: types.Model, d: types.Data, M: wp.array2d[float], x: wp.array2d[float], y: wp.array2d[float], diag=None
+):
+  """Solves (M + timestep diag) x = y on the dense gathered blocks of M (factor_solve_i without the factor)."""
   for tile in m.M_tiles:
     wp.launch_tiled(
       _chol_solve_block(tile.size),
       dim=(d.nworld, tile.adr.size),
-      inputs=[M, tile.elemid, tile.adr, y],
+      inputs=[m.opt.timestep, M, tile.elemid, tile.adr, y, diag],
       outputs=[x],
       block_dim=32,
     )
