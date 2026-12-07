@@ -6115,7 +6115,7 @@ def _contact_fused_launch(
       hand is not None,
       hand_lean,
       flagged is not None,
-      _ce_nojac(m, d) or cbc is not None,
+      _ce_nojac(m, d) or cbc is not None or __import__("os").environ.get("MJW_P4_NOJ") == "1",  # (experiment)
     ),
     dim=ncontact_per_pass * _CONTACT_JAC_LANES,
     inputs=[
