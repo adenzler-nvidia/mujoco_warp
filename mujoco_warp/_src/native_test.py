@@ -124,6 +124,44 @@ class NativeTest(parameterized.TestCase):
       mujoco.mj_step(mjm, mjd)
     np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=2e-3)
 
+  def test_large_solve_compact_contacts(self):
+    """Lean: solver_cb's contact rows from the compact contact Jacobians (no efc.J): as the generic solver."""
+    from mujoco_warp._src import constraint  # noqa: PLC0415
+    from mujoco_warp._src import smooth  # noqa: PLC0415
+    from mujoco_warp._src import solver_cb  # noqa: PLC0415
+
+    boxes = "".join(
+      f'<body pos="{0.05 * (i % 2)} 0 {0.099 + 0.199 * i}"><freejoint/><geom type="box" size=".1 .1 .1"/></body>'
+      for i in range(12)  # (72 dofs: solver_cb's)
+    )
+    mjm = mujoco.MjModel.from_xml_string(
+      f'<mujoco><option jacobian="sparse"/><worldbody><geom type="plane" size="5 5 .1"/>{boxes}</worldbody></mujoco>'
+    )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=2, nconmax=96, njmax=288)
+    on = solver_cb._ON, constraint._CB_COMPACT, smooth._LEAN
+    out = []
+    try:
+      solver_cb._ON = False
+      for _ in range(20):  # (the stack settles: every box touches the next)
+        mjw.step(m, d)
+      state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
+      smooth._LEAN = True
+      constraint._CB_BUF.clear()
+      for cb, compact in ((False, False), (True, False), (True, True)):
+        solver_cb._ON, constraint._CB_COMPACT = cb, compact
+        for k, v in state.items():
+          getattr(d, k).assign(v)
+        mjw.forward(m, d)
+        out.append(d.qacc.numpy().copy())
+        self.assertEqual(id(d.contact.dist) in constraint._CB_BUF, compact)
+    finally:
+      solver_cb._ON, constraint._CB_COMPACT, smooth._LEAN = on
+    np.testing.assert_allclose(out[2], out[1], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(out[2], out[0], rtol=1e-3, atol=1e-3)
+
   def test_equality_rows_captured(self):
     """A model with rows the native solve can't take (an equality) steps in a graph as eagerly, without NaN."""
     xml = """

@@ -5280,6 +5280,34 @@ def contact_compact(m: types.Model, d: types.Data):
   return _COMPACT_BUF[key][1:]
 
 
+_CB_COMPACT = __import__("os").environ.get("MJW_CB_COMPACT", "1") == "1"
+_CB_BUF = {}
+
+
+def cb_compact(m: types.Model, d: types.Data):
+  """(cJ, cmask, cdof) as contact_compact's, for solver_cb's contact rows without efc.J (lean forward), or None."""
+  from mujoco_warp._src import smooth  # noqa: PLC0415
+  from mujoco_warp._src import solver  # noqa: PLC0415
+
+  info = _CONTACT_K.get(id(m.body_tree))
+  if not (_CB_COMPACT and info and smooth._LEAN and getattr(d, "_in_forward", False)):
+    return None
+  if m.opt.cone != types.ConeType.PYRAMIDAL or info[1] > 3 or m.nflex or not contact_fused_supported(m, d):
+    return None
+  if d.naconmax * 4 * info[0] >= 2**31 or not solver._takes_cb(m, d):  # (solver_cb's row encoding)
+    return None
+  key = id(d.contact.dist)
+  if key not in _CB_BUF or _CB_BUF[key][0] is not d.contact.dist:
+    dev = d.contact.dist.device
+    _CB_BUF[key] = (
+      d.contact.dist,
+      wp.zeros((d.naconmax, 3, info[0]), dtype=float, device=dev),
+      wp.zeros(d.naconmax, dtype=wp.uint64, device=dev),
+      wp.zeros((d.naconmax, info[0]), dtype=int, device=dev),
+    )
+  return _CB_BUF[key][1:]
+
+
 def hand_slots(d: types.Data) -> int:
   """Contact slots per world: the solver keeps 3 dot products per slot in an njmax buffer."""
   return min(int(__import__("os").environ.get("MJW_HAND_NCS", HAND_NCS)), d.njmax // 3)  # (env: tests)
@@ -6049,6 +6077,8 @@ def _contact_fused_launch(
   ncontact_per_pass = d.naconmax if per_sm == 0 else min(d.naconmax, per_sm * wp.get_device().sm_count)
   ncontact_per_pass = max((ncontact_per_pass + 3) // 4 * 4, 4)  # whole warps
   compact = contact_compact(m, d)
+  cbc = None if compact else cb_compact(m, d)  # (solver_cb's compact contact rows: no efc.J)
+  compact = compact or cbc
   hand = contact_hand(m, d)
   hand_lean = hand is not None and hand_mode(m, d)[1]
   if hand and flagged is None and not getattr(d, "_hand_zeroed", False):
@@ -6085,7 +6115,7 @@ def _contact_fused_launch(
       hand is not None,
       hand_lean,
       flagged is not None,
-      _ce_nojac(m, d),
+      _ce_nojac(m, d) or cbc is not None,
     ),
     dim=ncontact_per_pass * _CONTACT_JAC_LANES,
     inputs=[
