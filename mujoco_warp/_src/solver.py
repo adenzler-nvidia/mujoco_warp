@@ -7698,6 +7698,21 @@ def init_context(
 _FUSED = os.environ.get("MJW_FUSED") == "1"
 
 
+def _takes_cb(m: types.Model, d: types.Data) -> bool:
+  """Whether solve's default dispatch goes to solver_cb (its rows' pos, margin, vel, J qvel unread)."""
+  if m.nv == 0 or d.njmax == 0 or (m.opt.enableflags & types.EnableBit.SLEEP) or m.opt.noslip_iterations > 0:
+    return False
+  if _FUSED and solver_ce.preferred(m, d):
+    return False
+  if _FUSED and solver_cb.preferred(m, d):
+    return True
+  if not taped() and solver_c.supported(m, d):
+    return False
+  if _FUSED and not taped() and solver_fused.supported(m, d):
+    return False
+  return bool(_FUSED and solver_cb.supported(m, d))
+
+
 @event_scope
 def solve(
   m: types.Model,

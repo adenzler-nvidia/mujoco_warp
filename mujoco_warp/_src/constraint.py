@@ -366,9 +366,12 @@ def _efc_row(
     D_out[worldid, efcid] = _efc_D(invweight, imp)
     aref_out[worldid, efcid] = -k * imp * pos_aref - b * vel - aref_shift
 
-  vel_out[worldid, efcid] = vel
-  pos_out[worldid, efcid] = pos_aref + margin
-  margin_out[worldid, efcid] = margin
+  if vel_out:  # (None: rows nothing reads these of, constraint._lean_rows)
+    vel_out[worldid, efcid] = vel
+  if pos_out:
+    pos_out[worldid, efcid] = pos_aref + margin
+  if margin_out:
+    margin_out[worldid, efcid] = margin
   frictionloss_out[worldid, efcid] = frictionloss
   type_out[worldid, efcid] = type
   id_out[worldid, efcid] = id
@@ -5752,7 +5755,8 @@ def _efc_contact_fused(
       for dimid in range(lane, nrow, NL):
         efcid = base_efcid + dimid
         Jqv = Jqvel[dimid]
-        efc_Jqvel_out[worldid, efcid] = Jqv
+        if efc_Jqvel_out:
+          efc_Jqvel_out[worldid, efcid] = Jqv
         invweight = invweight0
         invweight_scale = 1.0
         ref = solref_in[conid]
@@ -6019,6 +6023,24 @@ def _ce_nojac(m: types.Model, d: types.Data) -> bool:
   return solver_ce.lean_jac(m, d)
 
 
+_LEAN_ROWS = __import__("os").environ.get("MJW_CF_LEANROWS", "1") == "1"
+
+
+def _lean_rows(m: types.Model, d: types.Data) -> bool:
+  """Lean forward with solver_cb's solve and no sensors: nothing reads the contact rows' pos, margin, vel, J qvel."""
+  from mujoco_warp._src import smooth  # noqa: PLC0415
+  from mujoco_warp._src import solver  # noqa: PLC0415
+  from mujoco_warp._src import solver_cb  # noqa: PLC0415
+
+  return (
+    _LEAN_ROWS
+    and smooth._LEAN
+    and getattr(d, "_in_forward", False)
+    and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
+    and solver._takes_cb(m, d)
+  )
+
+
 def _contact_fused_launch(
   m: types.Model, d: types.Data, newton: bool, is_discrete: bool, nmaxdim: int, efc_nnz, frame2d, friction2d, flagged=None
 ):
@@ -6033,6 +6055,8 @@ def _contact_fused_launch(
     hand[0].zero_()
   ck = compact[0].shape[2] if compact else (_CONTACT_K[id(m.body_tree)][0] if hand else 0)
   from mujoco_warp._src import contact_cn  # noqa: PLC0415
+
+  lean_rows = _lean_rows(m, d)
 
   if (
     contact_cn._NATIVE
@@ -6111,13 +6135,13 @@ def _contact_fused_launch(
       d.efc.J_rowadr,
       d.efc.J_colind,
       d.efc.J,
-      d.efc.Jqvel,
+      None if lean_rows else d.efc.Jqvel,
       d.efc.type,
       d.efc.id,
-      d.efc.pos,
-      d.efc.margin,
+      None if lean_rows else d.efc.pos,
+      None if lean_rows else d.efc.margin,
       d.efc.D,
-      d.efc.vel,
+      None if lean_rows else d.efc.vel,
       d.efc.aref,
       d.efc.frictionloss,
       efc_nnz,
