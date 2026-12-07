@@ -17,7 +17,6 @@ import dataclasses
 import os
 from typing import Optional
 
-import numpy as np
 import warp as wp
 
 from mujoco_warp._src import sleep
@@ -2145,28 +2144,14 @@ __shared__ int sCnt[WPB];
 // (whether the geom's body is awake: the filter skips the pairs of two bodies that are not)
 __shared__ unsigned char sA[WPB * NG];
 #endif
-#if AWADJ
-// (one world per block: its awake geoms and their pairs' count; if fewer than all, only their pairs are visited)
-__shared__ int sAw[NG], sNa, sDeg;
-#endif
 const int tid = threadIdx.x;
 const int nw = geom_xpos.shape[0];
 if (tid < WPB) sCnt[tid] = 0;
-#if AWADJ
-if (tid == 0) sNa = sDeg = 0;
-__syncthreads();
-#endif
 for (int t = tid; t < WPB * NG; t += NT) {
   const int k = t / NG, g = t - k * NG, w = wid * WPB + k;
   if (w >= nw) continue;
 #if SLEEP
   sA[t] = A2(int, body_awake, w, A1(int, geom_bodyid, g)) == AWAKE;
-#endif
-#if AWADJ
-  if (sA[t]) {
-    sAw[atomicAdd(&sNa, 1)] = g;
-    atomicAdd(&sDeg, A1(int, adj_adr, g + 1) - A1(int, adj_adr, g));
-  }
 #endif
   const int rid = w % geom_rbound.shape[0], mid = w % geom_margin.shape[0], gid = w % geom_gap.shape[0];
   const int aid = w % geom_aabb.shape[0];
@@ -2196,53 +2181,6 @@ for (int t = tid; t < WPB * NG; t += NT) {
 __syncthreads();
 const int cap = cand_out.shape[1];
 const int np = packed.shape[0];
-auto test = [&](const int k, const int e, const int pk) {  // (pair e of world k; pk: geom1 | geom2 << 11 | listed << 22)
-  const int w = wid * WPB + k;
-  const int g0 = pk & 2047, h0 = (pk >> 11) & 2047;
-  const int g = k * NG + g0, h = k * NG + h0;
-#if SLEEP
-  if (!sA[g] && !sA[h]) return;
-#endif
-  if (!(pk >> 22)) {  // (explicit and sensor pairs: always to the filter)
-    const float4 a = sP[g], b = sP[h];
-    const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-    if (a.w < 0.f || b.w < 0.f) {
-      if (PLANE && !(a.w < 0.f && b.w < 0.f)) {  // (_plane_filter: distance along the plane's normal)
-        const float4 n = sB0[a.w < 0.f ? g : h];
-        const float sgn = a.w < 0.f ? -1.f : 1.f;  // (other minus plane)
-        const float d = sgn * (dx * n.x + dy * n.y + dz * n.z);
-        const float bound = a.w < 0.f ? b.w + (-1.f - a.w) : a.w + (-1.f - b.w);
-        if (d > bound * (1.f + 1e-4f) + 1e-4f * fabsf(d) + 1e-6f) return;
-      }
-    } else {
-      if (SPH) {
-        const float bd = a.w + b.w + 1e-4f * (fabsf(dx) + fabsf(dy) + fabsf(dz));
-        if (dx * dx + dy * dy + dz * dz > bd * bd) return;
-      }
-#if BOX
-      const float4 c1 = sB0[g], c2 = sB0[h], h1 = sB1[g], h2 = sB1[h];
-      if (fabsf(c1.x - c2.x) > h1.x + h2.x || fabsf(c1.y - c2.y) > h1.y + h2.y || fabsf(c1.z - c2.z) > h1.z + h2.z) return;
-#endif
-    }
-  }
-  const int slot = atomicAdd(&sCnt[k], 1);
-  if (slot < cap) A2(int, cand_out, w, slot) = e;
-};
-#if AWADJ
-if (sDeg < np) {
-  const int lane = tid & 31;
-  for (int ai = tid >> 5; ai < sNa; ai += NT / 32) {
-    const int a = sAw[ai], q1 = A1(int, adj_adr, a + 1);
-    for (int q = A1(int, adj_adr, a) + lane; q < q1; q += 32) {
-      const int2 ep = A1(int2, adj, q);  // (pair index, packed pair)
-      const int g0 = ep.y & 2047, h0 = (ep.y >> 11) & 2047, o = g0 == a ? h0 : g0;
-      if (sA[o] && o < a) continue;  // (both awake: the lower one takes it)
-      test(0, ep.x, ep.y);
-    }
-  }
-} else
-#endif
-{
 // (UNR pairs per thread and pass, their loads issued together: the list misses L1)
 for (int e0 = tid; e0 < np; e0 += UNR * NT) {
  int pks[UNR];
@@ -2252,12 +2190,41 @@ for (int e0 = tid; e0 < np; e0 += UNR * NT) {
  for (int u = 0; u < UNR; u++) {
   const int e = e0 + u * NT;
   if (e >= np) break;
+  const int pk = pks[u];  // (geom1 | geom2 << 11 | explicit or sensor pair << 22)
+  const int g0 = pk & 2047, h0 = (pk >> 11) & 2047;
   for (int k = 0; k < WPB; k++) {
-    if (wid * WPB + k >= nw) break;
-    test(k, e, pks[u]);
+    const int w = wid * WPB + k;
+    if (w >= nw) break;
+    const int g = k * NG + g0, h = k * NG + h0;
+#if SLEEP
+    if (!sA[g] && !sA[h]) continue;
+#endif
+    if (!(pk >> 22)) {  // (explicit and sensor pairs: always to the filter)
+      const float4 a = sP[g], b = sP[h];
+      const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+      if (a.w < 0.f || b.w < 0.f) {
+        if (PLANE && !(a.w < 0.f && b.w < 0.f)) {  // (_plane_filter: distance along the plane's normal)
+          const float4 n = sB0[a.w < 0.f ? g : h];
+          const float sgn = a.w < 0.f ? -1.f : 1.f;  // (other minus plane)
+          const float d = sgn * (dx * n.x + dy * n.y + dz * n.z);
+          const float bound = a.w < 0.f ? b.w + (-1.f - a.w) : a.w + (-1.f - b.w);
+          if (d > bound * (1.f + 1e-4f) + 1e-4f * fabsf(d) + 1e-6f) continue;
+        }
+      } else {
+        if (SPH) {
+          const float bd = a.w + b.w + 1e-4f * (fabsf(dx) + fabsf(dy) + fabsf(dz));
+          if (dx * dx + dy * dy + dz * dz > bd * bd) continue;
+        }
+#if BOX
+        const float4 c1 = sB0[g], c2 = sB0[h], h1 = sB1[g], h2 = sB1[h];
+        if (fabsf(c1.x - c2.x) > h1.x + h2.x || fabsf(c1.y - c2.y) > h1.y + h2.y || fabsf(c1.z - c2.z) > h1.z + h2.z) continue;
+#endif
+      }
+    }
+    const int slot = atomicAdd(&sCnt[k], 1);
+    if (slot < cap) A2(int, cand_out, w, slot) = e;
   }
  }
-}
 }
 __syncthreads();
 if (tid < WPB && wid * WPB + tid < nw) A1(int, count_out, wid * WPB + tid) = sCnt[tid] <= cap ? sCnt[tid] : -1;
@@ -2270,11 +2237,10 @@ def _sapw_wpb(ngeom: int) -> int:
 
 
 @cache_kernel
-def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False, awadj: bool = False):
+def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False):
   box = bool(bp_filter & (BroadphaseFilter.AABB | BroadphaseFilter.OBB))
   src = (
     f"#define SLEEP {int(sleep)}\n#define AWAKE {int(SleepState.AWAKE)}\n#define UNR {_BP_SAPW_UNR}\n"
-    f"#define AWADJ {int(sleep and awadj and _sapw_wpb(ngeom) == 1)}\n"
     f"#define NG {ngeom}\n#define NT {_BP_SAPW_TPB}\n#define WPB {_sapw_wpb(ngeom)}\n#define SPH {int(bool(bp_filter & BroadphaseFilter.SPHERE))}\n"
     f"#define PLANE {int(bool(bp_filter & BroadphaseFilter.PLANE))}\n#define BOX {int(box)}\n"
   ) + _SAPW_SRC
@@ -2291,8 +2257,6 @@ def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False, awadj: boo
     geom_xquat: wp.array2d[wp.quat],
     geom_bodyid: wp.array[int],
     body_awake: wp.array2d[int],
-    adj: wp.array[wp.vec2i],
-    adj_adr: wp.array[int],
     cand_out: wp.array2d[int],
     count_out: wp.array[int],
   ): ...
@@ -2308,8 +2272,6 @@ def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False, awadj: boo
     geom_xquat: wp.array2d[wp.quat],
     geom_bodyid: wp.array[int],
     body_awake: wp.array2d[int],
-    adj: wp.array[wp.vec2i],
-    adj_adr: wp.array[int],
     cand_out: wp.array2d[int],
     count_out: wp.array[int],
   ):
@@ -2325,8 +2287,6 @@ def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False, awadj: boo
       geom_xquat,
       geom_bodyid,
       body_awake,
-      adj,
-      adj_adr,
       cand_out,
       count_out,
     )
@@ -2463,26 +2423,6 @@ def sap_world_supported(m: Model, d: Data) -> bool:
   )
 
 
-_BP_AWADJ = os.environ.get("MJW_BP_AWADJ", "1") == "1"  # (sleep: only the awake geoms' pairs when fewer)
-_SAPW_ADJ = {}
-
-
-def _sapw_adjacency(m: Model, packed: wp.array):
-  """Per geom its pairs (index, packed pair), both ends listed: the awake geoms' pairs (_sapw_candidates' AWADJ)."""
-  key = id(packed)
-  if key not in _SAPW_ADJ or _SAPW_ADJ[key][0] is not packed:
-    pk = packed.numpy()
-    g = np.concatenate([pk & 2047, (pk >> 11) & 2047])
-    e = np.concatenate([np.arange(pk.size), np.arange(pk.size)])
-    order = np.argsort(g, kind="stable")
-    adj = np.stack([e[order], pk[e[order]]], axis=1).astype(np.int32)
-    adr = np.zeros(m.ngeom + 1, dtype=np.int32)
-    np.cumsum(np.bincount(g, minlength=m.ngeom), out=adr[1:])
-    dev = packed.device
-    _SAPW_ADJ[key] = (packed, wp.array(adj, dtype=wp.vec2i, device=dev), wp.array(adr, dtype=int, device=dev))
-  return _SAPW_ADJ[key][1:]
-
-
 def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: bool, awake_prev_in, woke):
   cap = _sapw_cap(m)
   key = id(d.geom_xpos)
@@ -2497,10 +2437,8 @@ def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: b
     wp.launch(_sapw_pack, dim=packed.shape[0], inputs=[m.nxn_geom_pair_filtered, m.nxn_pairid_filtered], outputs=[packed])
     _SAPW_PACK[pkey] = (m.nxn_pairid_filtered, packed)
   packed = _SAPW_PACK[pkey][1]
-  sleep = bool(enable_sleep and _BP_SAPW_SLEEP)
-  adj, adj_adr = _sapw_adjacency(m, packed) if (sleep and _BP_AWADJ) else (None, None)
   wp.launch_tiled(
-    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter), sleep, bool(sleep and _BP_AWADJ)),
+    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter), bool(enable_sleep and _BP_SAPW_SLEEP)),
     dim=(d.nworld + _sapw_wpb(m.ngeom) - 1) // _sapw_wpb(m.ngeom),
     inputs=[
       packed,
@@ -2512,8 +2450,6 @@ def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: b
       d.geom_xquat,
       m.geom_bodyid,
       d.body_awake,
-      adj,
-      adj_adr,
     ],
     outputs=[cand, count],
     block_dim=_BP_SAPW_TPB,

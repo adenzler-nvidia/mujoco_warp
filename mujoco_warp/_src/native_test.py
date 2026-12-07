@@ -488,43 +488,6 @@ class NativeTest(parameterized.TestCase):
     self.assertGreater(len(out[0]), 20 * nworld)
     self.assertEqual(out[1], out[0])
 
-  def test_broadphase_awake_pairs(self):
-    """Sleep: the per-world broadphase visiting only the awake geoms' pairs finds main's contacts."""
-    from mujoco_warp._src import collision_driver  # noqa: PLC0415
-
-    kinds = ('type="sphere" size=".05"', 'type="box" size=".04 .05 .06"', 'type="capsule" size=".03 .05"')
-    bodies = "".join(
-      f'<body pos="{0.09 * (i % 10)} {0.09 * (i // 10 % 10)} {0.06 + 0.1 * (i // 100)}" euler="{7 * i} {11 * i} 0">'
-      f"<freejoint/><geom {kinds[i % 3]}/></body>"
-      for i in range(110)
-    )
-    mjm = mujoco.MjModel.from_xml_string(
-      f'<mujoco><option><flag sleep="enable"/></option><worldbody><geom type="plane" size="5 5 .1"/>{bodies}'
-      "</worldbody></mujoco>"
-    )
-    mjd = mujoco.MjData(mjm)
-    asleep = np.arange(mjm.ntree) >= mjm.ntree // 3  # (a third awake, touching each other: fewer pairs than all)
-    tree_asleep = mjd.tree_asleep.copy()
-    tree_asleep[asleep] = np.arange(mjm.ntree, dtype=np.int32)[asleep]
-    m = mjw.put_model(mjm)
-    self.assertTrue(collision_driver.sap_world_supported(m, mjw.put_data(mjm, mjd, nworld=1)))
-    out = []
-    on = collision_driver._BP_AWADJ, collision_driver._BP_AWAKE_MAIN
-    try:
-      collision_driver._BP_AWAKE_MAIN = False  # (this broadphase, not main's awake tree pairs)
-      for adj in (False, True):
-        collision_driver._BP_AWADJ = adj
-        mjd.tree_asleep[:] = tree_asleep  # (put_data wakes the trees in mjd)
-        d = mjw.put_data(mjm, mjd, nworld=2, nconmax=512, njmax=2048)
-        mjw.forward(m, d)
-        n = d.nacon.numpy()[0]
-        g, w, dist = d.contact.geom.numpy()[:n], d.contact.worldid.numpy()[:n], d.contact.dist.numpy()[:n]
-        out.append(sorted((int(a), int(b), int(c), round(float(e), 5)) for (a, b), c, e in zip(g, w, dist)))
-    finally:
-      collision_driver._BP_AWADJ, collision_driver._BP_AWAKE_MAIN = on
-    self.assertGreater(len(out[0]), 20)
-    self.assertEqual(out[1], out[0])
-
   def test_capture_first(self):
     """A step captured without an eager call first matches the eager step."""
     mjm = mujoco.MjModel.from_xml_string(_XML.format(jacobian="sparse"))
