@@ -29,6 +29,7 @@ lanes), CUDA only.
 import functools
 import os
 
+import numpy as np
 import warp as wp
 
 from mujoco_warp._src import fastpath
@@ -2692,11 +2693,57 @@ def _chol_solve_block(n: int):
   return kernel
 
 
+_BLK_NATIVE = os.environ.get("MJW_BLK_NATIVE", "1") == "1"  # (blocks past NV_MAX: solver_cn's native factor)
+_BLK_MAX = HAND_NV_MAX if _BLK_NATIVE else NV_MAX
+
+
 def chol_solve_blocks_supported(m: types.Model, d: types.Data) -> bool:
-  """Whether factor_solve_i's matrix is only dense gathered blocks of size <= NV_MAX."""
+  """Whether factor_solve_i's matrix is only dense blocks of size <= _BLK_MAX."""
   if not d.qacc.device.is_cuda or not m.M_tiles:
     return False
-  return all(t.elemid.size > 0 and t.size <= NV_MAX for t in m.M_tiles)
+  return all(t.size <= _BLK_MAX and (t.elemid.size > 0 or _BLK_NATIVE) for t in m.M_tiles)
+
+
+def _tile_elemid(m: types.Model, tile) -> wp.array:
+  """The tile's gather indices; scalar tiles (factor_solve_i's native layout) have none: built here (io.py's)."""
+  if tile.elemid.size > 0:
+    return tile.elemid
+  key = id(tile.adr)
+  if key not in _SCALAR_ELEMID or _SCALAR_ELEMID[key][0] is not tile.adr:
+    elemid = m.M_elemid.numpy() if isinstance(m.M_elemid, wp.array) else np.asarray(m.M_elemid)
+    dofs = tile.adr.numpy()[:, None] + np.arange(tile.size)[None, :]
+    gi, gj = dofs[:, :, None], dofs[:, None, :]
+    e = elemid[np.maximum(gi, gj), np.minimum(gi, gj)]
+    e = wp.array(np.where(e >= 0, e, m.nC).reshape(-1).astype(np.int32), dtype=int, device=tile.adr.device)
+    _SCALAR_ELEMID[key] = (tile.adr, e)
+  return _SCALAR_ELEMID[key][1]
+
+
+_SCALAR_ELEMID = {}  # id(tile.adr) -> (tile.adr, its gather indices)
+_BLK_SPARSE_MIN = int(os.environ.get("MJW_BLK_SPARSE_MIN", "1000"))  # (blocks this large: M's own sparse factor)
+_SPARSE_SCHED = {}  # id(tile.adr) -> (tile.adr, kernel, schedule arrays)
+
+
+def _sparse_sched(m: types.Model, tile):
+  """solver_cn.chol_block_sparse's kernel and level schedule for the tile's blocks (built once, on the host)."""
+  key = id(tile.adr)
+  if key not in _SPARSE_SCHED or _SPARSE_SCHED[key][0] is not tile.adr:
+    from mujoco_warp._src import solver_cn  # noqa: PLC0415
+
+    host = lambda a: a.numpy() if isinstance(a, wp.array) else np.asarray(a)
+    nnz, nlev, dpos, lev, fac, od, rows = solver_cn.sparse_block_schedule(
+      host(m.M_rowadr), host(m.M_rownnz), host(m.M_colind), host(tile.adr), tile.size
+    )
+    dev = tile.adr.device
+    sched = (
+      wp.array(np.array(dpos, dtype=np.int32), dtype=int, device=dev),
+      wp.array(np.array(lev, dtype=np.int32), dtype=int, device=dev),
+      wp.array(np.array(fac, dtype=np.int32), dtype=wp.vec4i, device=dev),
+      wp.array(np.array(od, dtype=np.int32), dtype=wp.vec2i, device=dev),
+      wp.array(np.array(rows or [0], dtype=np.int32), dtype=int, device=dev),
+    )
+    _SPARSE_SCHED[key] = (tile.adr, solver_cn.chol_block_sparse(tile.size, nnz, nlev), sched)
+  return _SPARSE_SCHED[key][1], _SPARSE_SCHED[key][2]
 
 
 def chol_solve_blocks(
@@ -2704,10 +2751,26 @@ def chol_solve_blocks(
 ):
   """Solves (M + timestep diag) x = y on the dense gathered blocks of M (factor_solve_i without the factor)."""
   for tile in m.M_tiles:
+    if tile.size >= _BLK_SPARSE_MIN:
+      kernel, sched = _sparse_sched(m, tile)
+      wp.launch_tiled(
+        kernel,
+        dim=(d.nworld, tile.adr.size),
+        inputs=[m.opt.timestep, M, m.M_rowadr, m.M_rownnz, tile.adr, *sched, y, diag],
+        outputs=[x],
+        block_dim=32,
+      )
+      continue
+    if tile.size > NV_MAX:
+      from mujoco_warp._src import solver_cn  # noqa: PLC0415
+
+      kernel = solver_cn.chol_block_native(tile.size)
+    else:
+      kernel = _chol_solve_block(tile.size)
     wp.launch_tiled(
-      _chol_solve_block(tile.size),
+      kernel,
       dim=(d.nworld, tile.adr.size),
-      inputs=[m.opt.timestep, M, tile.elemid, tile.adr, y, diag],
+      inputs=[m.opt.timestep, M, _tile_elemid(m, tile), tile.adr, y, diag],
       outputs=[x],
       block_dim=32,
     )

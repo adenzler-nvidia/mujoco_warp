@@ -21,6 +21,8 @@ factorization is left-looking in shared memory (few registers) instead of the br
 
 import os
 
+import numpy as np
+
 import warp as wp
 
 from mujoco_warp._src import types
@@ -4406,6 +4408,285 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
       qpos,
       idiag_in,
       madr_tri,
+    )
+
+  return kernel
+
+
+_BLK_SRC = r"""
+#define NV {NV}
+#define NTRI {NTRI}
+#define NH {NH}
+#define NT {NT}
+#define NT1 {NT1}
+#define NTB1 {NTB1}
+#define TROW {TROW}
+#define HV {HV}
+#define HS {HS}
+#define FSHFL 0
+#define FSHRINK {FSHRINK}
+#define FSEG 0
+#define TBLK 0
+#define BROLL 0
+#define BPF 0
+#define RSQ_(x) (1.f / sqrtf(x))
+#define FPAIR 0
+#define MINVAL {MINVAL}f
+#define FULL 0xffffffffu
+#define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
+#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
+#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+__shared__ __align__(16) float sL[NTRI];
+__shared__ float sy[NV];
+__shared__ __align__(16) float sbx[2 * (HS + 32)];
+const int lane = threadIdx.x & 31;
+const int start = AT1(int, block_dof, blk), nc = M_in.shape[1];
+const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
+const int* eid = &AT1(int, block_elemid, blk * NV * NV);
+#if {DBG} == 2
+for (int e = lane; e < NTRI; e += 32) sL[e] = 0.f;
+__syncwarp();
+for (int i = lane; i < NV; i += 32) sL[TRI(i, i)] = 1.f + i;
+#else
+for (int e = lane; e < NTRI; e += 32) {{
+  int i = (int)((sqrtf((float)(8 * e + 1)) - 1.f) * 0.5f);
+  while (TRI(i, 0) > e) i--;
+  while (TRI(i + 1, 0) <= e) i++;
+  int j = e - TRI(i, 0), idx = eid[i * NV + j];
+  float v = idx < nc ? AT(float, M_in, w, idx) : 0.f;
+  if (diag_in.data && i == j) v += dt * AT(float, diag_in, w, start + i);
+  sL[e] = v;
+}}
+#endif
+for (int i = lane; i < NV; i += 32) sy[i] = AT(float, y_in, w, start + i);
+__syncwarp();
+float id0 = 1.f, id1 = 1.f, x0 = 0.f, x1 = 0.f;
+#if {DBG} == 1
+x0 = sL[lane]; x1 = sL[NTRI - 1 - lane];
+#else
+{{
+{FACTOR}
+}}
+#endif
+if (lane < NH) AT(float, x_out, w, start + lane) = x0;
+if (lane < NT) AT(float, x_out, w, start + NH + lane) = x1;
+"""
+
+
+@cache_kernel
+def chol_block_native(n: int):
+  """Solves (M + timestep diag) x = y on dense blocks of size n <= 64, a warp each.
+
+  _solve_cn's factor: the tail past 32 rows a row per lane, not replicated as in solver_fused._warp_chol.
+  """
+  nh = min(n, 32)
+  nt = n - nh
+  hv = (nt + 1 + 3) // 4
+  src = _BLK_SRC.format(
+    NV=n,
+    NTRI=n * (n + 1) // 2,
+    NH=nh,
+    NT=nt,
+    NT1=max(nt, 1),
+    NTB1=max(nt * (nt + 1) // 2, 1),
+    TROW=int(nt > _TROW_MIN),
+    HV=hv,
+    HS=4 * hv,
+    MINVAL=repr(float(types.MJ_MINVAL)),
+    FSHRINK=int(_FSHRINK_IMPL),
+    DBG=int(os.environ.get("MJW_BLK_DBG", "0")),
+    FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
+  )
+
+  @wp.func_native(src)
+  def block_solve(
+    w: int,
+    blk: int,
+    opt_timestep: wp.array[float],
+    M_in: wp.array2d[float],
+    block_elemid: wp.array[int],
+    block_dof: wp.array[int],
+    y_in: wp.array2d[float],
+    diag_in: wp.array2d[float],
+    x_out: wp.array2d[float],
+  ): ...
+
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  def kernel(
+    opt_timestep: wp.array[float],
+    M_in: wp.array2d[float],
+    block_elemid: wp.array[int],
+    block_dof: wp.array[int],
+    y_in: wp.array2d[float],
+    diag_in: wp.array2d[float],
+    x_out: wp.array2d[float],
+  ):
+    w, blk, lane = wp.tid()
+    block_solve(w, blk, opt_timestep, M_in, block_elemid, block_dof, y_in, diag_in, x_out)
+
+  return kernel
+
+
+_SPBLK_SRC = r"""
+#define MINVAL {MINVAL}f
+#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
+#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+__shared__ float sA[{NNZ}];
+__shared__ float sD[{N}];
+__shared__ float sx[{N}];
+const int lane = threadIdx.x & 31;
+const int start = AT1(int, block_dof, blk), b0 = AT1(int, M_rowadr, start);
+const int nnz = AT1(int, M_rowadr, start + {N} - 1) + AT1(int, M_rownnz, start + {N} - 1) - b0;
+const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
+const int* dpos = &AT1(int, sched_dpos, blk * {N});
+const int* lev = &AT1(int, sched_lev, blk * 3 * ({L} + 1));  // (per level: rows, factor updates, off-diagonals)
+const int4* fac = &AT1(int4, sched_fac, 0);
+const int2* od = &AT1(int2, sched_od, 0);
+const int* rows = &AT1(int, sched_rows, 0);
+for (int e = lane; e < nnz; e += 32) sA[e] = AT(float, M_in, w, b0 + e);
+for (int i = lane; i < {N}; i += 32) sx[i] = AT(float, y_in, w, start + i);
+__syncwarp();
+if (diag_in.data)
+  for (int i = lane; i < {N}; i += 32) sA[dpos[i]] += dt * AT(float, diag_in, w, start + i);
+__syncwarp();
+// L' D L = A in place (MuJoCo's mj_factorI), deepest rows first: rows of one depth are never each other's ancestors
+for (int l = 0; l < {L}; l++) {{
+  for (int r = lev[l] + lane; r < lev[l + 1]; r += 32) {{
+    int k = rows[r];
+    sD[k] = 1.f / fmaxf(sA[dpos[k]], MINVAL);
+  }}
+  __syncwarp();
+  const int f0 = lev[({L} + 1) + l], f1 = lev[({L} + 1) + l + 1];
+  for (int p = f0 + lane; p < f1; p += 32) {{
+    int4 t = fac[p];  // (A[dst] -= A[k, i] A[k, j] / D[k])
+    atomicAdd(&sA[t.x], -sA[t.y] * sA[t.z] * sD[t.w]);
+  }}
+  __syncwarp();
+  const int o0 = lev[2 * ({L} + 1) + l], o1 = lev[2 * ({L} + 1) + l + 1];
+  for (int p = o0 + lane; p < o1; p += 32) {{
+    int2 t = od[p];  // (off-diagonal entry, its row k)
+    sA[t.x] *= sD[t.y & 0xffff];
+  }}
+  __syncwarp();
+}}
+// x = L^-1 D^-1 L'^-1 y: deepest rows first, then the diagonal, then the shallowest first
+for (int l = 0; l < {L}; l++) {{
+  const int o0 = lev[2 * ({L} + 1) + l], o1 = lev[2 * ({L} + 1) + l + 1];
+  for (int p = o0 + lane; p < o1; p += 32) {{
+    int2 t = od[p];
+    atomicAdd(&sx[t.y >> 16], -sA[t.x] * sx[t.y & 0xffff]);
+  }}
+  __syncwarp();
+}}
+for (int i = lane; i < {N}; i += 32) sx[i] *= sD[i];
+__syncwarp();
+for (int l = {L} - 1; l >= 0; l--) {{
+  const int o0 = lev[2 * ({L} + 1) + l], o1 = lev[2 * ({L} + 1) + l + 1];
+  for (int p = o0 + lane; p < o1; p += 32) {{
+    int2 t = od[p];
+    atomicAdd(&sx[t.y & 0xffff], -sA[t.x] * sx[t.y >> 16]);
+  }}
+  __syncwarp();
+}}
+for (int i = lane; i < {N}; i += 32) AT(float, x_out, w, start + i) = sx[i];
+"""
+
+
+def sparse_block_schedule(rowadr: np.ndarray, rownnz: np.ndarray, colind: np.ndarray, starts, n: int):
+  """Per block (n dofs at each start) the level schedule of chol_block_sparse; levels padded to the deepest block.
+
+  Returns (nnz max, levels, dpos, lev, fac, od, rows): local diagonal positions, per block and level the offsets of its
+  rows, factor updates (dst, A[k, i], A[k, j], k) and off-diagonal entries (entry, k | ancestor << 16).
+  """
+  blocks = []
+  for s in starts:
+    s = int(s)
+    b0 = int(rowadr[s])
+    depth = {k: int(rownnz[s + k]) for k in range(n)}
+    levels = sorted(set(depth.values()), reverse=True)
+    blocks.append((s, b0, depth, levels))
+  nlev = max(len(b[3]) for b in blocks)
+  nnzmax = max(int(rowadr[s + n - 1] + rownnz[s + n - 1] - b0) for s, b0, _, _ in blocks)
+  dpos, lev, fac, od, rows = [], [], [], [], []
+  for s, b0, depth, levels in blocks:
+    dpos += [int(rowadr[s + k] + rownnz[s + k] - 1 - b0) for k in range(n)]
+    lr, lf, lo = [], [], []
+    for li in range(nlev):
+      lr.append(len(rows))
+      lf.append(len(fac))
+      lo.append(len(od))
+      if li >= len(levels):
+        continue
+      for k in (k for k in range(n) if depth[k] == levels[li]):
+        rows.append(k)
+        st = int(rowadr[s + k])
+        end = st + int(rownnz[s + k]) - 1
+        for adr in range(st, end):
+          i = int(colind[adr]) - s
+          od.append((adr - b0, k | (i << 16)))
+          for t in range(adr - st + 1):  # (row i: the prefix of row k's chain through i)
+            fac.append((int(rowadr[s + i]) + t - b0, adr - b0, st + t - b0, k))
+    lev += lr + [len(rows)] + lf + [len(fac)] + lo + [len(od)]
+  return nnzmax, nlev, dpos, lev, fac or [(0, 0, 0, 0)], od or [(0, 0)], rows
+
+
+@cache_kernel
+def chol_block_sparse(n: int, nnz: int, nlev: int):
+  """Solves (M + timestep diag) x = y on blocks of n dofs, a warp each: M's own sparse L'DL (no fill-in on a tree)."""
+  src = _SPBLK_SRC.format(N=n, NNZ=max(nnz, 1), L=nlev, MINVAL=repr(float(types.MJ_MINVAL)))
+
+  @wp.func_native(src)
+  def block_solve(
+    w: int,
+    blk: int,
+    opt_timestep: wp.array[float],
+    M_in: wp.array2d[float],
+    M_rowadr: wp.array[int],
+    M_rownnz: wp.array[int],
+    block_dof: wp.array[int],
+    sched_dpos: wp.array[int],
+    sched_lev: wp.array[int],
+    sched_fac: wp.array[wp.vec4i],
+    sched_od: wp.array[wp.vec2i],
+    sched_rows: wp.array[int],
+    y_in: wp.array2d[float],
+    diag_in: wp.array2d[float],
+    x_out: wp.array2d[float],
+  ): ...
+
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  def kernel(
+    opt_timestep: wp.array[float],
+    M_in: wp.array2d[float],
+    M_rowadr: wp.array[int],
+    M_rownnz: wp.array[int],
+    block_dof: wp.array[int],
+    sched_dpos: wp.array[int],
+    sched_lev: wp.array[int],
+    sched_fac: wp.array[wp.vec4i],
+    sched_od: wp.array[wp.vec2i],
+    sched_rows: wp.array[int],
+    y_in: wp.array2d[float],
+    diag_in: wp.array2d[float],
+    x_out: wp.array2d[float],
+  ):
+    w, blk, lane = wp.tid()
+    block_solve(
+      w,
+      blk,
+      opt_timestep,
+      M_in,
+      M_rowadr,
+      M_rownnz,
+      block_dof,
+      sched_dpos,
+      sched_lev,
+      sched_fac,
+      sched_od,
+      sched_rows,
+      y_in,
+      diag_in,
+      x_out,
     )
 
   return kernel
