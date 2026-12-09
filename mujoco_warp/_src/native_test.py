@@ -452,6 +452,7 @@ class NativeTest(parameterized.TestCase):
     """Past 40 dofs (a lane per tail row, M in its sparse order) the record solve, its fallback worlds (here: an
     inactive weld activated in half of them) on solver_cb: the generic solver's trajectory."""
     from mujoco_warp._src import constraint  # noqa: PLC0415
+    from mujoco_warp._src import smooth  # noqa: PLC0415
     from mujoco_warp._src import solver  # noqa: PLC0415
     from mujoco_warp._src import solver_c  # noqa: PLC0415
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
@@ -478,8 +479,8 @@ class NativeTest(parameterized.TestCase):
     nworld = 4
     out = []
     fused = solver._FUSED
-    if not (fused and constraint._CONTACT_FUSED):
-      self.skipTest("the fused paths are off (MJW_FUSED, MJW_CONTACT_FUSED)")
+    if not (fused and constraint._CONTACT_FUSED and smooth._LEAN):  # (the record solve reads lean records)
+      self.skipTest("the fused paths are off (MJW_FUSED, MJW_CONTACT_FUSED, MJW_LEAN)")
     try:
       for on in (False, True):
         solver._FUSED = on
