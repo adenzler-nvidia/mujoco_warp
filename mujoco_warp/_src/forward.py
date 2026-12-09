@@ -3076,7 +3076,7 @@ def implicitfast_supported(m: Model, d: Data) -> bool:
     not fastpath.generic_only(m)
     and m.opt.integrator == IntegratorType.IMPLICITFAST
     and d.qvel.device.is_cuda
-    and m.nv <= solver_fused.NV_MAX
+    and m.nv <= (_IMPL_NV if _IMPL_NATIVE else solver_fused.NV_MAX)
     and not (m.ntendon and not (m.opt.disableflags & DisableBit.DAMPER))
     and not m.has_fluid
     and m.nhistory == 0
@@ -3087,6 +3087,7 @@ def implicitfast_supported(m: Model, d: Data) -> bool:
 
 
 _IMPL_NATIVE = __import__("os").environ.get("MJW_IMPL_NATIVE", "1") == "1"  # experiment: solver_cn's native kernel
+_IMPL_NV = 64  # (the native kernel: solver_cn's factor, tail rows a lane each; the Warp kernel: solver_fused.NV_MAX)
 _IMPL_ABL = set(__import__("os").environ.get("MJW_IMPL_ABL", "").split(","))  # experiment: parts compiled out
 
 
@@ -3207,14 +3208,14 @@ def _implicitfast_fused_launch(m: Model, d: Data):
   damper = not (m.opt.disableflags & DisableBit.DAMPER)
   vel = getattr(d, "_kin_velderiv", None)  # (from the native kinematics kernel of this step)
   d._kin_velderiv = None
-  native_idiag = _IMPL_NATIVE and m.nv <= 40 and getattr(d, "_kin_idiag", None) is not None  # (needs no vel)
+  native_idiag = _IMPL_NATIVE and m.nv <= _IMPL_NV and getattr(d, "_kin_idiag", None) is not None  # (needs no vel)
   if actuation and vel is None and not native_idiag:
     vel = derivative.actuator_vel_deriv(m, d)
   kernel = _implicitfast_fused(m.nv, actuation, damper)
   tail = getattr(d, "_cn_tail", None)  # (qvel_next, qpos_next, fallback, any_fallback) of the solve's tail
   d._cn_tail = None
   extra = []
-  if _IMPL_NATIVE and m.nv <= 40:
+  if _IMPL_NATIVE and m.nv <= _IMPL_NV:
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
     idiag = getattr(d, "_kin_idiag", None)  # (this step's native kinematics: implicitfast's diagonal)
@@ -3256,7 +3257,7 @@ def _implicitfast_fused_launch(m: Model, d: Data):
     d.qvel,
     d.qpos,
   ] + extra
-  if _IMPL_NATIVE and m.nv <= 40 and solver_cn._BAKE_IMPL:  # (array layouts as compile-time constants)
+  if _IMPL_NATIVE and m.nv <= _IMPL_NV and solver_cn._BAKE_IMPL:  # (array layouts as compile-time constants)
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
     kernel = solver_cn._implicitfast_native(

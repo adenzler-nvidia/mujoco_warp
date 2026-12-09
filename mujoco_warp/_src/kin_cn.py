@@ -35,9 +35,17 @@ _KIN_FRC = os.environ.get("MJW_KIN_FRC", "1") == "1"
 _KIN_SKIP = int(os.environ.get("MJW_KIN_SKIP", "117"))
 
 
-def skip64_ok() -> bool:
-  """SKIP bit 64 needs implicitfast's diagonal from here and the native implicitfast (no moments, no vel_deriv)."""
-  return os.environ.get("MJW_IDIAG", "1") == "1" and os.environ.get("MJW_IMPL_NATIVE", "1") == "1"
+def skip64_ok(m: types.Model | None = None, d: types.Data | None = None) -> bool:
+  """SKIP bit 64 needs implicitfast's diagonal from here and the native implicitfast (no moments, no vel_deriv).
+
+  With a model: also that its step takes the native implicitfast (or another integrator).
+  """
+  ok = os.environ.get("MJW_IDIAG", "1") == "1" and os.environ.get("MJW_IMPL_NATIVE", "1") == "1"
+  if ok and m is not None and m.opt.integrator != types.IntegratorType.EULER:
+    from mujoco_warp._src import forward  # noqa: PLC0415
+
+    ok = m.opt.integrator == types.IntegratorType.IMPLICITFAST and forward.implicitfast_fused_supported(m, d)
+  return ok
 
 
 _KIN_ROWS = os.environ.get("MJW_KIN_ROWS", "1") == "1"  # experiment: friction / limit rows here (rows_supported)
@@ -1747,6 +1755,7 @@ def _kinematics_native(
   ftf: bool = False,
   layout: tuple = (),
   sites: bool = True,
+  skip64: bool = True,
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
   njnt1 = max(njnt, 1)
@@ -1785,7 +1794,7 @@ def _kinematics_native(
     "VEL": int(vel and with_com),
     "GRAV": int(grav),
     "VWRITE": int(vwrite),
-    "SKIP": (_KIN_SKIP & ~(0 if skip64_ok() else 64)) if lean else 0,
+    "SKIP": (_KIN_SKIP & ~(0 if skip64 and skip64_ok() else 64)) if lean else 0,
     "KPAD": int(os.environ.get("MJW_KIN_PAD", "0")),
     "FLATW": int(os.environ.get("MJW_KIN_FLATW", "1") == "1"),
     "GEOMMODE": geom_mode,
@@ -2351,6 +2360,6 @@ def ftf_of(m, d, frc: bool, vel: bool) -> bool:
     and m.nbody <= 32
     and not sensors
     and bool(_KIN_SKIP & 64)
-    and skip64_ok()
+    and skip64_ok(m, d)
     and getattr(d, "_kin_geom_mode", 0) != 1
   )

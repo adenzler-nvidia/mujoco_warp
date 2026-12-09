@@ -1346,10 +1346,13 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
       kin_cn.ftf_of(m, d, frc, vel) and lean,
     )
     d._kin_ftf = kin_fac[-1]
-    kernel = kin_cn._kinematics_native(*kin_fac, (), sites)
+    skip64 = kin_cn.skip64_ok(m, d)  # (bit 64 only if this step's implicitfast reads none of its outputs)
+    kernel = kin_cn._kinematics_native(*kin_fac, (), sites, skip64)
   d._kin_vel_done = vel
   d._kin_frc = frc
-  d._kin_velderiv = _velderiv_buffer(m, d) if (frc and not (lean and kin_cn._KIN_SKIP & 64 and kin_cn.skip64_ok())) else None
+  d._kin_velderiv = (
+    _velderiv_buffer(m, d) if (frc and not (lean and kin_cn._KIN_SKIP & 64 and kin_cn.skip64_ok(m, d))) else None
+  )
   d._kin_idiag = _idiag_buffer(m, d) if frc else None
   native = kin_cn.native_ok(m) and _M_ELEM
   extra = [
@@ -1503,7 +1506,7 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     *extra,
   ]
   if native and kin_cn._BAKE:  # (array layouts as compile-time constants: kin_cn.layout_of)
-    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites)
+    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites, skip64)
   wp.launch_tiled(
     kernel,
     dim=(kin_cn.persist_grid(d) or d.nworld) if native else d.nworld,

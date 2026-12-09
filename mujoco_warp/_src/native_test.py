@@ -409,6 +409,44 @@ class NativeTest(parameterized.TestCase):
       solver_ce._ON = on
     np.testing.assert_allclose(out[1], out[0], atol=1e-4)
 
+  def test_implicitfast_past_warp_rows(self):
+    """implicitfast's native kernel past 40 dofs (tail rows a lane each): the generic integrator's trajectory."""
+    from mujoco_warp._src import forward  # noqa: PLC0415
+
+    n = 42  # (a free body and 42 hinges: 48 dofs)
+    chain = (
+      "".join(
+        f'<body pos="0 0 -.05"><joint name="j{i}" axis="{"1 0 0" if i % 2 else "0 1 0"}" damping=".05" range="-.3 .3"/>'
+        '<geom type="capsule" size=".01 .02" mass=".05"/>'
+        for i in range(n)
+      )
+      + "</body>" * n
+    )
+    acts = "".join(f'<position joint="j{i}" kp="2" kv=".1"/>' for i in range(0, n, 3))
+    mjm = mujoco.MjModel.from_xml_string(
+      '<mujoco><option integrator="implicitfast" timestep=".004"/><worldbody><geom type="plane" size="5 5 .1"/>'
+      f'<body pos="0 0 2.3"><freejoint/><geom type="box" size=".1 .1 .1"/>{chain}</body></worldbody>'
+      f"<actuator>{acts}</actuator></mujoco>"
+    )
+    self.assertEqual(mjm.nv, 48)
+    mjd = mujoco.MjData(mjm)
+    mjd.ctrl[:] = np.linspace(-0.2, 0.2, mjm.nu)
+    mjd.qvel[6:] = np.sin(np.arange(n))
+    out = []
+    on = forward._IMPL_FUSED
+    try:
+      for fused in (False, True):
+        forward._IMPL_FUSED = fused
+        m = mjw.put_model(mjm)
+        d = mjw.put_data(mjm, mjd, nworld=2, nconmax=32, njmax=128)
+        self.assertEqual(forward.implicitfast_fused_supported(m, d), fused)
+        for _ in range(20):
+          mjw.step(m, d)
+        out.append(d.qvel.numpy().copy())
+    finally:
+      forward._IMPL_FUSED = on
+    np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
+
   @parameterized.parameters(("pyramidal", 8), ("elliptic", 8), ("pyramidal", 4))
   def test_blown_up_world_stops(self, cone, nbox):
     """A world whose state blew up (non-finite line search) stops at once instead of iterating to the limit."""
