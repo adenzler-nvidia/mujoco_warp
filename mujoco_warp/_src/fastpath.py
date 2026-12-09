@@ -22,7 +22,8 @@ def generic_only(m: types.Model) -> bool:
   """Whether the model uses a feature the fused forward paths don't implement."""
   cb = m.callback
   return bool(
-    m.opt.disableactuator
+    m.nv == 0  # (no dofs: the native kernels' arrays would be empty)
+    or m.opt.disableactuator
     or m.nhistory > 0
     or cb.control
     or cb.act_dyn
