@@ -1385,6 +1385,8 @@ def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp
   # (per Data: the collision context is made anew each step)
   key = id(d.contact.dist)  # (not d.ncollision: the sleep path collides a copy of Data with its own)
   buf = _SORT_BUF.get(key)
+  if (buf is None or buf[0] is not d.contact.dist) and getattr(ctx, "_sort_buf", None) is not None:
+    buf = ctx._sort_buf  # (this step's earlier pass allocated it in the capture: a conditional pass cannot)
   if buf is None or buf[0] is not d.contact.dist:
     dev = d.ncollision.device
     # (an optimization, so not when memory is tight: the rest of the first step still allocates)
@@ -1401,6 +1403,8 @@ def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp
     )
     if not wp.get_device(dev).is_capturing:
       _SORT_BUF[key] = buf
+    else:
+      ctx._sort_buf = buf
   if buf[1] is None:
     return None
   _, count, offset, order, block_sum, block_offset = buf

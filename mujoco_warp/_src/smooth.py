@@ -7996,7 +7996,7 @@ def tendon(m: Model, d: Data):
       ],
     )
 
-  d._wrap_pending = wrap_geom_xpos if (spatial_site or spatial_geom) and wrap_unread else None
+  d._wrap_pending = bool((spatial_site or spatial_geom) and wrap_unread)  # (its buffer: _WRAP_BUF)
   if (spatial_site or spatial_geom) and not wrap_unread:
     _tendon_wrap(m, d, wrap_geom_xpos)
 
@@ -8006,10 +8006,9 @@ _WRAP_BUF = {}
 
 def wrap_pending(m: Model, d: Data):
   """The wrap path a lean forward left out, for its readers outside the step (rne_postconstraint, get_data_into)."""
-  buf = getattr(d, "_wrap_pending", None)
-  if buf is not None:
-    d._wrap_pending = None
-    _tendon_wrap(m, d, buf)
+  if getattr(d, "_wrap_pending", False):
+    d._wrap_pending = False
+    _tendon_wrap(m, d, _WRAP_BUF[id(d.qpos)][1])
 
 
 def _tendon_wrap(m: Model, d: Data, wrap_geom_xpos: wp.array):
