@@ -25,6 +25,7 @@ import os
 import numpy as np
 import warp as wp
 
+from mujoco_warp._src import fastpath
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import taped
@@ -1352,6 +1353,8 @@ if (tid == 0) A1(int, solver_niter_out, w) = niter;
 
 def supported(m: types.Model, d: types.Data, min_nv: int = _MIN_NV, dense: bool = False) -> bool:
   """dense: also dense pyramidal models (its rows take dense Jacobians; the generic solver is faster there)."""
+  if fastpath.generic_only(m):
+    return False
   return (
     _ON
     # (smaller elliptic models stay with the generic solver: upstream's sharpa_wave (34 dofs) 1.26M -> 1.00M steps/s

@@ -23,6 +23,7 @@ import os
 
 import warp as wp
 
+from mujoco_warp._src import fastpath
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
@@ -49,6 +50,8 @@ _HOIST = (
 
 def np_lean(m: types.Model, d: types.Data) -> bool:
   """Lean: the narrowphase skips contact friction / solref / solimp / addresses; this step's native rows need none."""
+  if fastpath.generic_only(m) or not fastpath.default_mixing(m):
+    return False
   from mujoco_warp._src import constraint  # noqa: PLC0415
   from mujoco_warp._src import smooth  # noqa: PLC0415
 

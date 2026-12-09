@@ -31,6 +31,7 @@ import os
 
 import warp as wp
 
+from mujoco_warp._src import fastpath
 from mujoco_warp._src import math as smath
 from mujoco_warp._src import smooth
 from mujoco_warp._src import types
@@ -2032,6 +2033,8 @@ def _solve_fused(
 
 
 def supported(m: types.Model, d: types.Data) -> bool:
+  if fastpath.generic_only(m):
+    return False
   return (
     d.qacc.device.is_cuda
     and not warp_util.taped()

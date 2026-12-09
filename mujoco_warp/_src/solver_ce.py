@@ -24,6 +24,7 @@ import os
 
 import warp as wp
 
+from mujoco_warp._src import fastpath
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import taped
@@ -491,6 +492,8 @@ def _fallback_solver(m: types.Model, d: types.Data):
 
 
 def supported(m: types.Model, d: types.Data) -> bool:
+  if fastpath.generic_only(m):
+    return False
   from mujoco_warp._src import constraint  # noqa: PLC0415
   from mujoco_warp._src import solver  # noqa: PLC0415
 

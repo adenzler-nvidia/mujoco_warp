@@ -21,6 +21,7 @@ import warp as wp
 from mujoco_warp._src import collision_driver
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
+from mujoco_warp._src import fastpath
 from mujoco_warp._src import history
 from mujoco_warp._src import ipc
 from mujoco_warp._src import island
@@ -308,130 +309,141 @@ def _slew_limit(
   return u_eff, (u_eff - u_prev) / dt
 
 
-@wp.kernel
-def _next_activation(
-  # Model:
-  opt_timestep: wp.array[float],
-  jnt_type: wp.array[int],
-  actuator_trntype: wp.array[int],
-  actuator_dyntype: wp.array[int],
-  actuator_gaintype: wp.array[int],
-  actuator_biastype: wp.array[int],
-  actuator_actadr: wp.array[int],
-  actuator_actnum: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  actuator_dynprm: wp.array2d[vec10],
-  actuator_gainprm: wp.array2d[vec10],
-  actuator_biasprm: wp.array2d[vec10],
-  actuator_actlimited: wp.array[bool],
-  actuator_actrange: wp.array2d[wp.vec2],
-  actuator_gear: wp.array2d[wp.spatial_vector],
-  # Data in:
-  act_in: wp.array2d[float],
-  act_dot_in: wp.array2d[float],
-  actuator_length_in: wp.array2d[float],
-  actuator_velocity_in: wp.array2d[float],
-  # In:
-  act_dot_scale: float,
-  limit: bool,
-  # Data out:
-  act_out: wp.array2d[float],
-):
-  worldid, uid = wp.tid()
-  opt_timestep_id = worldid % opt_timestep.shape[0]
-  actuator_dynprm_id = worldid % actuator_dynprm.shape[0]
-  actuator_actrange_id = worldid % actuator_actrange.shape[0]
-  actuator_gainprm_id = worldid % actuator_gainprm.shape[0]
-  actuator_biasprm_id = worldid % actuator_biasprm.shape[0]
+@cache_kernel
+def _next_activation(disable_actuator: bool = False):
+  @wp.kernel(module="unique", module_options={"enable_backward": False})
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    opt_disableactuator: int,
+    jnt_type: wp.array[int],
+    actuator_trntype: wp.array[int],
+    actuator_dyntype: wp.array[int],
+    actuator_gaintype: wp.array[int],
+    actuator_biastype: wp.array[int],
+    actuator_actadr: wp.array[int],
+    actuator_actnum: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_dynprm: wp.array2d[vec10],
+    actuator_gainprm: wp.array2d[vec10],
+    actuator_biasprm: wp.array2d[vec10],
+    actuator_actlimited: wp.array[bool],
+    actuator_actrange: wp.array2d[wp.vec2],
+    actuator_group: wp.array[int],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    # Data in:
+    act_in: wp.array2d[float],
+    act_dot_in: wp.array2d[float],
+    actuator_length_in: wp.array2d[float],
+    actuator_velocity_in: wp.array2d[float],
+    # In:
+    act_dot_scale: float,
+    limit: bool,
+    # Data out:
+    act_out: wp.array2d[float],
+  ):
+    worldid, uid = wp.tid()
+    opt_timestep_id = worldid % opt_timestep.shape[0]
+    actuator_dynprm_id = worldid % actuator_dynprm.shape[0]
+    actuator_actrange_id = worldid % actuator_actrange.shape[0]
+    actuator_gainprm_id = worldid % actuator_gainprm.shape[0]
+    actuator_biasprm_id = worldid % actuator_biasprm.shape[0]
 
-  actadr = actuator_actadr[uid]
-  actnum = actuator_actnum[uid]
-  dyntype = actuator_dyntype[uid]
+    actadr = actuator_actadr[uid]
+    actnum = actuator_actnum[uid]
+    dyntype = actuator_dyntype[uid]
 
-  if not limit and dyntype != DynType.USER:
-    # rk4 stage: explicit euler with the stage-scaled timestep, as in mj_RungeKutta; the exact
-    # integration of filterexact and dcmotor states only applies to the final advance
-    h = act_dot_scale * opt_timestep[opt_timestep_id]
-    for j in range(actadr, actadr + actnum):
-      act_out[worldid, j] = act_in[worldid, j] + act_dot_in[worldid, j] * h
-    return
+    act_dot_mask = 1.0
+    if wp.static(disable_actuator):
+      if util_misc.actuator_disabled(opt_disableactuator, actuator_group[uid]):
+        act_dot_mask = 0.0
 
-  if dyntype == DynType.DCMOTOR:
-    dynprm = actuator_dynprm[actuator_dynprm_id, uid]
-    gainprm = actuator_gainprm[actuator_gainprm_id, uid]
-    biasprm = actuator_biasprm[actuator_biasprm_id, uid]
-    slots = util_misc.dcmotor_slots(dynprm, gainprm)
+    if not limit and dyntype != DynType.USER:
+      # rk4 stage: explicit euler with the stage-scaled timestep, as in mj_RungeKutta; the exact
+      # integration of filterexact and dcmotor states only applies to the final advance
+      h = act_dot_scale * opt_timestep[opt_timestep_id]
+      for j in range(actadr, actadr + actnum):
+        act_out[worldid, j] = act_in[worldid, j] + act_dot_mask * act_dot_in[worldid, j] * h
+      return
 
-    for j in range(actadr, actadr + actnum):
-      offset = j - actadr
-      act = act_in[worldid, j]
-      act_dot = act_dot_in[worldid, j]
+    if dyntype == DynType.DCMOTOR:
+      dynprm = actuator_dynprm[actuator_dynprm_id, uid]
+      gainprm = actuator_gainprm[actuator_gainprm_id, uid]
+      biasprm = actuator_biasprm[actuator_biasprm_id, uid]
+      slots = util_misc.dcmotor_slots(dynprm, gainprm)
 
-      if offset == slots[4]:  # current
-        R = gainprm[0]
-        te = wp.max(MJ_MINVAL, dynprm[0])
-        act = act + act_dot * te * (1.0 - wp.exp(-opt_timestep[opt_timestep_id] / te))
-      elif offset == slots[3]:  # bristle
-        F_C = biasprm[3]
-        F_S = biasprm[4]
-        v_S = biasprm[5]
-        sigma0 = dynprm[5]
-        velocity = actuator_velocity_in[worldid, uid]
-        g = util_misc.lugre_stribeck(velocity, F_C, F_S, v_S)
+      for j in range(actadr, actadr + actnum):
+        offset = j - actadr
+        act = act_in[worldid, j]
+        act_dot = act_dot_mask * act_dot_in[worldid, j]
 
-        a = -sigma0 * wp.abs(velocity) / wp.max(MJ_MINVAL, g)
-        h = opt_timestep[opt_timestep_id]
-        exp_ah = wp.exp(a * h)
-        int_h = h
-        if wp.abs(a) > MJ_MINVAL:
-          int_h = (exp_ah - 1.0) / a
-        act = exp_ah * act + int_h * velocity
-      elif offset == slots[1]:  # integral
-        act = act + act_dot * opt_timestep[opt_timestep_id]
-        Imax = dynprm[8]
-        if Imax > 0.0:
-          act = wp.clamp(act, -Imax, Imax)
-      else:  # temperature and slew
-        act = act + act_dot * opt_timestep[opt_timestep_id]
+        if offset == slots[4]:  # current
+          R = gainprm[0]
+          te = wp.max(MJ_MINVAL, dynprm[0])
+          act = act + act_dot * te * (1.0 - wp.exp(-opt_timestep[opt_timestep_id] / te))
+        elif offset == slots[3]:  # bristle
+          F_C = biasprm[3]
+          F_S = biasprm[4]
+          v_S = biasprm[5]
+          sigma0 = dynprm[5]
+          velocity = actuator_velocity_in[worldid, uid]
+          g = util_misc.lugre_stribeck(velocity, F_C, F_S, v_S)
 
-      act_out[worldid, j] = act
-  else:
-    for j in range(actadr, actadr + actnum):
-      act = next_act(
-        opt_timestep[opt_timestep_id],
-        dyntype,
-        actuator_dynprm[actuator_dynprm_id, uid],
-        actuator_actrange[actuator_actrange_id, uid],
-        act_in[worldid, j],
-        act_dot_in[worldid, j],
-        act_dot_scale,
-        limit and actuator_actlimited[uid],
-      )
-      if limit and (dyntype == DynType.INTEGRATOR or dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT):
-        gaintype = actuator_gaintype[uid]
-        biastype = actuator_biastype[uid]
-        gainprm = actuator_gainprm[actuator_gainprm_id, uid]
-        biasprm = actuator_biasprm[actuator_biasprm_id, uid]
-        trntype = actuator_trntype[uid]
-        trnid = actuator_trnid[uid]
-        gear = actuator_gear[worldid % actuator_gear.shape[0], uid]
-        period = _wrap_period(
-          jnt_type,
-          trntype,
+          a = -sigma0 * wp.abs(velocity) / wp.max(MJ_MINVAL, g)
+          h = opt_timestep[opt_timestep_id]
+          exp_ah = wp.exp(a * h)
+          int_h = h
+          if wp.abs(a) > MJ_MINVAL:
+            int_h = (exp_ah - 1.0) / a
+          act = exp_ah * act + int_h * velocity
+        elif offset == slots[1]:  # integral
+          act = act + act_dot * opt_timestep[opt_timestep_id]
+          Imax = dynprm[8]
+          if Imax > 0.0:
+            act = wp.clamp(act, -Imax, Imax)
+        else:  # temperature and slew
+          act = act + act_dot * opt_timestep[opt_timestep_id]
+
+        act_out[worldid, j] = act
+    else:
+      for j in range(actadr, actadr + actnum):
+        act = next_act(
+          opt_timestep[opt_timestep_id],
           dyntype,
-          gaintype,
-          biastype,
-          trnid,
-          gainprm,
-          biasprm,
-          gear,
+          actuator_dynprm[actuator_dynprm_id, uid],
+          actuator_actrange[actuator_actrange_id, uid],
+          act_in[worldid, j],
+          act_dot_mask * act_dot_in[worldid, j],
+          act_dot_scale,
+          limit and actuator_actlimited[uid],
         )
-        if period > 0.0:
-          length = actuator_length_in[worldid, uid]
-          err = act - length
-          act -= period * wp.round(err / period)
+        if limit and (dyntype == DynType.INTEGRATOR or dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT):
+          gaintype = actuator_gaintype[uid]
+          biastype = actuator_biastype[uid]
+          gainprm = actuator_gainprm[actuator_gainprm_id, uid]
+          biasprm = actuator_biasprm[actuator_biasprm_id, uid]
+          trntype = actuator_trntype[uid]
+          trnid = actuator_trnid[uid]
+          gear = actuator_gear[worldid % actuator_gear.shape[0], uid]
+          period = _wrap_period(
+            jnt_type,
+            trntype,
+            dyntype,
+            gaintype,
+            biastype,
+            trnid,
+            gainprm,
+            biasprm,
+            gear,
+          )
+          if period > 0.0:
+            length = actuator_length_in[worldid, uid]
+            err = act - length
+            act -= period * wp.round(err / period)
 
-      act_out[worldid, j] = act
+        act_out[worldid, j] = act
+
+  return kernel
 
 
 @wp.kernel
@@ -802,7 +814,7 @@ def _next_plastic_tendon(enable_sleep: bool = False):
     tendon_springyield: wp.array2d[float],
     wrap_type: wp.array[int],
     wrap_objid: wp.array[int],
-    wrap_prm: wp.array[float],
+    wrap_prm: wp.array2d[float],
     # Data in:
     ntree_awake_in: wp.array[int],
     qpos_in: wp.array2d[float],
@@ -837,7 +849,7 @@ def _next_plastic_tendon(enable_sleep: bool = False):
     if wrap_type[adr] == WrapType.JOINT:
       num = tendon_num[tenid]
       for j in range(num):
-        L_next += wrap_prm[adr + j] * qpos_in[worldid, jnt_qposadr[wrap_objid[adr + j]]]
+        L_next += wrap_prm[worldid % wrap_prm.shape[0], adr + j] * qpos_in[worldid, jnt_qposadr[wrap_objid[adr + j]]]
     else:
       rownnz = ten_J_rownnz[tenid]
       rowadr = ten_J_rowadr[tenid]
@@ -1131,10 +1143,6 @@ def _next_plastic_flex_bend(enable_sleep: bool = False):
       return
 
     eid = edgeid - flex_edgeadr[f]
-    bbase = bending_adr_base + 17 * eid
-    b23 = flex_bending[bbase + 11]
-    if b23 <= MJ_MINVAL:
-      return
 
     edge = flex_edge[edgeid]
     vbase = flex_vertadr[f]
@@ -1160,35 +1168,31 @@ def _next_plastic_flex_bend(enable_sleep: bool = False):
       )
       vpos[j] = flexvert_xpos_in[worldid, v[j]] + timestep * vel
 
+    ok, theta, _grad = passive.dihedral_angle_grad(vpos[0], vpos[1], vpos[2], vpos[3])
+    if not ok:
+      return
+
     ed0 = vpos[1] - vpos[0]
     ed1 = vpos[2] - vpos[0]
     ed2 = vpos[3] - vpos[0]
-    frc2 = wp.cross(ed2, ed0)
-    frc3 = wp.cross(ed0, ed1)
-
-    two_a1 = wp.length(frc3)
-    two_a2 = wp.length(frc2)
+    n1 = wp.cross(ed0, ed1)
+    n2 = wp.cross(ed2, ed0)
     l0 = flexedge_length0[edgeid]
-    denom = two_a1 * two_a2
-    if denom <= MJ_MINVAL or l0 <= MJ_MINVAL:
+    if l0 <= MJ_MINVAL:
       return
 
     yield_ = wp.max(0.0, flex_yield[f][1])
     kappa_yield = 2.0 * yield_ / thickness
-    omega = wp.dot(ed2, frc3)
-    theta = wp.atan2(omega * l0, wp.dot(frc2, frc3))
-    theta_yield = 0.5 * (two_a1 + two_a2) / l0 * kappa_yield
+    theta_yield = 0.5 * (wp.length(n1) + wp.length(n2)) / l0 * kappa_yield
 
     stretch_pnum = 3 * flex_elemnum[f] if (mode & 2) != 0 else 0
     padr = padr_base + stretch_pnum + eid
-    b16_0 = flex_bending[bbase + 16]
     b_p = plastic_in[worldid, padr]
-    theta_p = wp.atan2(-(b16_0 + b_p) * l0, b23)
-    theta_el = theta - theta_p
-    if theta_el > theta_yield or theta_el < -theta_yield:
-      theta_p = theta - theta_yield if theta_el > theta_yield else theta + theta_yield
-      theta_p = wp.clamp(theta_p, -1.3, 1.3)
-      plastic_out[worldid, padr] = -(b23 / l0) * wp.tan(theta_p) - b16_0
+    theta_el = passive.wrap_angle(theta - (flex_bending[bending_adr_base + eid] + b_p))
+    if theta_el > theta_yield:
+      plastic_out[worldid, padr] = passive.wrap_angle(b_p + theta_el - theta_yield)
+    elif theta_el < -theta_yield:
+      plastic_out[worldid, padr] = passive.wrap_angle(b_p + theta_el + theta_yield)
 
   return kernel
 
@@ -1438,10 +1442,11 @@ def _advance_activation(m: Model, d: Data, act_dot: Optional[wp.array] = None):
   if m.na == 0:
     return
   wp.launch(
-    _next_activation,
+    _next_activation(bool(m.opt.disableactuator)),
     dim=(d.nworld, m.nactuator),
     inputs=[
       m.opt.timestep,
+      m.opt.disableactuator,
       m.jnt_type,
       m.actuator_trntype,
       m.actuator_dyntype,
@@ -1455,6 +1460,7 @@ def _advance_activation(m: Model, d: Data, act_dot: Optional[wp.array] = None):
       m.actuator_biasprm,
       m.actuator_actlimited,
       m.actuator_actrange,
+      m.actuator_group,
       m.actuator_gear,
       d.act,
       d.act_dot if act_dot is None else act_dot,
@@ -2052,10 +2058,11 @@ def _rk_perturb_state(
   # activation
   if m.na and act_t0 is not None:
     wp.launch(
-      _next_activation,
+      _next_activation(False),
       dim=(d.nworld, m.nactuator),
       inputs=[
         m.opt.timestep,
+        m.opt.disableactuator,
         m.jnt_type,
         m.actuator_trntype,
         m.actuator_dyntype,
@@ -2069,6 +2076,7 @@ def _rk_perturb_state(
         m.actuator_biasprm,
         m.actuator_actlimited,
         m.actuator_actrange,
+        m.actuator_group,
         m.actuator_gear,
         act_t0,
         d.act_dot,
@@ -2948,12 +2956,16 @@ def launch_discrete_free_gyro(
   qacc: wp.array2d[float],
   is_inverse: bool,
   skip: Optional[wp.array] = None,
+  efm_con: Optional[tuple] = None,
 ):
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
   has_fluid = m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
   if passive.flex_passive_contact(m) and m.body_freeadr.size > 0:
-    efm_con_dof, _, efm_con_scale, _, efm_con_nnz = passive.build_efm_contact(m, d)
+    if efm_con is not None:
+      efm_con_dof, _, efm_con_scale, _, efm_con_nnz = efm_con[:5]
+    else:
+      efm_con_dof, _, efm_con_scale, _, efm_con_nnz = passive.build_efm_contact(m, d)
   else:
     efm_con_dof = wp.empty((0, 0), dtype=int, device=d.qacc.device)
     efm_con_scale = wp.empty(0, dtype=float, device=d.qacc.device)
@@ -3061,7 +3073,8 @@ def implicitfast_fused_supported(m: Model, d: Data) -> bool:
 def implicitfast_supported(m: Model, d: Data) -> bool:
   """Whether implicitfast fits one warp per world (the fused kernel or the fused solver's tail)."""
   return (
-    m.opt.integrator == IntegratorType.IMPLICITFAST
+    not fastpath.generic_only(m)
+    and m.opt.integrator == IntegratorType.IMPLICITFAST
     and d.qvel.device.is_cuda
     and m.nv <= solver_fused.NV_MAX
     and not (m.ntendon and not (m.opt.disableflags & DisableBit.DAMPER))
@@ -3400,23 +3413,28 @@ def fwd_position(m: Model, d: Data, factorize: bool = True, skip_transmission: b
   if m.opt.run_collision_detection and not split:
     if sleep_enabled:
       ctx = collision_driver.prepare_collision_context(m, d)
-      collision_driver.collision(m, d, ctx=ctx, sort_contacts=False, update_awake_treepairs=False)
+      # Contact callbacks may change geometry between passes; only the internal
+      # callback-free path guarantees identical SAP projections.
+      sap_reuse = m.callback.contactfilter is None and m.opt.broadphase != BroadphaseType.NXN
+      collision_driver.collision(m, d, ctx=ctx, sort_contacts=False, update_awake_treepairs=False, sap_reuse=sap_reuse)
 
       ctx.woke.zero_()
       sleep.wake_collision(m, d, woke=ctx.woke)
 
-      if m.opt.graph_conditional and m.opt.broadphase == BroadphaseType.NXN:
+      if m.opt.graph_conditional and (m.opt.broadphase == BroadphaseType.NXN or sap_reuse):
 
         def finish_wake():
           wp.copy(ctx.awake_prev, d.body_awake)
           sleep.update_sleep(m, d)
-          collision_driver.collision(m, d, ctx=ctx, awake_prev=ctx.awake_prev, sort_contacts=False)
+          collision_driver.collision(m, d, ctx=ctx, awake_prev=ctx.awake_prev, sort_contacts=False, sap_reuse=sap_reuse)
 
         wp.capture_if(ctx.woke, on_true=finish_wake)
       else:
         collision_driver.copy_body_awake_if_woke(m, d, ctx.woke, ctx.awake_prev)
         sleep.update_sleep(m, d, woke=ctx.woke)
-        collision_driver.collision(m, d, ctx=ctx, awake_prev=ctx.awake_prev, woke=ctx.woke, sort_contacts=False)
+        collision_driver.collision(
+          m, d, ctx=ctx, awake_prev=ctx.awake_prev, woke=ctx.woke, sort_contacts=False, sap_reuse=sap_reuse
+        )
 
       # Sort once after both passes. The second pass only appends contacts, and sorting allocates
       # scratch buffers, which CUDA conditional bodies do not support.
@@ -3556,7 +3574,8 @@ def pre_fused_supported(m: Model, d: Data) -> bool:
   # one warp per world pays only when all worlds fit one wave (about 20 per SM at <= 96 registers):
   # beyond that the separate per-element kernels hide latency better
   return (
-    _PRE_FUSED
+    not fastpath.generic_only(m)
+    and _PRE_FUSED
     and d.qvel.device.is_cuda
     and d.nworld <= 20 * d.qvel.device.sm_count
     and m.nactuator > 0
@@ -4499,7 +4518,8 @@ def merged_supported(m: Model, d: Data) -> bool:
   """The per-element merged kernels in _forward (larger world counts, where pre_fused does not run)."""
   dis = m.opt.disableflags
   return (
-    _MERGED
+    not fastpath.generic_only(m)
+    and _MERGED
     and d.qvel.device.is_cuda
     and m.nactuator > 0
     and not (dis & DisableBit.ACTUATION)
@@ -4535,7 +4555,13 @@ def _qfrc_actuator_scatter(m: Model, d: Data):
 
 
 @event_scope
-def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip_com_vel: bool = False):
+def fwd_velocity(
+  m: Model,
+  d: Data,
+  cfrc_int_in: Optional[wp.array] = None,
+  skip_com_vel: bool = False,
+  efm_con: Optional[tuple] = None,
+):
   """Velocity-dependent computations.
 
   ``skip_com_vel`` reuses velocity kinematics prepared for connect/weld targets by
@@ -4565,12 +4591,14 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
   elif not skip_com_vel:
     smooth.com_vel(m, d)
   if not frc:
-    passive.passive(m, d)
+    if efm_con is None and m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m):
+      efm_con = passive.build_efm_contact(m, d)
+    passive.passive(m, d, efm_con=efm_con)
   if not fused:
     smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
   smooth.tendon_bias(m, d, d.qfrc_bias)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_shift(m, d)
+    derivative.eff_shift(m, d, efm_con=efm_con)
 
 
 @wp.func
@@ -4970,86 +4998,95 @@ def _actuator_force_body(
   actuator_force_out[worldid, uid] = force
 
 
-@wp.kernel
-def _actuator_force(
-  # Model:
-  na: int,
-  ntendon: int,
-  opt_timestep: wp.array[float],
-  jnt_type: wp.array[int],
-  actuator_trntype: wp.array[int],
-  actuator_dyntype: wp.array[int],
-  actuator_gaintype: wp.array[int],
-  actuator_biastype: wp.array[int],
-  actuator_ctrladr: wp.array[int],
-  actuator_ctrlnum: wp.array[int],
-  actuator_ctrlspec: wp.array[int],
-  actuator_actadr: wp.array[int],
-  actuator_actnum: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  actuator_dynprm: wp.array2d[vec10],
-  actuator_gainprm: wp.array2d[vec10],
-  actuator_biasprm: wp.array2d[vec10],
-  actuator_actlimited: wp.array[bool],
-  actuator_actrange: wp.array2d[wp.vec2],
-  actuator_actearly: wp.array[bool],
-  actuator_forcelimited: wp.array[bool],
-  actuator_forcerange: wp.array2d[wp.vec2],
-  actuator_ctrllimited: wp.array[bool],
-  actuator_ctrlrange: wp.array2d[wp.vec2],
-  actuator_gear: wp.array2d[wp.spatial_vector],
-  actuator_acc0: wp.array2d[float],
-  actuator_lengthrange: wp.array2d[wp.vec2],
-  # Data in:
-  act_in: wp.array2d[float],
-  ctrl_in: wp.array2d[float],
-  actuator_length_in: wp.array2d[float],
-  actuator_velocity_in: wp.array2d[float],
-  # In:
-  dsbl_clampctrl: int,
-  # Data out:
-  act_dot_out: wp.array2d[float],
-  actuator_force_out: wp.array2d[float],
-):
-  worldid, uid = wp.tid()
-  _actuator_force_body(
-    na,
-    ntendon,
-    opt_timestep,
-    jnt_type,
-    actuator_trntype,
-    actuator_dyntype,
-    actuator_gaintype,
-    actuator_biastype,
-    actuator_ctrladr,
-    actuator_ctrlnum,
-    actuator_ctrlspec,
-    actuator_actadr,
-    actuator_actnum,
-    actuator_trnid,
-    actuator_dynprm,
-    actuator_gainprm,
-    actuator_biasprm,
-    actuator_actlimited,
-    actuator_actrange,
-    actuator_actearly,
-    actuator_forcelimited,
-    actuator_forcerange,
-    actuator_ctrllimited,
-    actuator_ctrlrange,
-    actuator_gear,
-    actuator_acc0,
-    actuator_lengthrange,
-    act_in,
-    ctrl_in,
-    actuator_length_in,
-    actuator_velocity_in,
-    dsbl_clampctrl,
-    act_dot_out,
-    actuator_force_out,
-    worldid,
-    uid,
-  )
+@cache_kernel
+def _actuator_force(disable_actuator: bool = False):
+  @wp.kernel(module="unique", module_options={"enable_backward": False})
+  def kernel(
+    # Model:
+    na: int,
+    ntendon: int,
+    opt_timestep: wp.array[float],
+    opt_disableactuator: int,
+    jnt_type: wp.array[int],
+    actuator_trntype: wp.array[int],
+    actuator_dyntype: wp.array[int],
+    actuator_gaintype: wp.array[int],
+    actuator_biastype: wp.array[int],
+    actuator_ctrladr: wp.array[int],
+    actuator_ctrlnum: wp.array[int],
+    actuator_ctrlspec: wp.array[int],
+    actuator_actadr: wp.array[int],
+    actuator_actnum: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_dynprm: wp.array2d[vec10],
+    actuator_gainprm: wp.array2d[vec10],
+    actuator_biasprm: wp.array2d[vec10],
+    actuator_actlimited: wp.array[bool],
+    actuator_actrange: wp.array2d[wp.vec2],
+    actuator_actearly: wp.array[bool],
+    actuator_group: wp.array[int],
+    actuator_forcelimited: wp.array[bool],
+    actuator_forcerange: wp.array2d[wp.vec2],
+    actuator_ctrllimited: wp.array[bool],
+    actuator_ctrlrange: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    actuator_acc0: wp.array2d[float],
+    actuator_lengthrange: wp.array2d[wp.vec2],
+    # Data in:
+    act_in: wp.array2d[float],
+    ctrl_in: wp.array2d[float],
+    actuator_length_in: wp.array2d[float],
+    actuator_velocity_in: wp.array2d[float],
+    # In:
+    dsbl_clampctrl: int,
+    # Data out:
+    act_dot_out: wp.array2d[float],
+    actuator_force_out: wp.array2d[float],
+  ):
+    worldid, uid = wp.tid()
+    _actuator_force_body(
+      na,
+      ntendon,
+      opt_timestep,
+      jnt_type,
+      actuator_trntype,
+      actuator_dyntype,
+      actuator_gaintype,
+      actuator_biastype,
+      actuator_ctrladr,
+      actuator_ctrlnum,
+      actuator_ctrlspec,
+      actuator_actadr,
+      actuator_actnum,
+      actuator_trnid,
+      actuator_dynprm,
+      actuator_gainprm,
+      actuator_biasprm,
+      actuator_actlimited,
+      actuator_actrange,
+      actuator_actearly,
+      actuator_forcelimited,
+      actuator_forcerange,
+      actuator_ctrllimited,
+      actuator_ctrlrange,
+      actuator_gear,
+      actuator_acc0,
+      actuator_lengthrange,
+      act_in,
+      ctrl_in,
+      actuator_length_in,
+      actuator_velocity_in,
+      dsbl_clampctrl,
+      act_dot_out,
+      actuator_force_out,
+      worldid,
+      uid,
+    )
+    if wp.static(disable_actuator):
+      if util_misc.actuator_disabled(opt_disableactuator, actuator_group[uid]):
+        actuator_force_out[worldid, uid] = 0.0
+
+  return kernel
 
 
 @cache_kernel
@@ -5078,70 +5115,80 @@ def _tendon_actuator_force(deterministic: bool = False):
   return kernel
 
 
-@wp.kernel
-def _tendon_actuator_force_clamp(
-  # Model:
-  tendon_actfrclimited: wp.array[bool],
-  tendon_actfrcrange: wp.array2d[wp.vec2],
-  actuator_trntype: wp.array[int],
-  actuator_biastype: wp.array[int],
-  actuator_actadr: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  actuator_dynprm: wp.array2d[vec10],
-  actuator_gainprm: wp.array2d[vec10],
-  actuator_biasprm: wp.array2d[vec10],
-  actuator_forcelimited: wp.array[bool],
-  actuator_forcerange: wp.array2d[wp.vec2],
-  # Data in:
-  act_in: wp.array2d[float],
-  act_dot_in: wp.array2d[float],
-  actuator_length_in: wp.array2d[float],
-  actuator_force_in: wp.array2d[float],
-  # In:
-  ten_actfrc_in: wp.array2d[float],
-  # Data out:
-  actuator_force_out: wp.array2d[float],
-):
-  worldid, actid = wp.tid()
+@cache_kernel
+def _tendon_actuator_force_clamp(disable_actuator: bool = False):
+  @wp.kernel(module="unique", module_options={"enable_backward": False})
+  def kernel(
+    # Model:
+    opt_disableactuator: int,
+    tendon_actfrclimited: wp.array[bool],
+    tendon_actfrcrange: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_biastype: wp.array[int],
+    actuator_actadr: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_dynprm: wp.array2d[vec10],
+    actuator_gainprm: wp.array2d[vec10],
+    actuator_biasprm: wp.array2d[vec10],
+    actuator_group: wp.array[int],
+    actuator_forcelimited: wp.array[bool],
+    actuator_forcerange: wp.array2d[wp.vec2],
+    # Data in:
+    act_in: wp.array2d[float],
+    act_dot_in: wp.array2d[float],
+    actuator_length_in: wp.array2d[float],
+    actuator_force_in: wp.array2d[float],
+    # In:
+    ten_actfrc_in: wp.array2d[float],
+    # Data out:
+    actuator_force_out: wp.array2d[float],
+  ):
+    worldid, actid = wp.tid()
 
-  if actuator_trntype[actid] != TrnType.TENDON:
-    return
+    if actuator_trntype[actid] != TrnType.TENDON:
+      return
 
-  tenid = actuator_trnid[actid][0]
-  ten_limited = tendon_actfrclimited[tenid]
-  frc_limited = actuator_forcelimited[actid]
-  is_dcmotor = actuator_biastype[actid] == BiasType.DCMOTOR
-  if not ten_limited and not frc_limited and not is_dcmotor:
-    return
+    if wp.static(disable_actuator):
+      if util_misc.actuator_disabled(opt_disableactuator, actuator_group[actid]):
+        return
 
-  force = actuator_force_in[worldid, actid]
-  if ten_limited:
-    ten_actfrc = ten_actfrc_in[worldid, tenid]
-    if ten_actfrc != 0.0:
-      actfrcrange = tendon_actfrcrange[worldid % tendon_actfrcrange.shape[0], tenid]
-      if ten_actfrc < actfrcrange[0]:
-        force *= actfrcrange[0] / ten_actfrc
-      elif ten_actfrc > actfrcrange[1]:
-        force *= actfrcrange[1] / ten_actfrc
+    tenid = actuator_trnid[actid][0]
+    ten_limited = tendon_actfrclimited[tenid]
+    frc_limited = actuator_forcelimited[actid]
+    is_dcmotor = actuator_biastype[actid] == BiasType.DCMOTOR
+    if not ten_limited and not frc_limited and not is_dcmotor:
+      return
 
-  if frc_limited:
-    forcerange = actuator_forcerange[worldid % actuator_forcerange.shape[0], actid]
-    force = wp.clamp(force, forcerange[0], forcerange[1])
+    force = actuator_force_in[worldid, actid]
+    if ten_limited:
+      ten_actfrc = ten_actfrc_in[worldid, tenid]
+      if ten_actfrc != 0.0:
+        actfrcrange = tendon_actfrcrange[worldid % tendon_actfrcrange.shape[0], tenid]
+        if ten_actfrc < actfrcrange[0]:
+          force *= actfrcrange[0] / ten_actfrc
+        elif ten_actfrc > actfrcrange[1]:
+          force *= actfrcrange[1] / ten_actfrc
 
-  # add DC motor mechanical forces (not subject to current or tendon force limits)
-  if is_dcmotor:
-    force += util_misc.dcmotor_mech_force(
-      act_in,
-      act_dot_in,
-      worldid,
-      actuator_actadr[actid],
-      actuator_length_in[worldid, actid],
-      actuator_dynprm[worldid % actuator_dynprm.shape[0], actid],
-      actuator_gainprm[worldid % actuator_gainprm.shape[0], actid],
-      actuator_biasprm[worldid % actuator_biasprm.shape[0], actid],
-    )
+    if frc_limited:
+      forcerange = actuator_forcerange[worldid % actuator_forcerange.shape[0], actid]
+      force = wp.clamp(force, forcerange[0], forcerange[1])
 
-  actuator_force_out[worldid, actid] = force
+    # add DC motor mechanical forces (not subject to current or tendon force limits)
+    if is_dcmotor:
+      force += util_misc.dcmotor_mech_force(
+        act_in,
+        act_dot_in,
+        worldid,
+        actuator_actadr[actid],
+        actuator_length_in[worldid, actid],
+        actuator_dynprm[worldid % actuator_dynprm.shape[0], actid],
+        actuator_gainprm[worldid % actuator_gainprm.shape[0], actid],
+        actuator_biasprm[worldid % actuator_biasprm.shape[0], actid],
+      )
+
+    actuator_force_out[worldid, actid] = force
+
+  return kernel
 
 
 @cache_kernel
@@ -5294,12 +5341,13 @@ def fwd_actuation(m: Model, d: Data):
       ctrl = d.ctrl
 
     wp.launch(
-      _actuator_force,
+      _actuator_force(bool(m.opt.disableactuator)),
       dim=(d.nworld, m.nactuator),
       inputs=[
         m.na,
         m.ntendon,
         m.opt.timestep,
+        m.opt.disableactuator,
         m.jnt_type,
         m.actuator_trntype,
         m.actuator_dyntype,
@@ -5317,6 +5365,7 @@ def fwd_actuation(m: Model, d: Data):
         m.actuator_actlimited,
         m.actuator_actrange,
         m.actuator_actearly,
+        m.actuator_group,
         m.actuator_forcelimited,
         m.actuator_forcerange,
         m.actuator_ctrllimited,
@@ -5352,9 +5401,10 @@ def fwd_actuation(m: Model, d: Data):
       )
 
       wp.launch(
-        _tendon_actuator_force_clamp,
+        _tendon_actuator_force_clamp(bool(m.opt.disableactuator)),
         dim=(d.nworld, m.nactuator),
         inputs=[
+          m.opt.disableactuator,
           m.tendon_actfrclimited,
           m.tendon_actfrcrange,
           m.actuator_trntype,
@@ -5364,6 +5414,7 @@ def fwd_actuation(m: Model, d: Data):
           m.actuator_dynprm,
           m.actuator_gainprm,
           m.actuator_biasprm,
+          m.actuator_group,
           m.actuator_forcelimited,
           m.actuator_forcerange,
           d.act,
@@ -5389,6 +5440,9 @@ def fwd_actuation(m: Model, d: Data):
       ],
       outputs=[d.qfrc_actuator],
     )
+
+  # actuator-level gravity compensation and limits, applies without actuators
+  if not (m.opt.disableflags & DisableBit.ACTUATION):
     gravity_enabled = not (m.opt.disableflags & DisableBit.GRAVITY)
     wp.launch(
       _qfrc_actuator_gravcomp_limits(gravity_enabled),
@@ -5404,6 +5458,7 @@ def fwd_actuation(m: Model, d: Data):
       ],
       outputs=[d.qfrc_actuator],
     )
+
   if m.opt.integrator == IntegratorType.DISCRETE:
     derivative.eff_actuation(m, d)
     constraint.regularize_constraint(m, d)
@@ -5476,18 +5531,19 @@ def _qfrc_smooth(enable_sleep: bool):
 
 
 @event_scope
-def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
+def fwd_acceleration(m: Model, d: Data, factorize: bool = False, efm_con: Optional[tuple] = None):
   """Add up all non-constraint forces, compute qacc_smooth.
 
   Args:
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
+    efm_con: Optional prebuilt passive flex contact terms for the discrete integrator.
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   _qfrc_smooth_launch(m, d, enable_sleep)
   _frc_gravcomp(m, d)
-  _fwd_acceleration_solve(m, d, enable_sleep, factorize)
+  _fwd_acceleration_solve(m, d, enable_sleep, factorize, efm_con)
 
 
 _FRC_SCRATCH = {}
@@ -5567,16 +5623,16 @@ def qacc_smooth_chol_ok(m: Model, d: Data) -> bool:
   )
 
 
-def _fwd_acceleration_solve(m: Model, d: Data, enable_sleep: bool, factorize: bool):
+def _fwd_acceleration_solve(m: Model, d: Data, enable_sleep: bool, factorize: bool, efm_con: Optional[tuple] = None):
   qsm_done = getattr(d, "_qsm_done", False)  # (already solved on the xfrc side stream: smooth.kinematics_com_crb)
   d._qsm_done = False
   if qsm_done or smooth.skip_qacc_smooth(m, d):
     return
   if m.opt.integrator == IntegratorType.DISCRETE:
     if solver.use_eff_solve_newton(m, d):
-      solver.eff_solve_newton(m, d, d.qacc_smooth)
+      solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=efm_con)
     else:
-      derivative.eff_solve(m, d, d.qacc_smooth)
+      derivative.eff_solve(m, d, d.qacc_smooth, efm_con=efm_con)
   elif factorize:
     if qacc_smooth_chol_ok(m, d):
       solver_fused.chol_solve_blocks(m, d, d.M, d.qacc_smooth, d.qfrc_smooth)  # (one warp per block)
@@ -5637,6 +5693,9 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
   if not side_zero:
     _energy_pos(m, d, skip_sensor)
 
+  efm_con = (
+    passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
+  )
   if merged:
     # actuator velocities and forces, gravity compensation with the passive sum, and the force limits
     # with qfrc_smooth as per-element merged kernels (only here: step1 / step2 keep their own order)
@@ -5662,7 +5721,12 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
       smooth.rne(m, d)
     _pre_fused_launch(m, d)
   else:
-    fwd_velocity(m, d, skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
+    fwd_velocity(
+      m,
+      d,
+      skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP),
+      efm_con=efm_con,
+    )
   if not skip_sensor:
     sensor.sensor_vel(m, d)
   _energy_vel(m, d, skip_sensor)
@@ -5680,13 +5744,15 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
       if m.callback.control:
         m.callback.control(m, d)
     fwd_actuation(m, d)
-    fwd_acceleration(m, d, factorize=True)
+    fwd_acceleration(m, d, factorize=True, efm_con=efm_con)
 
   if ipc.ipc_skip_constraint(m):
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
   else:
-    solver.solve(m, d, update_active_dofs=False)
+    solver.solve(m, d, update_active_dofs=False, efm_con=efm_con)
+    if m.opt.integrator == IntegratorType.DISCRETE:
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   d._side_time = None
   if constraint._side_time_ok(m, d) and not ipc.ipc_skip_constraint(
     m
@@ -5840,12 +5906,15 @@ def step1(m: Model, d: Data):
 @event_scope
 def step2(m: Model, d: Data):
   """Advance simulation in two phases: after input is set by user."""
+  efm_con = (
+    passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
+  )
   fwd_actuation(m, d)
-  fwd_acceleration(m, d)
+  fwd_acceleration(m, d, efm_con=efm_con)
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, update_active_dofs=False)
+    solver.solve(m, d, update_active_dofs=False, efm_con=efm_con)
     if m.opt.integrator == IntegratorType.DISCRETE:
-      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()

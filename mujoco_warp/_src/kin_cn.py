@@ -23,6 +23,7 @@ import re
 
 import warp as wp
 
+from mujoco_warp._src import fastpath
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
@@ -79,7 +80,8 @@ def native_ok(m: types.Model) -> bool:
 def frc_supported(m: types.Model, d: types.Data) -> bool:
   dis = m.opt.disableflags
   return (
-    _KIN_FRC
+    not fastpath.generic_only(m)
+    and _KIN_FRC
     and m._frc_ok
     and m.nhistory == 0
     and not m.has_fluid

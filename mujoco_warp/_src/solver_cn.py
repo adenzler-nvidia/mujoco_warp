@@ -48,7 +48,8 @@ def _HK_OF(m):
 
 
 def _dofl():
-  from mujoco_warp._src import constraint, contact_cn  # noqa: PLC0415
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+  from mujoco_warp._src import contact_cn  # noqa: PLC0415
 
   return constraint._DOFL and contact_cn._JU
 
