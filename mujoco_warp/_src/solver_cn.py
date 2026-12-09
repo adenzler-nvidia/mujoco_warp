@@ -205,6 +205,7 @@ static_assert(NV > 32 && NV <= XCW, "XINV: 32 < nv <= 36");
 #define JVL {JVL}
 #define STALE {STALE}
 #define SPARSEM {SPARSEM}
+#define SPMVU {SPMVU}
 #define LEANOUT {LEANOUT}
 #define NMS {NMS}
 #define CAP {CAP}  // experiment (MJW_CN_CAP): directions for up to KCAP rows changed since the factorization
@@ -986,7 +987,13 @@ auto matvec = [&](int off, int out) {{  // row i: its ancestor chain, then colum
     const int hd = msp_in.data[i], ra = hd & 4095, nz = (hd >> 12) & 127, sb = hd >> 19;
     const float* v = sV + off;
     float s0 = 0.f, s1 = 0.f;
+#if SPMVU  // (the index loads of several entries in flight)
+#pragma unroll 4
+#endif
     for (int t = 0; t < nz; t++) s0 += sM[ra + t] * v[msp_in.data[NV + ra + t]];
+#if SPMVU
+#pragma unroll 4
+#endif
     for (int k = i + 1; k < i + sb; k++) s1 += sM[(msp_in.data[k] & 4095) + nz - 1] * v[k];
     sV[out + i] = s0 + s1;
   }}
@@ -2431,8 +2438,10 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
       const bool p0 = lane == k, p1 = lane == k + 1;
       id0 = p0 ? inv0 : (p1 ? inv1 : id0);
       y = p0 ? y0k : (p1 ? y1k : y - (l0 * y0k + l1 * y1k));
+      float a0 = 0.f, a1 = 0.f;  // (this lane's tail row's multipliers)
       if (lane < NT) {{
-        float a0 = lt0[0], a1 = lt1[0];
+        a0 = lt0[0];
+        a1 = lt1[0];
 #pragma unroll
         for (int tt = 1; tt < NT; tt++)
           if (lane == tt) {{ a0 = lt0[tt]; a1 = lt1[tt]; }}
@@ -2442,10 +2451,17 @@ for (int it = ROT ? -1 : 0; it <= opt_iterations; it++) {{
 #pragma unroll
       for (int tt = 0; tt < NT; tt++) {{
         T[tt] = p0 ? lt0[tt] : (p1 ? lt1[tt] : T[tt] - (lt0[tt] * l0 + lt1[tt] * l1));
+#if TROW  // (lane t: its tail row's block entries and right-hand side)
+        if (tt <= lane) tbr[tt] -= a0 * lt0[tt] + a1 * lt1[tt];
+#else
         bt[tt] -= lt0[tt] * y0k + lt1[tt] * y1k;
 #pragma unroll
         for (int tu = 0; tu <= tt; tu++) TB[TRI(tt, tu)] -= lt0[tt] * lt0[tu] + lt1[tt] * lt1[tu];
+#endif
       }}
+#if TROW
+      btr -= a0 * y0k + a1 * y1k;
+#endif
       __syncwarp();
 #pragma unroll
       for (int grp = 0; grp < (NH + 1) / 4; grp++) {{
@@ -3325,6 +3341,7 @@ def _solve_cn(
     JVL=int(__import__("os").environ.get("MJW_CN_JVL", "4")),
     JV4=int(__import__("os").environ.get("MJW_CN_JV4", "1") == "1"),
     SPARSEM=int(sparsem),
+    SPMVU=int(os.environ.get("MJW_CN_SPMVU", "0") == "1"),
     LEANOUT=int(leanout),
     NMS=max(4, (nm + 3) // 4 * 4),
     UPDSWEEP=_upd_sweep(nv, _UPD) if _UPD > 0 else "",
