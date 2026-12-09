@@ -101,8 +101,52 @@ def _grow_env(nv: int, njmax: int, ell: bool, envcap: int) -> int:
 
 
 def _nwarp(njmax: int) -> int:
-  """Warps per world: 4, also with more than 4 rows per lane (8 warps: 15-38% slower at 512-1024 rows)."""
-  return _NWARP or 4
+  """Warps per world: 4, also with more than 4 rows per lane, unless solve's split takes 8 for many rows."""
+  return _NWARP or _VARIANT[0] or 4
+
+
+_VARIANT = [0]  # (solve's split: the warps per world of the launch being set up)
+# njmax past this: worlds with more than _SPLIT_ROWS rows solve with 8 warps (they parallelize the rows, 4 warps
+# leave more worlds per SM: 4 for three_humanoids at njmax 512 +29%, 8 for h8_humanoids' 411 rows of 512 +6%)
+_SPLIT_NJ = int(os.environ.get("MJW_CB_SPLIT_NJ", "256"))
+_SPLIT_ROWS = int(os.environ.get("MJW_CB_SPLIT_ROWS", "256"))
+
+
+@wp.kernel
+def _split_worlds(
+  # In:
+  nefc_in: wp.array[int],
+  rows: int,
+  # Out:
+  list4_out: wp.array[int],
+  count4_out: wp.array[int],
+  list8_out: wp.array[int],
+  count8_out: wp.array[int],
+):
+  worldid = wp.tid()
+  if nefc_in[worldid] > rows:
+    list8_out[wp.atomic_add(count8_out, 0, 1)] = worldid  # kernel_analyzer: ignore[atomic]
+  else:
+    list4_out[wp.atomic_add(count4_out, 0, 1)] = worldid  # kernel_analyzer: ignore[atomic]
+
+
+def _split_on(m: types.Model, d: types.Data) -> bool:
+  if _NWARP or d.njmax <= _SPLIT_NJ or not d.qacc.device.is_cuda:
+    return False
+  _VARIANT[0] = 8
+  try:  # (8 warps' per-dof vectors fit too)
+    return _vec_bytes(m.nv, d.njmax, m.opt.cone == types.ConeType.ELLIPTIC) <= 47 * 1024
+  finally:
+    _VARIANT[0] = 0
+
+
+def _split_lists(d: types.Data):
+  """Persistent per Data (a conditional graph body allocates nothing): the 4- and 8-warp world lists, counts."""
+  buf = getattr(d, "_cb_split", None)
+  if buf is None or buf[0].shape[0] != d.nworld:
+    dev = d.qacc.device
+    buf = d._cb_split = tuple(wp.zeros(n, dtype=int, device=dev) for n in (d.nworld, 1, d.nworld, 1))
+  return buf
 
 
 # worlds per SM the registers must allow (__launch_bounds__): as many as the shared memory does (-1: that estimate)
@@ -1384,9 +1428,18 @@ def preferred(m: types.Model, d: types.Data) -> bool:
 
 @cache_kernel
 def _solve_cb(
-  nv: int, njmax: int, nm: int, warmstart: bool, run_qacc_smooth: bool, envcap: int, ell: bool, dense: bool, sls: bool = False
+  nv: int,
+  njmax: int,
+  nm: int,
+  warmstart: bool,
+  run_qacc_smooth: bool,
+  envcap: int,
+  ell: bool,
+  dense: bool,
+  sls: bool = False,
+  nwarp: int = 0,
 ):
-  nwarp = _nwarp(njmax)
+  nwarp = nwarp or _nwarp(njmax)
   nt = 32 * nwarp
   rt = (njmax + nt - 1) // nt
   ntri = nv * (nv + 1) // 2
@@ -1648,6 +1701,22 @@ def prepare(m: types.Model, d: types.Data):
 
 def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=None):
   """wlist: (worlds, their count, blocks): the blocks stride over the listed worlds only."""
+  if worlds is None and wlist is None and _split_on(m, d):
+    l4, c4, l8, c8 = _split_lists(d)
+    c4.zero_()
+    c8.zero_()
+    wp.launch(_split_worlds, dim=d.nworld, inputs=[d.nefc, _SPLIT_ROWS], outputs=[l4, c4, l8, c8])
+    for nwarp, lst, cnt in ((4, l4, c4), (8, l8, c8)):
+      _VARIANT[0] = nwarp
+      try:
+        _solve(m, d, None, (lst, cnt, None))
+      finally:
+        _VARIANT[0] = 0
+    return
+  _solve(m, d, worlds, wlist)
+
+
+def _solve(m: types.Model, d: types.Data, worlds: wp.array | None, wlist):
   from mujoco_warp._src import smooth  # noqa: PLC0415
 
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
@@ -1720,10 +1789,13 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
 
   if sls:
     spill_count.zero_()
-    launch(_solve_cb(*args, True), d.nworld, None, None, None, None, 0, spill_list, spill_count)
+    launch(_solve_cb(*args, True, _nwarp(d.njmax)), d.nworld, None, None, None, None, 0, spill_list, spill_count)
     nb = min(d.nworld, max(1, _minb(m.nv, d.njmax, ell, envcap)) * d.qacc.device.sm_count)  # (a full wave)
-    launch(_solve_cb(*args), nb, scr, None, spill_list, spill_count, nb, None, None)
+    launch(_solve_cb(*args, False, _nwarp(d.njmax)), nb, scr, None, spill_list, spill_count, nb, None, None)
   elif wlist is None:
-    launch(_solve_cb(*args), d.nworld, scr, worlds, None, None, 0, None, None)
+    launch(_solve_cb(*args, False, _nwarp(d.njmax)), d.nworld, scr, worlds, None, None, 0, None, None)
   else:
-    launch(_solve_cb(*args), wlist[2], scr, worlds, wlist[0], wlist[1], wlist[2], None, None)
+    nb = wlist[2]
+    if nb is None:  # (a full wave)
+      nb = min(d.nworld, max(1, _minb(m.nv, d.njmax, ell, envcap)) * d.qacc.device.sm_count)
+    launch(_solve_cb(*args, False, _nwarp(d.njmax)), nb, scr, worlds, wlist[0], wlist[1], nb, None, None)

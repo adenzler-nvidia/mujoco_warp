@@ -433,10 +433,11 @@ class NativeTest(parameterized.TestCase):
     mjd.ctrl[:] = np.linspace(-0.2, 0.2, mjm.nu)
     mjd.qvel[6:] = np.sin(np.arange(n))
     out = []
-    on = forward._IMPL_FUSED
+    on = forward._IMPL_FUSED, forward._WARP_CHOL
     try:
       for fused in (False, True):
         forward._IMPL_FUSED = fused
+        forward._WARP_CHOL = fused and on[1]  # (the reference: factor_solve_i)
         m = mjw.put_model(mjm)
         d = mjw.put_data(mjm, mjd, nworld=2, nconmax=32, njmax=128)
         self.assertEqual(forward.implicitfast_fused_supported(m, d), fused)
@@ -444,7 +445,7 @@ class NativeTest(parameterized.TestCase):
           mjw.step(m, d)
         out.append(d.qvel.numpy().copy())
     finally:
-      forward._IMPL_FUSED = on
+      forward._IMPL_FUSED, forward._WARP_CHOL = on
     np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
 
   @parameterized.parameters(False, True)

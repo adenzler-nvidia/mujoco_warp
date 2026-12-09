@@ -2720,30 +2720,6 @@ def _tile_elemid(m: types.Model, tile) -> wp.array:
 
 
 _SCALAR_ELEMID = {}  # id(tile.adr) -> (tile.adr, its gather indices)
-_BLK_SPARSE_MIN = int(os.environ.get("MJW_BLK_SPARSE_MIN", "1000"))  # (blocks this large: M's own sparse factor)
-_SPARSE_SCHED = {}  # id(tile.adr) -> (tile.adr, kernel, schedule arrays)
-
-
-def _sparse_sched(m: types.Model, tile):
-  """solver_cn.chol_block_sparse's kernel and level schedule for the tile's blocks (built once, on the host)."""
-  key = id(tile.adr)
-  if key not in _SPARSE_SCHED or _SPARSE_SCHED[key][0] is not tile.adr:
-    from mujoco_warp._src import solver_cn  # noqa: PLC0415
-
-    host = lambda a: a.numpy() if isinstance(a, wp.array) else np.asarray(a)
-    nnz, nlev, dpos, lev, fac, od, rows = solver_cn.sparse_block_schedule(
-      host(m.M_rowadr), host(m.M_rownnz), host(m.M_colind), host(tile.adr), tile.size
-    )
-    dev = tile.adr.device
-    sched = (
-      wp.array(np.array(dpos, dtype=np.int32), dtype=int, device=dev),
-      wp.array(np.array(lev, dtype=np.int32), dtype=int, device=dev),
-      wp.array(np.array(fac, dtype=np.int32), dtype=wp.vec4i, device=dev),
-      wp.array(np.array(od, dtype=np.int32), dtype=wp.vec2i, device=dev),
-      wp.array(np.array(rows or [0], dtype=np.int32), dtype=int, device=dev),
-    )
-    _SPARSE_SCHED[key] = (tile.adr, solver_cn.chol_block_sparse(tile.size, nnz, nlev), sched)
-  return _SPARSE_SCHED[key][1], _SPARSE_SCHED[key][2]
 
 
 def chol_solve_blocks(
@@ -2751,16 +2727,6 @@ def chol_solve_blocks(
 ):
   """Solves (M + timestep diag) x = y on the dense gathered blocks of M (factor_solve_i without the factor)."""
   for tile in m.M_tiles:
-    if tile.size >= _BLK_SPARSE_MIN:
-      kernel, sched = _sparse_sched(m, tile)
-      wp.launch_tiled(
-        kernel,
-        dim=(d.nworld, tile.adr.size),
-        inputs=[m.opt.timestep, M, m.M_rowadr, m.M_rownnz, tile.adr, *sched, y, diag],
-        outputs=[x],
-        block_dim=32,
-      )
-      continue
     if tile.size > NV_MAX:
       from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
