@@ -3762,7 +3762,8 @@ def launch(
     if qprev is None or qprev.shape != d.qacc.shape:
       qprev = d._qprev = wp.clone(d.qacc_warmstart)
   d._warm_done = warmout
-  sparsem = _SPARSEM and getattr(m, "_msp", None) is not None and not _MGLOBAL
+  sparsem = (_SPARSEM == "1" if _SPARSEM is not None else m.nv > _SPARSEM_NV) and getattr(m, "_msp", None) is not None
+  sparsem = sparsem and not _MGLOBAL
   nrs = _nrs(nr, bool(_pw_config(m, d, nr, hk, sparsem)[0]))  # (rows in shared memory; past them, global scratch)
   rowx = None
   if nrs < nr:
@@ -3975,7 +3976,9 @@ _FPAIR = os.environ.get("MJW_CN_FPAIR", "0") == "1"  # experiment: the solve's f
 _FSEG = int(os.environ.get("MJW_CN_FSEG", "8"))  # experiment: the solve's columns in segments with a static window bound
 _FSHRINK_IMPL = os.environ.get("MJW_CN_FSHRINK_IMPL", "1") == "1"  # experiment: the same in implicitfast
 _FSHFL_IMPL = os.environ.get("MJW_CN_FSHFL_IMPL", "0") == "1"  # experiment: the same in implicitfast (slower)
-_SPARSEM = os.environ.get("MJW_CN_SPARSEM", "0") == "1"  # experiment: M in its sparse order (14 blocks per SM, but slower)
+# M in its sparse order: fewer shared bytes, more worlds per SM; pays past 40 dofs (the long tail's factor), not below
+_SPARSEM = os.environ.get("MJW_CN_SPARSEM")
+_SPARSEM_NV = 40
 _VEC4 = os.environ.get("MJW_CN_VEC4", "1") == "1"  # experiment: 16-byte shared copies of the packed triangles
 # experiment: -1 off, 0 refactor only when rows enter / leave the quadratic zone, k > 0 also rank-1 updates of the
 # factor for up to k such rows (slower: a rank-2 update costs about a refactorization)

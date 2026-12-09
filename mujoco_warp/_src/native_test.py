@@ -372,15 +372,15 @@ class NativeTest(parameterized.TestCase):
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(out[1][1], out[0][1])
 
-  @parameterized.parameters("pyramidal", "elliptic")
-  def test_native_solve_steps(self, cone):
+  @parameterized.parameters(("pyramidal", 6), ("elliptic", 6), ("pyramidal", 8))
+  def test_native_solve_steps(self, cone, nbox):
     """Steps through the native solve (records written by the contact rows, counts zeroed each step): the
     generic solver's trajectory."""
     from mujoco_warp._src import solver_ce  # noqa: PLC0415
 
     # (three geoms a body: past 128 listed pairs, the per-world broadphase that zeroes the row counts)
     geoms = '<geom type="box" size=".1 .1 .1"/><geom type="sphere" size=".06" pos="0 0 .1"/><geom type="sphere" size=".06" pos="0 0 -.1"/>'
-    boxes = "".join(f'<body pos="{0.3 * i} 0 {0.2 + 0.3 * (i % 2)}"><freejoint/>{geoms}</body>' for i in range(6))
+    boxes = "".join(f'<body pos="{0.3 * i} 0 {0.2 + 0.3 * (i % 2)}"><freejoint/>{geoms}</body>' for i in range(nbox))
     arm = (
       '<body pos="0 -1 .3"><joint name="a" axis="0 1 0" range="-.2 .2"/><geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>'
       '<body pos=".2 0 0"><joint name="b" axis="0 1 0" range="-.3 .3"/><geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>'
@@ -446,6 +446,48 @@ class NativeTest(parameterized.TestCase):
     finally:
       forward._IMPL_FUSED = on
     np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
+
+  def test_native_solve_wide_tree(self):
+    """The native solve past 40 dofs (a lane per tail row, M in its sparse order): the generic solver's trajectory."""
+    from mujoco_warp._src import solver_ce  # noqa: PLC0415
+    from mujoco_warp._src import solver_cn  # noqa: PLC0415
+
+    def limb(k, n):
+      if n == 0:
+        return '<geom type="sphere" size=".04"/>'
+      axis = "1 0 0" if (k + n) % 2 else "0 1 0"
+      return (
+        f'<body pos="0 0 -.06"><joint axis="{axis}" range="-.5 .5" damping=".1"/>'
+        f'<geom type="capsule" size=".02 .03"/>{limb(k, n - 1)}</body>'
+      )
+
+    limbs = "".join(f'<body pos="{0.12 * (k % 3) - 0.12} {0.1 * (k // 3) - 0.05} 0">{limb(k, 7)}</body>' for k in range(6))
+    mjm = mujoco.MjModel.from_xml_string(
+      '<mujoco><option jacobian="sparse"/><worldbody><geom type="plane" size="5 5 .1"/>'
+      f'<body pos="0 0 .5"><freejoint/><geom type="box" size=".2 .1 .05"/>{limbs}</body></worldbody></mujoco>'
+    )
+    self.assertEqual(mjm.nv, 48)
+    mjd = mujoco.MjData(mjm)
+    mjd.qvel[6:] = np.sin(np.arange(42))
+    out = []
+    on = solver_ce._ON
+    try:
+      for ce in (False, True):
+        solver_ce._ON = ce
+        m = mjw.put_model(mjm)
+        d = mjw.put_data(mjm, mjd, nworld=2, nconmax=32, njmax=128)
+        if ce:
+          if not solver_ce.preferred(m, d):
+            self.skipTest("native solve off")
+          self.assertIsNotNone(m._msp)
+          self.assertGreater(m.nv, solver_cn._SPARSEM_NV)
+        for _ in range(60):
+          mjw.step(m, d)
+        out.append(d.qvel.numpy().copy())
+    finally:
+      solver_ce._ON = on
+    self.assertGreater(d.nacon.numpy()[0], 0)
+    np.testing.assert_allclose(out[1], out[0], atol=2e-3)
 
   @parameterized.parameters(("pyramidal", 8), ("elliptic", 8), ("pyramidal", 4))
   def test_blown_up_world_stops(self, cone, nbox):
