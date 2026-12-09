@@ -101,8 +101,8 @@ def _grow_env(nv: int, njmax: int, ell: bool, envcap: int) -> int:
 
 
 def _nwarp(njmax: int) -> int:
-  """Warps per world: 4, 8 above 256 rows (each lane keeps its rows in registers: at most 4 then)."""
-  return _NWARP or (8 if njmax > 256 else 4)
+  """Warps per world: 4, also with more than 4 rows per lane (8 warps: 15-38% slower at 512-1024 rows)."""
+  return _NWARP or 4
 
 
 # worlds per SM the registers must allow (__launch_bounds__): as many as the shared memory does (-1: that estimate)
