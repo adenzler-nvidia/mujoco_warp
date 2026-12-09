@@ -186,6 +186,15 @@ def _fb_static_safe(m: types.Model) -> bool:
   return _FB_SAFE[key]
 
 
+def records_safe(m: types.Model) -> bool:
+  """Whether the record solve takes the model statically (no rows it can't take), up to equalities that start
+  inactive: the native solve sends a world that activates one to the fallback."""
+  rec = getattr(m, "_rec_safe", None)
+  if rec is None:
+    return _fb_static_safe(m)
+  return rec and m.opt.cone == types.ConeType.PYRAMIDAL
+
+
 def _fb_static_safe_eval(m: types.Model) -> bool:
   """Whether every row the native solve can see is a contact record or a +-1 single-entry row (joint limits, dof
   friction): then only too many rows or slots send a world to the fallback, and both are known before the solve."""
@@ -1337,7 +1346,7 @@ def supported(m: types.Model, d: types.Data) -> bool:
   from mujoco_warp._src import constraint  # noqa: PLC0415
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
-  return _C and solver_fused.supported(m, d) and constraint.hand_mode(m, d) == (True, True) and m.is_sparse
+  return _C and solver_fused.hand_supported(m, d) and constraint.hand_mode(m, d) == (True, True) and m.is_sparse
 
 
 _FALLBACK = {}
@@ -1364,6 +1373,26 @@ def _mg(m: types.Model, d: types.Data):
   if key not in _MG or _MG[key][0] is not d.qacc:
     _MG[key] = (d.qacc, wp.empty((d.nworld, m.nv * (m.nv + 1) // 2), dtype=float, device=d.qacc.device))
   return _MG[key][1]
+
+
+def _fb_solve(m: types.Model, d: types.Data, worlds: wp.array, persist: tuple | None = None, max_blocks: int = 0):
+  """The worlds the native solve can't take: solve_fused, or past its dofs solver_cb on the generic rows."""
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+  from mujoco_warp._src import solver_cb  # noqa: PLC0415
+  from mujoco_warp._src import solver_ce  # noqa: PLC0415
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  if constraint.hand_mode(m, d)[1] and not _fb_static_safe(m):  # (lean, rows the records can't take: the
+    solver_ce.fill_contact_jac(m, d, worlds)  # fallback reads the record contacts' efc.J, which lean skipped)
+  if m.nv <= solver_fused.NV_MAX:
+    solver_fused.solve_fused(m, d, worlds=None if persist else worlds, order=False, max_blocks=max_blocks, persist=persist)
+    return
+  if persist is None and constraint.hand_mode(m, d)[1] and _fb_static_safe(m):
+    solver_ce.fill_contact_jac(m, d, worlds)
+  if persist is not None:
+    solver_cb.solve(m, d, wlist=persist)
+  else:
+    solver_cb.solve(m, d, worlds=worlds)
 
 
 def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
@@ -1406,7 +1435,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
       return solver_fused._order(d, m)
     return None
 
-  native = _NATIVE and m.nv <= 40
+  native = _NATIVE and m.nv <= solver_fused.HAND_NV_MAX
   order = None if native else _world_order()  # (native: after the fallback chain is launched, which it overlaps)
   if native:  # (the factorization's tail block in registers; 6-bit dofs in the row map)
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
@@ -1450,7 +1479,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
             # after the native solve's last wave (where its worlds would be the critical path)
             if _FB_FIRST:
               ev_fb.append(side.record_event())
-            solver_fused.solve_fused(m, d, order=False, persist=(lst, cnt, nb))
+            _fb_solve(m, d, worlds=prefb, persist=(lst, cnt, nb))
 
         marks = (nr, hand[0], constraint.hand_slots(d), prefb, lst, cnt)
         mb_order = not stale and pre_o is None and _ORDER and waves > _ORDER_WAVES and solver_fused.order_mb_fb_ok(d, m)
@@ -1475,7 +1504,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
             from mujoco_warp._src import contact_cn  # noqa: PLC0415
 
             contact_cn.fallback_rows(m, d, prefb, max_blocks=mb)
-          solver_fused.solve_fused(m, d, worlds=prefb, order=False, max_blocks=mb)
+          _fb_solve(m, d, worlds=prefb, max_blocks=mb)
         order = _world_order()
     else:
       order = _world_order()
@@ -1506,7 +1535,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
         from mujoco_warp._src import contact_cn  # noqa: PLC0415
 
         contact_cn.fallback_rows(m, d, fallback)
-      solver_fused.solve_fused(m, d, worlds=fallback, order=False)
+      _fb_solve(m, d, worlds=fallback)
       if warm:  # (the native solve wrote every world's warmstart: the fallback worlds' qacc changed)
         wp.copy(d.qacc_warmstart, d.qacc)
 

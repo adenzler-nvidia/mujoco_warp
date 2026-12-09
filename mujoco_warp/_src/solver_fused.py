@@ -2032,7 +2032,7 @@ def _solve_fused(
   return kernel
 
 
-def supported(m: types.Model, d: types.Data) -> bool:
+def supported(m: types.Model, d: types.Data, nv_max: int = NV_MAX) -> bool:
   if fastpath.generic_only(m):
     return False
   return (
@@ -2041,13 +2041,28 @@ def supported(m: types.Model, d: types.Data) -> bool:
     and m.opt.solver == types.SolverType.NEWTON
     and m.opt.cone == types.ConeType.PYRAMIDAL
     and m.opt.integrator != types.IntegratorType.DISCRETE
-    and m.nv <= NV_MAX
+    and m.nv <= nv_max
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
     # J' f is scattered with shared-memory atomics
     and not (m.opt.deterministic & types.DeterminismType.ATOMICS)
   )
 
 
+HAND_NV_MAX = 64  # (the contact records' dof masks and solver_cn: the hand mode's native solve)
+
+
+def hand_supported(m: types.Model, d: types.Data) -> bool:
+  """Whether the contact-record (hand) mode takes the model: past NV_MAX, solver_c's native solve with solver_cb for
+  the worlds it can't take."""
+  if m.nv <= NV_MAX:
+    return supported(m, d)
+  from mujoco_warp._src import solver_c  # noqa: PLC0415
+  from mujoco_warp._src import solver_cb  # noqa: PLC0415
+
+  return _HAND_WIDE and solver_c._NATIVE and supported(m, d, HAND_NV_MAX) and solver_cb.supported(m, d, min_nv=1, dense=True)
+
+
+_HAND_WIDE = __import__("os").environ.get("MJW_HAND_WIDE", "1") == "1"
 _NBUCKET = 16
 
 

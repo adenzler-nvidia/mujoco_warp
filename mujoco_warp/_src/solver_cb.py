@@ -1379,7 +1379,7 @@ def preferred(m: types.Model, d: types.Data) -> bool:
     return False
   from mujoco_warp._src import solver_c  # noqa: PLC0415
 
-  return not solver_c._fb_static_safe(m)
+  return not solver_c.records_safe(m)
 
 
 @cache_kernel

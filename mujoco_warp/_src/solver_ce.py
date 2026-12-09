@@ -480,6 +480,35 @@ def hk_of(m: types.Model) -> int:
   return (hk + 3) // 4 * 4  # (whole float4 quads per row: solver_cn JV4)
 
 
+def fill_contact_jac(m: types.Model, d: types.Data, worlds: wp.array):
+  """The contact rows' efc.J of the listed worlds (a lean step left them to the record solve)."""
+  wp.launch(
+    _contact_jac_fill_kernel(m.opt.cone == types.ConeType.ELLIPTIC, m.is_sparse),
+    dim=d.naconmax,
+    inputs=[
+      m.nv,
+      m.body_rootid,
+      m.body_weldid,
+      m._body_dofmask,
+      m.geom_bodyid,
+      d.subtree_com,
+      d.cdof,
+      d.nacon,
+      d.contact.pos,
+      d.contact.frame,
+      d.contact.friction,
+      d.contact.dim,
+      d.contact.geom,
+      d.contact.efc_address,
+      d.contact.worldid,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      worlds,
+    ],
+    outputs=[d.efc.J_colind, d.efc.J],
+  )
+
+
 def _fallback_solver(m: types.Model, d: types.Data):
   from mujoco_warp._src import solver_cb  # noqa: PLC0415
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
@@ -531,7 +560,7 @@ def preferred(m: types.Model, d: types.Data) -> bool:
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
   maxcondim = constraint._CONTACT_K[id(m.body_tree)][1]
-  return not (solver_c._fb_static_safe(m) and m.is_sparse and maxcondim <= 3 and m.nv <= solver_fused.NV_MAX)
+  return not (solver_c.records_safe(m) and m.is_sparse and maxcondim <= 3 and solver_fused.hand_supported(m, d))
 
 
 _BUF = {}
@@ -651,31 +680,7 @@ def solve(m: types.Model, d: types.Data, prof: wp.array | None = None):
   )
   # fallback worlds: the other worlds' blocks exit at once (a conditional node is a full barrier)
   if lean_jac(m, d):
-    wp.launch(
-      _contact_jac_fill_kernel(m.opt.cone == types.ConeType.ELLIPTIC, m.is_sparse),
-      dim=d.naconmax,
-      inputs=[
-        m.nv,
-        m.body_rootid,
-        m.body_weldid,
-        m._body_dofmask,
-        m.geom_bodyid,
-        d.subtree_com,
-        d.cdof,
-        d.nacon,
-        d.contact.pos,
-        d.contact.frame,
-        d.contact.friction,
-        d.contact.dim,
-        d.contact.geom,
-        d.contact.efc_address,
-        d.contact.worldid,
-        d.efc.J_rownnz,
-        d.efc.J_rowadr,
-        fallback,
-      ],
-      outputs=[d.efc.J_colind, d.efc.J],
-    )
+    fill_contact_jac(m, d, fallback)
   if _fallback_solver(m, d) == "cb":
     if _LIST:  # (a list of the fallback worlds: few blocks, not a block per world that exits)
       lst, cnt = _list(d)

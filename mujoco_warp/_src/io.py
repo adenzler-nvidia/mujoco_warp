@@ -2652,6 +2652,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     and not (mjm.ntendon and (np.any(mjm.tendon_limited != 0) or np.any(mjm.tendon_frictionloss != 0)))
     and condims <= {1, 3}
   )
+  # solver_c records_safe: as _fb_safe, but equalities that start inactive (Newton's kinematic welds): a world that
+  # activates one falls back at run time
+  m._rec_safe = bool(
+    not np.any(mjm.eq_active0)
+    and not np.any((mjm.jnt_type == mujoco.mjtJoint.mjJNT_BALL) & (mjm.jnt_limited != 0))
+    and not (mjm.ntendon and (np.any(mjm.tendon_limited != 0) or np.any(mjm.tendon_frictionloss != 0)))
+    and condims <= {1, 3}
+  )
   # smooth._lean_needs, sensors aside: readers of the body frames / joint axes / actuator forces, of the site frames
   spatial = bool(np.isin(mjm.wrap_type, (mujoco.mjtWrap.mjWRAP_SITE, mujoco.mjtWrap.mjWRAP_PULLEY)).any())
   site_trn = bool(np.isin(mjm.actuator_trntype, (mujoco.mjtTrn.mjTRN_SITE, mujoco.mjtTrn.mjTRN_SLIDERCRANK)).any())

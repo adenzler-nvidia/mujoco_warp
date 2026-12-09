@@ -447,9 +447,12 @@ class NativeTest(parameterized.TestCase):
       forward._IMPL_FUSED = on
     np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
 
-  def test_native_solve_wide_tree(self):
-    """The native solve past 40 dofs (a lane per tail row, M in its sparse order): the generic solver's trajectory."""
-    from mujoco_warp._src import solver_ce  # noqa: PLC0415
+  @parameterized.parameters(False, True)
+  def test_native_solve_wide_tree(self, weld):
+    """Past 40 dofs (a lane per tail row, M in its sparse order) the record solve, its fallback worlds (here: an
+    inactive weld activated in half of them) on solver_cb: the generic solver's trajectory."""
+    from mujoco_warp._src import solver  # noqa: PLC0415
+    from mujoco_warp._src import solver_c  # noqa: PLC0415
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
     def limb(k, n):
@@ -462,31 +465,43 @@ class NativeTest(parameterized.TestCase):
       )
 
     limbs = "".join(f'<body pos="{0.12 * (k % 3) - 0.12} {0.1 * (k // 3) - 0.05} 0">{limb(k, 7)}</body>' for k in range(6))
+    eq = '<equality><weld body1="torso" active="false"/></equality>' if weld else ""
     mjm = mujoco.MjModel.from_xml_string(
       '<mujoco><option jacobian="sparse"/><worldbody><geom type="plane" size="5 5 .1"/>'
-      f'<body pos="0 0 .5"><freejoint/><geom type="box" size=".2 .1 .05"/>{limbs}</body></worldbody></mujoco>'
+      f'<body name="torso" pos="0 0 .5"><freejoint/><geom type="box" size=".2 .1 .05"/>{limbs}</body></worldbody>'
+      f"{eq}</mujoco>"
     )
     self.assertEqual(mjm.nv, 48)
     mjd = mujoco.MjData(mjm)
     mjd.qvel[6:] = np.sin(np.arange(42))
+    nworld = 4
     out = []
-    on = solver_ce._ON
+    fused, fb_solve = solver._FUSED, solver_c._fb_solve
+    calls = []
     try:
-      for ce in (False, True):
-        solver_ce._ON = ce
+
+      def fb_count(*a, **k):  # (the worlds sent to the fallback)
+        calls.append(int(k["worlds"].numpy().sum()))
+        return fb_solve(*a, **k)
+
+      solver_c._fb_solve = fb_count
+      for on in (False, True):
+        solver._FUSED = on
         m = mjw.put_model(mjm)
-        d = mjw.put_data(mjm, mjd, nworld=2, nconmax=32, njmax=128)
-        if ce:
-          if not solver_ce.preferred(m, d):
-            self.skipTest("native solve off")
+        d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=32, njmax=128)
+        if weld:
+          d.eq_active.assign(np.array([[w % 2 == 0] for w in range(nworld)]))
+        if on:
+          self.assertTrue(solver_c.records_safe(m))
           self.assertIsNotNone(m._msp)
           self.assertGreater(m.nv, solver_cn._SPARSEM_NV)
         for _ in range(60):
           mjw.step(m, d)
         out.append(d.qvel.numpy().copy())
     finally:
-      solver_ce._ON = on
+      solver._FUSED, solver_c._fb_solve = fused, fb_solve
     self.assertGreater(d.nacon.numpy()[0], 0)
+    self.assertEqual(sum(calls) > 0, weld)
     np.testing.assert_allclose(out[1], out[0], atol=2e-3)
 
   @parameterized.parameters(("pyramidal", 8), ("elliptic", 8), ("pyramidal", 4))

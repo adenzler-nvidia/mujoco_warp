@@ -5241,7 +5241,7 @@ def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
   info = _CONTACT_K.get(id(m.body_tree))
   if os.environ.get("MJW_FUSED_HAND") == "0" or not info:
     return False, False
-  if not (solver._FUSED and solver_fused.supported(m, d) and contact_fused_supported(m, d)):
+  if not (solver._FUSED and solver_fused.hand_supported(m, d) and contact_fused_supported(m, d)):
     return False, False
   from mujoco_warp._src import solver_cb  # noqa: PLC0415
   from mujoco_warp._src import solver_ce  # noqa: PLC0415
@@ -5261,7 +5261,7 @@ def hand_mode(m: types.Model, d: types.Data) -> Tuple[bool, bool]:
   # with records lean, myoarm's solve gave NaN)
   from mujoco_warp._src import solver_c  # noqa: PLC0415
 
-  lean = lean and solver_c._fb_static_safe(m)
+  lean = lean and solver_c.records_safe(m)
   return True, lean and getattr(d, "_in_forward", False)  # (a fused solve follows: e.g. not inverse)
 
 
