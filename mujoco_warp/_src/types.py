@@ -2623,6 +2623,17 @@ class Model:
   flex_elem_rodedge: array("nflexelem", wp.vec2i)
   flex_vert_rodelem: array("nflexvert", int)
 
+  def __getattr__(self, name: str):
+    # put_model's private attributes reach copies made with dataclasses.replace (shared body_tree)
+    if name.startswith("_") and not name.startswith("__"):
+      ext = _MODEL_EXT.get(id(self.__dict__.get("body_tree")))
+      if ext is not None and name in ext:
+        return ext[name]
+    raise AttributeError(f"'Model' object has no attribute '{name}'")
+
+
+_MODEL_EXT = {}  # id(body_tree) -> the __dict__ of the Model put_model returned
+
 
 class ContactType(enum.IntFlag):
   """Type of contact.

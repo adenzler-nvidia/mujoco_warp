@@ -5801,7 +5801,7 @@ def _prime_capture(fn, m: Model, d: Data) -> bool:
   capture they become graph allocations, re-allocated and re-zeroed on every launch.
   """
   dev = d.qpos.device
-  key = "_primed_" + fn.__name__
+  key = f"_primed_{fn.__name__}_{id(m)}"  # (per model too: its caches, e.g. solver_cb._m_aux, are built eagerly)
   if getattr(d, key, False) or not dev.is_cuda or not _FAST_PATHS or not _PRIME:
     return False
   if not dev.is_capturing:  # (an eager call allocates them: no copy of Data and eager step inside the capture)

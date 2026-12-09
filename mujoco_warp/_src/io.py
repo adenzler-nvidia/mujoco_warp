@@ -2693,6 +2693,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     )
   _pad_vec3_fields(m, "MJW_PADM")
   warp_util.mark_batched(m)
+  types._MODEL_EXT[id(m.body_tree)] = m.__dict__
   return m
 
 

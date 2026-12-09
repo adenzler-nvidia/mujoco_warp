@@ -5794,8 +5794,12 @@ def _efc_contact_fused(
             invweight = invweight + fri0 * fri0 * invweight
             invweight = invweight * 2.0 * fri0 * fri0 * impratio_invsqrt * impratio_invsqrt
 
+        row_disableflags = opt_disableflags
+        if wp.static(IS_ELLIPTIC and is_discrete):
+          if dimid > 0:  # (the friction rows: the unclamped normal regularization, as make_constraint)
+            row_disableflags = opt_disableflags | DisableBit.REFSAFE
         _efc_row(
-          opt_disableflags,
+          row_disableflags,
           worldid,
           timestep,
           efcid,
