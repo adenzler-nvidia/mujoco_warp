@@ -1622,6 +1622,30 @@ _SCR = {}  # id(d.qacc): (d.qacc, the factor's global scratch)
 PROF = None  # (cycles per phase and world: zones, H, factor, solve, LS setup + search, update)
 
 
+def _scratch(d: types.Data, ntri: int):
+  key = id(d.qacc)
+  if key not in _SCR or _SCR[key][0] is not d.qacc or _SCR[key][1].shape != (d.nworld, ntri):
+    _SCR[key] = (
+      d.qacc,
+      wp.empty((d.nworld, ntri), dtype=float, device=d.qacc.device),
+      wp.empty(d.nworld, dtype=int, device=d.qacc.device),
+      wp.zeros(1, dtype=int, device=d.qacc.device),
+    )
+  return _SCR[key][1:]
+
+
+def prepare(m: types.Model, d: types.Data):
+  """solve's host-side tables and scratch, outside a capture: a conditional fallback body can't read the host or
+  allocate."""
+  _, envcap = _m_aux(m)
+  ntri = m.nv * (m.nv + 1) // 2
+  if not m.is_sparse:
+    envcap = ntri
+  ell = m.opt.cone == types.ConeType.ELLIPTIC
+  if _grow_env(m.nv, d.njmax, ell, _cap_env(m.nv, d.njmax, ell, envcap)) < ntri:
+    _scratch(d, ntri)
+
+
 def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=None):
   """wlist: (worlds, their count, blocks): the blocks stride over the listed worlds only."""
   from mujoco_warp._src import smooth  # noqa: PLC0415
@@ -1638,15 +1662,7 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
   args = (m.nv, d.njmax, m.M_hinit_i.shape[0], warmstart, not smooth.skip_qacc_smooth(m, d), envcap, ell, not m.is_sparse)
   scr = None
   if envcap < ntri:  # (kept off Data: its array set stays the one put_data made)
-    key = id(d.qacc)
-    if key not in _SCR or _SCR[key][0] is not d.qacc or _SCR[key][1].shape != (d.nworld, ntri):
-      _SCR[key] = (
-        d.qacc,
-        wp.empty((d.nworld, ntri), dtype=float, device=d.qacc.device),
-        wp.empty(d.nworld, dtype=int, device=d.qacc.device),
-        wp.zeros(1, dtype=int, device=d.qacc.device),
-      )
-    scr, spill_list, spill_count = _SCR[key][1:]
+    scr, spill_list, spill_count = _scratch(d, ntri)
 
   def launch(kernel, dim, scr, wmask, wl, wc, nblk, sl, sc):
     wp.launch_tiled(

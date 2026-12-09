@@ -1436,6 +1436,10 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
     return None
 
   native = _NATIVE and m.nv <= solver_fused.HAND_NV_MAX
+  if m.nv > solver_fused.NV_MAX:  # (the fallback is solver_cb: its tables before any conditional body runs it)
+    from mujoco_warp._src import solver_cb  # noqa: PLC0415
+
+    solver_cb.prepare(m, d)
   order = None if native else _world_order()  # (native: after the fallback chain is launched, which it overlaps)
   if native:  # (the factorization's tail block in registers; 6-bit dofs in the row map)
     from mujoco_warp._src import solver_cn  # noqa: PLC0415

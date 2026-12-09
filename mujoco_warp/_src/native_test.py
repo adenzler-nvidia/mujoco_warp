@@ -476,32 +476,36 @@ class NativeTest(parameterized.TestCase):
     mjd.qvel[6:] = np.sin(np.arange(42))
     nworld = 4
     out = []
-    fused, fb_solve = solver._FUSED, solver_c._fb_solve
-    calls = []
+    fused = solver._FUSED
     try:
-
-      def fb_count(*a, **k):  # (the worlds sent to the fallback)
-        calls.append(int(k["worlds"].numpy().sum()))
-        return fb_solve(*a, **k)
-
-      solver_c._fb_solve = fb_count
       for on in (False, True):
         solver._FUSED = on
         m = mjw.put_model(mjm)
         d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=32, njmax=128)
-        if weld:
-          d.eq_active.assign(np.array([[w % 2 == 0] for w in range(nworld)]))
+        active = np.array([[weld and w % 2 == 0] for w in range(nworld)])
         if on:
           self.assertTrue(solver_c.records_safe(m))
           self.assertIsNotNone(m._msp)
           self.assertGreater(m.nv, solver_cn._SPARSEM_NV)
-        for _ in range(60):
-          mjw.step(m, d)
+          # (captured with the welds inactive: the fallback's conditional body is recorded without having run, and
+          # may neither allocate nor read the host)
+          with wp.ScopedCapture() as cap:
+            mjw.step(m, d)
+          if weld:
+            d.eq_active.assign(active)
+          for _ in range(60):
+            wp.capture_launch(cap.graph)
+          fallback = solver_c._FALLBACK[id(d.qacc)][2].numpy()[0]
+        else:
+          if weld:
+            d.eq_active.assign(active)
+          for _ in range(60):
+            mjw.step(m, d)
         out.append(d.qvel.numpy().copy())
     finally:
-      solver._FUSED, solver_c._fb_solve = fused, fb_solve
+      solver._FUSED = fused
     self.assertGreater(d.nacon.numpy()[0], 0)
-    self.assertEqual(sum(calls) > 0, weld)
+    self.assertEqual(fallback > 0, weld)
     np.testing.assert_allclose(out[1], out[0], atol=2e-3)
 
   @parameterized.parameters(("pyramidal", 8), ("elliptic", 8), ("pyramidal", 4))
