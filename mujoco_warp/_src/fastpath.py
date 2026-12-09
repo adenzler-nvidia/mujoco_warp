@@ -35,5 +35,8 @@ def generic_only(m: types.Model) -> bool:
 
 
 def default_mixing(m: types.Model) -> bool:
-  """Contact parameters mix by the defaults the native contact kernels implement."""
-  return m.opt.fricmix == types.FricMix.MAX and m.opt.solmix == types.SolMix.AVERAGE
+  """The native contact kernels may rebuild the contacts' parameters from their geoms.
+
+  They mix them by the default rules, and the contacts must be this step's own (Newton writes its own).
+  """
+  return m.opt.run_collision_detection and m.opt.fricmix == types.FricMix.MAX and m.opt.solmix == types.SolMix.AVERAGE
