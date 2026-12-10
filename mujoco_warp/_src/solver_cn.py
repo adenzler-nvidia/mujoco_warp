@@ -4426,6 +4426,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
 
 _BLK_SRC = r"""
 #define NV {NV}
+#define WPB {WPB}
 #define NTRI {NTRI}
 #define NH {NH}
 #define NT {NT}
@@ -4447,9 +4448,13 @@ _BLK_SRC = r"""
 #define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
 #define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
-__shared__ __align__(16) float sL[NTRI];
-__shared__ float sy[NV];
-__shared__ __align__(16) float sbx[2 * (HS + 32)];
+// (WPB worlds per block, a warp each: past the SM's resident block limit for 32-thread blocks)
+__shared__ __align__(16) float sLa[WPB][(NTRI + 3) / 4 * 4];
+__shared__ float sya[WPB][NV];
+__shared__ __align__(16) float sbxa[WPB][2 * (HS + 32)];
+float* const sL = sLa[threadIdx.x >> 5];
+float* const sy = sya[threadIdx.x >> 5];
+float* const sbx = sbxa[threadIdx.x >> 5];
 const int lane = threadIdx.x & 31;
 const int start = AT1(int, block_dof, blk), nc = M_in.shape[1];
 const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
@@ -4475,7 +4480,7 @@ if (lane < NT) AT(float, x_out, w, start + NH + lane) = x1;
 
 
 @cache_kernel
-def chol_block_native(n: int):
+def chol_block_native(n: int, wpb: int = 1):
   """Solves (M + timestep diag) x = y on dense blocks of size n <= 64, a warp each.
 
   _solve_cn's factor: the tail past 32 rows a row per lane, not replicated as in solver_fused._warp_chol.
@@ -4496,6 +4501,7 @@ def chol_block_native(n: int):
     MINVAL=repr(float(types.MJ_MINVAL)),
     FSHRINK=int(os.environ.get("MJW_BLK_FSHRINK", str(int(_FSHRINK_IMPL)))),
     FSHFL=int(os.environ.get("MJW_BLK_FSHFL", "0")),
+    WPB=wpb,
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
   )
 
@@ -4522,7 +4528,10 @@ def chol_block_native(n: int):
     diag_in: wp.array2d[float],
     x_out: wp.array2d[float],
   ):
-    w, blk, lane = wp.tid()
+    wb, blk, lane = wp.tid()
+    w = wb * wp.static(wpb) + lane // 32
+    if w >= y_in.shape[0]:
+      return
     block_solve(w, blk, opt_timestep, M_in, block_elemid, block_dof, y_in, diag_in, x_out)
 
   return kernel

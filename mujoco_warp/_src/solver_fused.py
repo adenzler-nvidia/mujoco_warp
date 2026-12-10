@@ -2696,6 +2696,7 @@ def _chol_solve_block(n: int):
 _BLK_NATIVE = os.environ.get("MJW_BLK_NATIVE", "1") == "1"  # (blocks past NV_MAX: solver_cn's native factor)
 _BLK_MAX = HAND_NV_MAX if _BLK_NATIVE else NV_MAX
 _BLK_NATIVE_MIN = os.environ.get("MJW_BLK_NATIVE_MIN")
+_BLK_WPB = int(os.environ.get("MJW_BLK_WPB", "1"))  # (worlds per block of the native block solve)
 
 
 def _blk_native(n: int, device) -> bool:
@@ -2748,9 +2749,16 @@ def chol_solve_blocks(
     if _blk_native(tile.size, d.qacc.device):
       from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
-      kernel = solver_cn.chol_block_native(tile.size)
-    else:
-      kernel = _chol_solve_block(tile.size)
+      kernel = solver_cn.chol_block_native(tile.size, _BLK_WPB)
+      wp.launch_tiled(
+        kernel,
+        dim=((d.nworld + _BLK_WPB - 1) // _BLK_WPB, tile.adr.size),
+        inputs=[m.opt.timestep, M, _tile_elemid(m, tile), tile.adr, y, diag],
+        outputs=[x],
+        block_dim=32 * _BLK_WPB,
+      )
+      continue
+    kernel = _chol_solve_block(tile.size)
     wp.launch_tiled(
       kernel,
       dim=(d.nworld, tile.adr.size),
