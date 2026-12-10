@@ -106,6 +106,7 @@ def _nwarp(njmax: int) -> int:
 
 
 _VARIANT = [0]  # (solve's split: the warps per world of the launch being set up)
+_GATE = [None]  # (solve's split: the launch's gate, (flag, value it runs at))
 # njmax past this: 8 warps per world when the worlds average more than _SPLIT_ROWS rows (they parallelize the rows,
 # 4 warps leave more worlds per SM: 4 for three_humanoids' 58 rows at njmax 512 +29%, 8 for h8_humanoids' 411 +7%;
 # a choice per world, two launches with the other worlds masked off, was slower than either)
@@ -136,7 +137,7 @@ def _split_flag(
 
 
 def _split_on(m: types.Model, d: types.Data) -> bool:
-  if _NWARP or d.njmax <= _SPLIT_NJ or not d.qacc.device.is_cuda or not m.opt.graph_conditional:
+  if _NWARP or d.njmax <= _SPLIT_NJ or not d.qacc.device.is_cuda:
     return False
   _VARIANT[0] = 8
   try:  # (8 warps' per-dof vectors fit too)
@@ -1585,8 +1586,13 @@ def _solve_cb(
     prof_out: wp.array2d[wp.int64],
     spill_list: wp.array[int],
     spill_count: wp.array[int],
+    gate: wp.array[int],
+    gate_on: int,
   ):
     wid, lane = wp.tid()
+    if gate:  # (solve's split: the launch of the other warp count runs)
+      if gate[0] != gate_on:
+        return
     n = int(1)
     if world_list:  # (a list of worlds: the blocks stride over it)
       n = (world_count[0] - wid + nblk - 1) // nblk
@@ -1714,14 +1720,12 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
     wp.launch(_split_rows, dim=d.nworld, inputs=[d.nefc], outputs=[rows])
     wp.launch(_split_flag, dim=1, inputs=[rows, _SPLIT_ROWS * d.nworld], outputs=[many])
 
-    def variant(nwarp):
-      _VARIANT[0] = nwarp
+    for nwarp in (4, 8):  # (both launch, one returns at once: cheaper than a conditional node, a full barrier)
+      _VARIANT[0], _GATE[0] = nwarp, (many, int(nwarp == 8))
       try:
         _solve(m, d, None, None)
       finally:
-        _VARIANT[0] = 0
-
-    wp.capture_if(many, on_true=lambda: variant(8), on_false=lambda: variant(4))
+        _VARIANT[0], _GATE[0] = 0, None
     return
   _solve(m, d, worlds, wlist)
 
@@ -1744,6 +1748,7 @@ def _solve(m: types.Model, d: types.Data, worlds: wp.array | None, wlist):
     scr, spill_list, spill_count = _scratch(d, ntri)
 
   def launch(kernel, dim, scr, wmask, wl, wc, nblk, sl, sc):
+    gate, gate_on = _GATE[0] if _GATE[0] is not None else (None, 0)
     wp.launch_tiled(
       kernel,
       dim=dim,
@@ -1793,6 +1798,8 @@ def _solve(m: types.Model, d: types.Data, worlds: wp.array | None, wlist):
         PROF,
         sl,
         sc,
+        gate,
+        gate_on,
       ],
       block_dim=32 * _nwarp(d.njmax),
     )
