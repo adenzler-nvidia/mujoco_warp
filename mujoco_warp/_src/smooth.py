@@ -1347,7 +1347,8 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     )
     d._kin_ftf = kin_fac[-1]
     skip64 = kin_cn.skip64_ok(m, d)  # (bit 64 only if this step's implicitfast reads none of its outputs)
-    kernel = kin_cn._kinematics_native(*kin_fac, (), sites, skip64)
+    kwpb = kin_cn.wpb_of(d, frc)
+    kernel = kin_cn._kinematics_native(*kin_fac, (), sites, skip64, kwpb)
   d._kin_vel_done = vel
   d._kin_frc = frc
   d._kin_velderiv = (
@@ -1506,12 +1507,14 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     *extra,
   ]
   if native and kin_cn._BAKE:  # (array layouts as compile-time constants: kin_cn.layout_of)
-    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites, skip64)
+    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites, skip64, kwpb)
+  kw2 = native and kin_cn.kw2_on(d, frc) and getattr(d, "_kin_geom_mode", 0) != 1
+  wpb = kwpb if native and not kw2 and not kin_cn.persist_grid(d) else 1
   wp.launch_tiled(
     kernel,
-    dim=(kin_cn.persist_grid(d) or d.nworld) if native else d.nworld,
+    dim=(kin_cn.persist_grid(d) or (d.nworld + wpb - 1) // wpb) if native else d.nworld,
     inputs=kin_args,
-    block_dim=64 if native and kin_cn.kw2_on(d, frc) and getattr(d, "_kin_geom_mode", 0) != 1 else 32,
+    block_dim=64 if kw2 else 32 * wpb,
   )
 
 

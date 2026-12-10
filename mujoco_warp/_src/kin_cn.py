@@ -1657,6 +1657,18 @@ def persist_grid(d) -> int:
 _KW2_MINB = int(os.environ.get("MJW_KIN_KW2_MINB", "14"))  # experiment: __launch_bounds__ min blocks per SM
 
 
+_WPB_ENV = os.environ.get("MJW_KIN_WPB")
+
+
+def wpb_of(d, frc: bool) -> int:
+  """Worlds per block (solver_fused.blk_wpb); one with two warps per world or persistent warps."""
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  if kw2_on(d, frc) or persist_grid(d):
+    return 1
+  return int(_WPB_ENV) if _WPB_ENV is not None else solver_fused.blk_wpb(d.qpos.device)
+
+
 def kw2_on(d, frc: bool) -> bool:
   dev = d.qpos.device
   if not (frc and dev.is_cuda):
@@ -1670,6 +1682,26 @@ _COMPACT = os.environ.get("MJW_KIN_COMPACT", "1") == "1"  # experiment
 
 _COMPACT2 = os.environ.get("MJW_KIN_COMPACT2", "0") == "1"  # experiment (16 blocks per SM, slower than 15)
 _MONE = os.environ.get("MJW_KIN_MONE", "1") == "1"
+
+
+_WPB_DECLS = (  # (the per-world shared arrays: a slice per warp when blocks hold several worlds)
+  ("__shared__ float sP[3 * NBODY], sQ[4 * NBODY];", (("sP", "3 * NBODY"), ("sQ", "4 * NBODY")), ""),
+  ("__shared__ float qv[NV];", (("qv", "NV"),), ""),
+  ("__shared__ __align__(16) float sh[NSH];", (("sh", "(NSH + 3) / 4 * 4"),), "__align__(16) "),
+  ("__shared__ float sAF[NU > 0 ? NU : 1];", (("sAF", "NU > 0 ? NU : 1"),), ""),
+  ("__shared__ float sMd[NV];", (("sMd", "NV"),), ""),
+)
+
+
+def _wpb_src(src: str, wpb: int) -> str:
+  """wpb worlds per block, one warp each: every shared array a [wpb] slice by warp."""
+  for decl, arrs, align in _WPB_DECLS:
+    if decl not in src:
+      continue
+    new = " ".join(f"__shared__ {align}float {n}_wpb[{wpb}][{size}];" for n, size in arrs)
+    new += " " + " ".join(f"float* const {n} = {n}_wpb[threadIdx.x >> 5];" for n, _ in arrs)
+    src = src.replace(decl, new)
+  return src
 
 
 def _compact_src(src: str) -> str:
@@ -1756,8 +1788,11 @@ def _kinematics_native(
   layout: tuple = (),
   sites: bool = True,
   skip64: bool = True,
+  wpb: int = 1,
 ):
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
+  if kw2 or persist:
+    wpb = 1
   njnt1 = max(njnt, 1)
   nv1 = max(nv, 1)
   o_xanc = 3 * nbody + 4 * nbody + 3 * nbody + 10 * nbody + 10 * nbody + 6 * nv1
@@ -1855,6 +1890,8 @@ def _kinematics_native(
   if layout:
     src = _bake(src, layout)
   src = src.replace("NJNT_REAL", str(njnt)).replace("NV_REAL", str(nv))
+  if wpb > 1:
+    src = _wpb_src(src, wpb)
   for k, v in subs.items():
     src = src.replace(f"@{k}@", str(v))
   assert "@" not in src
@@ -2163,6 +2200,10 @@ def _kinematics_native(
     xfrc_applied_in: wp.array2d[wp.spatial_vector],
   ):
     wid, lane = wp.tid()
+    if wp.static(wpb > 1):
+      wid = wid * wp.static(wpb) + lane // 32
+      if wid >= qpos_in.shape[0]:
+        return
     kin_world(
       wid,
       ngeom,
