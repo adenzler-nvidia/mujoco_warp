@@ -106,29 +106,37 @@ def _nwarp(njmax: int) -> int:
 
 
 _VARIANT = [0]  # (solve's split: the warps per world of the launch being set up)
-# njmax past this: worlds with more than _SPLIT_ROWS rows solve with 8 warps (they parallelize the rows, 4 warps
-# leave more worlds per SM: 4 for three_humanoids at njmax 512 +29%, 8 for h8_humanoids' 411 rows of 512 +6%)
+# njmax past this: 8 warps per world when the worlds average more than _SPLIT_ROWS rows (they parallelize the rows,
+# 4 warps leave more worlds per SM: 4 for three_humanoids' 58 rows at njmax 512 +29%, 8 for h8_humanoids' 411 +7%;
+# a choice per world, two launches with the other worlds masked off, was slower than either)
 _SPLIT_NJ = int(os.environ.get("MJW_CB_SPLIT_NJ", "256"))
 _SPLIT_ROWS = int(os.environ.get("MJW_CB_SPLIT_ROWS", "256"))
 
 
 @wp.kernel
-def _split_worlds(
+def _split_rows(
   # In:
   nefc_in: wp.array[int],
-  rows: int,
   # Out:
-  mask4_out: wp.array[int],
-  mask8_out: wp.array[int],
+  rows_out: wp.array[int],
 ):
   worldid = wp.tid()
-  many = int(nefc_in[worldid] > rows)
-  mask4_out[worldid] = 1 - many
-  mask8_out[worldid] = many
+  wp.atomic_add(rows_out, 0, nefc_in[worldid])  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel
+def _split_flag(
+  # In:
+  rows_in: wp.array[int],
+  limit: int,
+  # Out:
+  many_out: wp.array[int],
+):
+  many_out[0] = int(rows_in[0] > limit)
 
 
 def _split_on(m: types.Model, d: types.Data) -> bool:
-  if _NWARP or d.njmax <= _SPLIT_NJ or not d.qacc.device.is_cuda:
+  if _NWARP or d.njmax <= _SPLIT_NJ or not d.qacc.device.is_cuda or not m.opt.graph_conditional:
     return False
   _VARIANT[0] = 8
   try:  # (8 warps' per-dof vectors fit too)
@@ -137,11 +145,11 @@ def _split_on(m: types.Model, d: types.Data) -> bool:
     _VARIANT[0] = 0
 
 
-def _split_masks(d: types.Data):
-  """Persistent per Data (a conditional graph body allocates nothing): the 4- and 8-warp worlds."""
+def _split_buf(d: types.Data):
+  """Persistent per Data (a conditional graph body allocates nothing): the rows' sum and the 8-warp flag."""
   buf = getattr(d, "_cb_split", None)
-  if buf is None or buf[0].shape[0] != d.nworld:
-    buf = d._cb_split = tuple(wp.zeros(d.nworld, dtype=int, device=d.qacc.device) for _ in range(2))
+  if buf is None:
+    buf = d._cb_split = tuple(wp.zeros(1, dtype=int, device=d.qacc.device) for _ in range(2))
   return buf
 
 
@@ -1698,14 +1706,19 @@ def prepare(m: types.Model, d: types.Data):
 def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=None):
   """wlist: (worlds, their count, blocks): the blocks stride over the listed worlds only."""
   if worlds is None and wlist is None and _split_on(m, d):
-    m4, m8 = _split_masks(d)
-    wp.launch(_split_worlds, dim=d.nworld, inputs=[d.nefc, _SPLIT_ROWS], outputs=[m4, m8])
-    for nwarp, mask in ((8, m8), (4, m4)):  # (a block per world: the scheduler balances, unlike a list's strides)
+    rows, many = _split_buf(d)
+    rows.zero_()
+    wp.launch(_split_rows, dim=d.nworld, inputs=[d.nefc], outputs=[rows])
+    wp.launch(_split_flag, dim=1, inputs=[rows, _SPLIT_ROWS * d.nworld], outputs=[many])
+
+    def variant(nwarp):
       _VARIANT[0] = nwarp
       try:
-        _solve(m, d, mask, None)
+        _solve(m, d, None, None)
       finally:
         _VARIANT[0] = 0
+
+    wp.capture_if(many, on_true=lambda: variant(8), on_false=lambda: variant(4))
     return
   _solve(m, d, worlds, wlist)
 
