@@ -4434,7 +4434,7 @@ _BLK_SRC = r"""
 #define TROW {TROW}
 #define HV {HV}
 #define HS {HS}
-#define FSHFL 0
+#define FSHFL {FSHFL}
 #define FSHRINK {FSHRINK}
 #define FSEG 0
 #define TBLK 0
@@ -4494,7 +4494,8 @@ def chol_block_native(n: int):
     HV=hv,
     HS=4 * hv,
     MINVAL=repr(float(types.MJ_MINVAL)),
-    FSHRINK=int(_FSHRINK_IMPL),
+    FSHRINK=int(os.environ.get("MJW_BLK_FSHRINK", str(int(_FSHRINK_IMPL)))),
+    FSHFL=int(os.environ.get("MJW_BLK_FSHFL", "0")),
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
   )
 
