@@ -790,6 +790,16 @@ _CCD_OVERSUBSCRIBE_WAVES = 2
 _CCD_MINB_ENV = __import__("os").environ.get("MJW_CCD_MINB")
 
 
+_PREFETCH = __import__("os").environ.get("MJW_CCD_PREFETCH", "1") == "1"
+
+
+@wp.func
+def _candidate(collision_order: wp.array[int], i: int) -> int:
+  if collision_order:  # (candidates grouped by geom pair: a warp's lanes run the same pair in other worlds)
+    return collision_order[i]
+  return i
+
+
 def _ccd_min_blocks(device) -> int:
   """Blocks per SM the CCD kernel's registers allow: 4 (255 registers, fewer spills) is 22% faster than 6 on
   franka_threading on L40S, 6 is 6% faster on RTX PRO 6000 (sm_120)."""
@@ -1184,11 +1194,30 @@ def ccd_kernel_builder(
     overflow_out: wp.array[int],
   ):
     tid = wp.tid()
-    for icollision in range(tid, wp.min(ncollision_in[0], naconmax_in), grid_stride_in):
-      collisionid = icollision
-      if collision_order_in:  # (candidates grouped by geom pair: a warp's lanes run the same pair in other worlds)
-        collisionid = collision_order_in[icollision]
-      geoms = collision_pair_in[collisionid]
+    ncand = wp.min(ncollision_in[0], naconmax_in)
+    # the next candidates' ids two strides ahead and their geoms one ahead: their loads overlap this one's work
+    # (each depends on the one before: id, then geoms, then types)
+    next_id = int(0)
+    next_geoms = wp.vec2i(0, 0)
+    next2_id = int(0)
+    if wp.static(_PREFETCH):
+      if tid < ncand:
+        next_id = _candidate(collision_order_in, tid)
+        next_geoms = collision_pair_in[next_id]
+      if tid + grid_stride_in < ncand:
+        next2_id = _candidate(collision_order_in, tid + grid_stride_in)
+    for icollision in range(tid, ncand, grid_stride_in):
+      if wp.static(_PREFETCH):
+        collisionid = next_id
+        geoms = next_geoms
+        if icollision + grid_stride_in < ncand:
+          next_id = next2_id
+          next_geoms = collision_pair_in[next2_id]
+          if icollision + 2 * grid_stride_in < ncand:
+            next2_id = _candidate(collision_order_in, icollision + 2 * grid_stride_in)
+      else:
+        collisionid = _candidate(collision_order_in, icollision)
+        geoms = collision_pair_in[collisionid]
       g1 = geoms[0]
       g2 = geoms[1]
 
