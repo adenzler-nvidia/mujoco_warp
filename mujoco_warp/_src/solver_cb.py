@@ -118,16 +118,13 @@ def _split_worlds(
   nefc_in: wp.array[int],
   rows: int,
   # Out:
-  list4_out: wp.array[int],
-  count4_out: wp.array[int],
-  list8_out: wp.array[int],
-  count8_out: wp.array[int],
+  mask4_out: wp.array[int],
+  mask8_out: wp.array[int],
 ):
   worldid = wp.tid()
-  if nefc_in[worldid] > rows:
-    list8_out[wp.atomic_add(count8_out, 0, 1)] = worldid  # kernel_analyzer: ignore[atomic]
-  else:
-    list4_out[wp.atomic_add(count4_out, 0, 1)] = worldid  # kernel_analyzer: ignore[atomic]
+  many = int(nefc_in[worldid] > rows)
+  mask4_out[worldid] = 1 - many
+  mask8_out[worldid] = many
 
 
 def _split_on(m: types.Model, d: types.Data) -> bool:
@@ -140,12 +137,11 @@ def _split_on(m: types.Model, d: types.Data) -> bool:
     _VARIANT[0] = 0
 
 
-def _split_lists(d: types.Data):
-  """Persistent per Data (a conditional graph body allocates nothing): the 4- and 8-warp world lists, counts."""
+def _split_masks(d: types.Data):
+  """Persistent per Data (a conditional graph body allocates nothing): the 4- and 8-warp worlds."""
   buf = getattr(d, "_cb_split", None)
   if buf is None or buf[0].shape[0] != d.nworld:
-    dev = d.qacc.device
-    buf = d._cb_split = tuple(wp.zeros(n, dtype=int, device=dev) for n in (d.nworld, 1, d.nworld, 1))
+    buf = d._cb_split = tuple(wp.zeros(d.nworld, dtype=int, device=d.qacc.device) for _ in range(2))
   return buf
 
 
@@ -1702,14 +1698,12 @@ def prepare(m: types.Model, d: types.Data):
 def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=None):
   """wlist: (worlds, their count, blocks): the blocks stride over the listed worlds only."""
   if worlds is None and wlist is None and _split_on(m, d):
-    l4, c4, l8, c8 = _split_lists(d)
-    c4.zero_()
-    c8.zero_()
-    wp.launch(_split_worlds, dim=d.nworld, inputs=[d.nefc, _SPLIT_ROWS], outputs=[l4, c4, l8, c8])
-    for nwarp, lst, cnt in ((4, l4, c4), (8, l8, c8)):
+    m4, m8 = _split_masks(d)
+    wp.launch(_split_worlds, dim=d.nworld, inputs=[d.nefc, _SPLIT_ROWS], outputs=[m4, m8])
+    for nwarp, mask in ((8, m8), (4, m4)):  # (a block per world: the scheduler balances, unlike a list's strides)
       _VARIANT[0] = nwarp
       try:
-        _solve(m, d, None, (lst, cnt, None))
+        _solve(m, d, mask, None)
       finally:
         _VARIANT[0] = 0
     return
