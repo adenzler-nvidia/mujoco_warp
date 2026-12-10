@@ -2695,7 +2695,15 @@ def _chol_solve_block(n: int):
 
 _BLK_NATIVE = os.environ.get("MJW_BLK_NATIVE", "1") == "1"  # (blocks past NV_MAX: solver_cn's native factor)
 _BLK_MAX = HAND_NV_MAX if _BLK_NATIVE else NV_MAX
-_BLK_NATIVE_MIN = int(os.environ.get("MJW_BLK_NATIVE_MIN", str(NV_MAX + 1)))  # (smaller: the warp Cholesky)
+_BLK_NATIVE_MIN = os.environ.get("MJW_BLK_NATIVE_MIN")
+
+
+def _blk_native(n: int, device) -> bool:
+  """solver_cn's factor rather than _warp_chol: it doesn't shift a row window every pivot (humanoid's 27 dofs:
+  -17% RTX PRO 6000, -19% L40S); on L40S 36-40 dofs keep the warp Cholesky (+4% native)."""
+  if _BLK_NATIVE_MIN is not None:
+    return n >= int(_BLK_NATIVE_MIN)
+  return _BLK_NATIVE and (n > NV_MAX or n <= 35 or device.arch >= 120)
 
 
 def chol_solve_blocks_supported(m: types.Model, d: types.Data) -> bool:
@@ -2737,7 +2745,7 @@ def chol_solve_blocks(
         block_dim=m.block_dim.small_cholesky,
       )
       continue
-    if tile.size >= _BLK_NATIVE_MIN:
+    if _blk_native(tile.size, d.qacc.device):
       from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
       kernel = solver_cn.chol_block_native(tile.size)
