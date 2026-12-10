@@ -109,10 +109,10 @@ _VARIANT = [0]  # (solve's split: the warps per world of the launch being set up
 _GATE = [None]  # (solve's split: the launch's gate, (flag, value it runs at))
 # njmax past this: 8 warps per world when the worlds' mean rows times nv pass _SPLIT_WORK (the rows and the dofs
 # spread over more lanes; 4 warps leave more worlds per SM): 4 for three_humanoids (58 rows, 81 dofs) +29%, s1
-# (176, 113) +23%; 8 for h6_humanoids (~180-320, 162) +3-6%, h8c (311, 216) +14%. A choice per world, two launches
+# (176, 113) +23%, s2 (212, 113) +5%; 8 for h6_humanoids (~180-320, 162) +3-6%, h8c (146-311, 216) +12-14%. A choice per world, two launches
 # with the other worlds masked off, was slower than either.
 _SPLIT_NJ = int(os.environ.get("MJW_CB_SPLIT_NJ", "256"))
-_SPLIT_WORK = int(os.environ.get("MJW_CB_SPLIT_WORK", "24000"))
+_SPLIT_WORK = int(os.environ.get("MJW_CB_SPLIT_WORK", "27000"))
 
 
 @wp.kernel
