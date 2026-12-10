@@ -108,10 +108,10 @@ def _nwarp(njmax: int) -> int:
 _VARIANT = [0]  # (solve's split: the warps per world of the launch being set up)
 _GATE = [None]  # (solve's split: the launch's gate, (flag, value it runs at))
 # njmax past this: 8 warps per world when the worlds average more than _SPLIT_ROWS rows (they parallelize the rows,
-# 4 warps leave more worlds per SM: 4 for three_humanoids' 58 rows at njmax 512 +29%, 8 for h8_humanoids' 411 +7%;
-# a choice per world, two launches with the other worlds masked off, was slower than either)
+# 4 warps leave more worlds per SM: 4 for three_humanoids' 58 rows at njmax 512 +29%, s1's 176 +23%, 8 for
+# h8c_humanoids' 311 +14%; a choice per world, two launches with the other worlds masked off, was slower than either)
 _SPLIT_NJ = int(os.environ.get("MJW_CB_SPLIT_NJ", "256"))
-_SPLIT_ROWS = int(os.environ.get("MJW_CB_SPLIT_ROWS", "256"))
+_SPLIT_ROWS = int(os.environ.get("MJW_CB_SPLIT_ROWS", "192"))
 
 
 @wp.kernel
