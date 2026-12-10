@@ -1673,7 +1673,9 @@ def kw2_on(d, frc: bool) -> bool:
   dev = d.qpos.device
   if not (frc and dev.is_cuda):
     return False
-  lim = _KW2 if _KW2 >= 0 else (float("inf") if dev.arch >= 100 else 32.0)
+  # (two warps per world only while the worlds leave SMs idle: RTX PRO 6000 at 8192 worlds, one warp is 7-13%
+  # faster on the G1s and multi-humanoids)
+  lim = _KW2 if _KW2 >= 0 else 32.0
   return d.nworld <= lim * dev.sm_count
 
 
