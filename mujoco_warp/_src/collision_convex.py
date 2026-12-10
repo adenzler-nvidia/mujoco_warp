@@ -15,6 +15,7 @@
 
 from typing import Tuple
 
+import numpy as np
 import warp as wp
 
 from mujoco_warp._src import collision_hfield
@@ -1352,12 +1353,16 @@ def _pair_tally(
   # In:
   nthread: int,
   collision_pair_in: wp.array[wp.vec2i],
+  pair_rank_in: wp.array[int],
   # Out:
   count_out: wp.array[int],
 ):
   for cid in range(wp.tid(), wp.min(ncollision_in[0], naconmax_in), nthread):
     p = collision_pair_in[cid]
-    wp.atomic_add(count_out, p[0] * ngeom + p[1], 1)  # kernel_analyzer: ignore[atomic]
+    key = p[0] * ngeom + p[1]
+    if pair_rank_in:
+      key = pair_rank_in[key]
+    wp.atomic_add(count_out, key, 1)  # kernel_analyzer: ignore[atomic]
 
 
 @wp.kernel(enable_backward=False)
@@ -1370,6 +1375,7 @@ def _pair_scatter(
   # In:
   nthread: int,
   collision_pair_in: wp.array[wp.vec2i],
+  pair_rank_in: wp.array[int],
   block_offset_in: wp.array[int],
   # Out:
   offset_out: wp.array[int],
@@ -1378,8 +1384,35 @@ def _pair_scatter(
   for cid in range(wp.tid(), wp.min(ncollision_in[0], naconmax_in), nthread):
     p = collision_pair_in[cid]
     key = p[0] * ngeom + p[1]
+    if pair_rank_in:
+      key = pair_rank_in[key]
     slot = wp.atomic_add(offset_out, key, 1)  # kernel_analyzer: ignore[atomic]
     order_out[slot + block_offset_in[key // _SCAN_TILE]] = cid
+
+
+_LPT = __import__("os").environ.get("MJW_CCD_LPT", "1") == "1"
+_PAIR_RANK = {}  # id(m.geom_type) -> (m.geom_type, rank)
+
+
+def _pair_rank(m: Model) -> wp.array:
+  """Each geom pair's place in the candidate order: the costliest first (mesh hulls by vertex count, then the
+  rest), so a thread's first candidates are the long ones and the launch's tail is short (longest first)."""
+  key = id(m.geom_type)
+  if key not in _PAIR_RANK or _PAIR_RANK[key][0] is not m.geom_type:
+    host = lambda a: a.numpy() if isinstance(a, wp.array) else np.asarray(a)
+    gtype, dataid = host(m.geom_type), host(m.geom_dataid)
+    dataid = dataid[0] if dataid.ndim == 2 else dataid
+    graphadr, graph = host(m.mesh_graphadr), host(m.mesh_graph)
+    cost = np.ones(m.ngeom)
+    for g in range(m.ngeom):
+      if gtype[g] == GeomType.MESH and dataid[g] >= 0:
+        ga = graphadr[dataid[g]]
+        cost[g] = 1 + (graph[ga] if ga >= 0 else host(m.mesh_vertnum)[dataid[g]])
+    pair_cost = (cost[:, None] + cost[None, :]).reshape(-1)
+    rank = np.empty(pair_cost.size, dtype=np.int32)
+    rank[np.argsort(-pair_cost, kind="stable")] = np.arange(pair_cost.size, dtype=np.int32)
+    _PAIR_RANK[key] = (m.geom_type, wp.array(rank, dtype=int, device=m.geom_type.device))
+  return _PAIR_RANK[key][1]
 
 
 def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp.array | None:
@@ -1419,7 +1452,7 @@ def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp
   _, count, offset, order, block_sum, block_offset = buf
   nthread = min(ctx.collision_pair.shape[0], 256 * 8 * d.ncollision.device.sm_count)
   count.zero_()
-  ins = [m.ngeom, d.naconmax, d.ncollision, nthread, ctx.collision_pair]
+  ins = [m.ngeom, d.naconmax, d.ncollision, nthread, ctx.collision_pair, _pair_rank(m) if _LPT else None]
   wp.launch(_pair_tally, dim=nthread, inputs=ins, outputs=[count])
   ntile = (nkey + _SCAN_TILE - 1) // _SCAN_TILE
   wp.launch_tiled(_scan_tiles, dim=ntile, inputs=[count], outputs=[offset, block_sum], block_dim=256)
