@@ -31,8 +31,21 @@ _LSF = os.environ.get("MJW_CN_LSF", "0") == "1"
 # experiment: MuJoCo C's warm-start convergence check (L40S +0.5%, Blackwell -0.3%; few worlds start converged)
 _CERT = os.environ.get("MJW_CN_CERT", "0") == "1"
 _OVF = os.environ.get("MJW_CN_OVF", "1") == "1"  # (iteration overflow flags; 0: compiled out, experiment)
-# the solve's register cap (0: none; -1: 128; Warp 1.20's headers give 129, 2-3% slower on sm_89 and sm_120)
+# the solve's register cap (0: none; -1: _maxreg; Warp 1.20's 129, 2-3% slower on sm_89 and sm_120)
 _MAXREG = int(os.environ.get("MJW_CN_MAXREG", "-1"))
+_WIDE_NV = 40
+
+
+def _maxreg(nv: int) -> int:
+  """Past 40 dofs the spills cost more than the worlds per SM fewer registers give.
+
+  L40S, 168 vs 128 registers: two_humanoids -6%, g1_with_hands -5%, Newton g1 -2%; t1 (29 dofs) +8%.
+  """
+  if _MAXREG >= 0:
+    return _MAXREG
+  return 168 if nv > _WIDE_NV else 128
+
+
 # M (packed) per world in global memory (L1 / L2) rather than shared: more worlds per SM
 _MGLOBAL = os.environ.get("MJW_CN_MGLOBAL") == "1"
 _DUMMYW = os.environ.get("MJW_CN_DUMMYW") == "1"
@@ -3803,7 +3816,7 @@ def launch(
     sparsem,
     m.nM,
     lean_out(m, d),
-    _MAXREG if _MAXREG >= 0 else 128,
+    _maxreg(m.nv),
     hgeo is not None,
     hjq is not None,
     dofs,
@@ -3975,7 +3988,7 @@ def _pw_config(m: types.Model, d: types.Data, nr: int, hk: int, sparsem: bool) -
   stride += a16(nr) + a16((nr + 63) // 64 * 32) + a16(hk)
   dev = d.qacc.device
   cap = int(getattr(dev, "max_shared_memory_per_block", 0) or 101376)
-  regs = _MAXREG if _MAXREG > 0 else 128
+  regs = _maxreg(nv) or 255
   fit = min(cap // (stride * _PW_BLOCKS), 65536 // (32 * regs * _PW_BLOCKS), 32)
   pw = fit if pwarp_env < 0 else min(pwarp_env, fit)
   return (pw, stride) if pw > 0 else (0, 0)
