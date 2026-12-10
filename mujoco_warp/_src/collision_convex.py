@@ -787,7 +787,15 @@ def ccd_hfield_kernel_builder(
 
 
 _CCD_OVERSUBSCRIBE_WAVES = 2
-_CCD_MIN_BLOCKS = int(__import__("os").environ.get("MJW_CCD_MINB", "4"))  # (255 registers: fewer spills)
+_CCD_MINB_ENV = __import__("os").environ.get("MJW_CCD_MINB")
+
+
+def _ccd_min_blocks(device) -> int:
+  """Blocks per SM the CCD kernel's registers allow: 4 (255 registers, fewer spills) is 22% faster than 6 on
+  franka_threading on L40S, 6 is 6% faster on RTX PRO 6000 (sm_120)."""
+  if _CCD_MINB_ENV is not None:
+    return int(_CCD_MINB_ENV)
+  return 6 if device is not None and device.is_cuda and device.arch >= 120 else 4
 
 
 @cache_kernel
@@ -800,6 +808,7 @@ def ccd_kernel_builder(
   geomgeomid: int,
   block_dim: int,
   warn_overflow: int,
+  minb: int = 4,
 ):
   """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
 
@@ -1078,7 +1087,7 @@ def ccd_kernel_builder(
     module_options={"block_dim": block_dim},
     enable_backward=False,
     grid_stride=False,
-    launch_bounds=(block_dim, _CCD_MIN_BLOCKS),
+    launch_bounds=(block_dim, minb),
   )
   def ccd_kernel(
     # Model:
@@ -1439,7 +1448,7 @@ def _ccd_scratch_rows(m: Model, d: Data) -> int:
     return d.naccdmax
   # a thread of the CCD kernel finishes a candidate before it takes the next, so a row per thread
   # of the grid its launch bounds guarantee is enough
-  return min(d.naccdmax, _CCD_OVERSUBSCRIBE_WAVES * m.block_dim.convex_ccd * _CCD_MIN_BLOCKS * device.sm_count)
+  return min(d.naccdmax, _CCD_OVERSUBSCRIBE_WAVES * m.block_dim.convex_ccd * _ccd_min_blocks(device) * device.sm_count)
 
 
 def _convex_scratch_dims(m: Model, collision_table: list[tuple[GeomType, GeomType]]) -> Tuple[int, int, bool, int, int]:
@@ -1654,6 +1663,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         geomgeomid,
         m.block_dim.convex_ccd,
         int(m.opt.warn_overflow),
+        _ccd_min_blocks(d.ncollision.device),
       )
       ccd_grid = ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
       if ctx.epa_vert.shape[0] < d.naccdmax:
