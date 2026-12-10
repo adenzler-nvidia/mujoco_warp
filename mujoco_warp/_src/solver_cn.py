@@ -4499,7 +4499,7 @@ def chol_block_native(n: int, wpb: int = 1):
     HV=hv,
     HS=4 * hv,
     MINVAL=repr(float(types.MJ_MINVAL)),
-    FSHRINK=int(os.environ.get("MJW_BLK_FSHRINK", str(int(_FSHRINK_IMPL)))),
+    FSHRINK=int(os.environ.get("MJW_BLK_FSHRINK", str(int(_FSHRINK_IMPL and n <= 56)))),  # (s3's 59: -5..-14% off)
     FSHFL=int(os.environ.get("MJW_BLK_FSHFL", "0")),
     WPB=wpb,
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
