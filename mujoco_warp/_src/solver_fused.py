@@ -2727,6 +2727,15 @@ def chol_solve_blocks(
 ):
   """Solves (M + timestep diag) x = y on the dense gathered blocks of M (factor_solve_i without the factor)."""
   for tile in m.M_tiles:
+    if tile.elemid.size == 0 and M is d.M and diag is None:  # (qacc_smooth: scalar tiles keep d.qLD, d.qLDiagInv)
+      wp.launch(
+        smooth._small_cholesky_factorize_solve_block(tile.size, False),
+        dim=(d.nworld, tile.adr.size),
+        inputs=[m.dof_treeid, m.M_rowadr, m.qLD_block_adr, M, d.tree_awake, tile.adr, y],
+        outputs=[d.qLDiagInv, x, d.qLD],
+        block_dim=m.block_dim.small_cholesky,
+      )
+      continue
     if tile.size > NV_MAX:
       from mujoco_warp._src import solver_cn  # noqa: PLC0415
 

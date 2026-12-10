@@ -147,10 +147,13 @@ def _split_on(m: types.Model, d: types.Data) -> bool:
 
 def _split_buf(d: types.Data):
   """Persistent per Data (a conditional graph body allocates nothing): the rows' sum and the 8-warp flag."""
-  buf = getattr(d, "_cb_split", None)
-  if buf is None:
-    buf = d._cb_split = tuple(wp.zeros(1, dtype=int, device=d.qacc.device) for _ in range(2))
-  return buf
+  key = id(d.qacc)
+  if key not in _SPLIT_BUF or _SPLIT_BUF[key][0] is not d.qacc:
+    _SPLIT_BUF[key] = (d.qacc, *(wp.zeros(1, dtype=int, device=d.qacc.device) for _ in range(2)))
+  return _SPLIT_BUF[key][1:]
+
+
+_SPLIT_BUF = {}  # id(d.qacc) -> (d.qacc, rows, flag): off Data, whose array set stays the one put_data made
 
 
 # worlds per SM the registers must allow (__launch_bounds__): as many as the shared memory does (-1: that estimate)
