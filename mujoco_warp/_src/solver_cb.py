@@ -107,11 +107,12 @@ def _nwarp(njmax: int) -> int:
 
 _VARIANT = [0]  # (solve's split: the warps per world of the launch being set up)
 _GATE = [None]  # (solve's split: the launch's gate, (flag, value it runs at))
-# njmax past this: 8 warps per world when the worlds average more than _SPLIT_ROWS rows (they parallelize the rows,
-# 4 warps leave more worlds per SM: 4 for three_humanoids' 58 rows at njmax 512 +29%, s1's 176 +23%, 8 for
-# h8c_humanoids' 311 +14%; a choice per world, two launches with the other worlds masked off, was slower than either)
+# njmax past this: 8 warps per world when the worlds' mean rows times nv pass _SPLIT_WORK (the rows and the dofs
+# spread over more lanes; 4 warps leave more worlds per SM): 4 for three_humanoids (58 rows, 81 dofs) +29%, s1
+# (176, 113) +23%; 8 for h6_humanoids (~180-320, 162) +3-6%, h8c (311, 216) +14%. A choice per world, two launches
+# with the other worlds masked off, was slower than either.
 _SPLIT_NJ = int(os.environ.get("MJW_CB_SPLIT_NJ", "256"))
-_SPLIT_ROWS = int(os.environ.get("MJW_CB_SPLIT_ROWS", "192"))
+_SPLIT_WORK = int(os.environ.get("MJW_CB_SPLIT_WORK", "24000"))
 
 
 @wp.kernel
@@ -1718,7 +1719,7 @@ def solve(m: types.Model, d: types.Data, worlds: wp.array | None = None, wlist=N
     rows, many = _split_buf(d)
     rows.zero_()
     wp.launch(_split_rows, dim=d.nworld, inputs=[d.nefc], outputs=[rows])
-    wp.launch(_split_flag, dim=1, inputs=[rows, _SPLIT_ROWS * d.nworld], outputs=[many])
+    wp.launch(_split_flag, dim=1, inputs=[rows, _SPLIT_WORK * d.nworld // m.nv], outputs=[many])
 
     for nwarp in (4, 8):  # (both launch, one returns at once: cheaper than a conditional node, a full barrier)
       _VARIANT[0], _GATE[0] = nwarp, (many, int(nwarp == 8))
