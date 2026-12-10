@@ -2695,6 +2695,7 @@ def _chol_solve_block(n: int):
 
 _BLK_NATIVE = os.environ.get("MJW_BLK_NATIVE", "1") == "1"  # (blocks past NV_MAX: solver_cn's native factor)
 _BLK_MAX = HAND_NV_MAX if _BLK_NATIVE else NV_MAX
+_BLK_NATIVE_MIN = int(os.environ.get("MJW_BLK_NATIVE_MIN", str(NV_MAX + 1)))  # (smaller: the warp Cholesky)
 
 
 def chol_solve_blocks_supported(m: types.Model, d: types.Data) -> bool:
@@ -2736,7 +2737,7 @@ def chol_solve_blocks(
         block_dim=m.block_dim.small_cholesky,
       )
       continue
-    if tile.size > NV_MAX:
+    if tile.size >= _BLK_NATIVE_MIN:
       from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
       kernel = solver_cn.chol_block_native(tile.size)
