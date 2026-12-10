@@ -3215,12 +3215,14 @@ def _implicitfast_fused_launch(m: Model, d: Data):
   tail = getattr(d, "_cn_tail", None)  # (qvel_next, qpos_next, fallback, any_fallback) of the solve's tail
   d._cn_tail = None
   extra = []
+  wpb = 1
   if _IMPL_NATIVE and m.nv <= _IMPL_NV:
     from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
     idiag = getattr(d, "_kin_idiag", None)  # (this step's native kinematics: implicitfast's diagonal)
     d._kin_idiag = None
-    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, tail is not None, idiag is not None)
+    wpb = solver_fused.blk_wpb(d.qvel.device)
+    kernel = solver_cn._implicitfast_native(m.nv, actuation, damper, tail is not None, idiag is not None, (), wpb)
     extra = [tail[2], tail[0], tail[1]] if tail is not None else [None, None, None]
     extra += [idiag, m._madr_tri]
     warm = (_WARM_IMPL or _WEXT != 0.0) and tail is None  # (the warmstart copy here instead of _advance's memcpy)
@@ -3261,9 +3263,9 @@ def _implicitfast_fused_launch(m: Model, d: Data):
     from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
     kernel = solver_cn._implicitfast_native(
-      m.nv, actuation, damper, tail is not None, idiag is not None, kin_cn.layout_of(kernel, impl_args)
+      m.nv, actuation, damper, tail is not None, idiag is not None, kin_cn.layout_of(kernel, impl_args), wpb
     )
-  wp.launch_tiled(kernel, dim=d.nworld, inputs=impl_args, block_dim=32)
+  wp.launch_tiled(kernel, dim=(d.nworld + wpb - 1) // wpb, inputs=impl_args, block_dim=32 * wpb)
   advance(m, d, None, state_done=True)
 
 

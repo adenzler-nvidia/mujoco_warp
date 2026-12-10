@@ -4092,6 +4092,7 @@ def _factor_src() -> str:
 
 _IMPL_SRC = r"""
 #define NV {NV}
+#define WPB {WPB}
 #define NTRI {NTRI}
 #define NH {NH}
 #define NT {NT}
@@ -4147,9 +4148,12 @@ _IMPL_SRC = r"""
 #define J_FREE {J_FREE}
 #define TRN_JOINT {TRN_JOINT}
 #define TRN_JOINTINPARENT {TRN_JOINTINPARENT}
-__shared__ __align__(16) float sL[NTRI];
-__shared__ float sy[NV];
-__shared__ __align__(16) float sbx[2 * (HS + 32)];
+__shared__ __align__(16) float sLa[WPB][(NTRI + 3) / 4 * 4];  // (WPB worlds per block, a warp each)
+__shared__ float sya[WPB][NV];
+__shared__ __align__(16) float sbxa[WPB][2 * (HS + 32)];
+float* const sL = sLa[threadIdx.x >> 5];
+float* const sy = sya[threadIdx.x >> 5];
+float* const sbx = sbxa[threadIdx.x >> 5];
 const int lane = threadIdx.x & 31;
 const int w = wid;
 const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
@@ -4266,7 +4270,9 @@ for (int jn = lane; jn < jnt_type.shape[0]; jn += 32) {{
 
 
 @cache_kernel
-def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = False, idiag: bool = False, layout: tuple = ()):
+def _implicitfast_native(
+  nv: int, actuation: bool, damper: bool, masked: bool = False, idiag: bool = False, layout: tuple = (), wpb: int = 1
+):
   nh = min(nv, 32)
   nt = nv - nh
   hv = (nt + 1 + 3) // 4
@@ -4290,6 +4296,7 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     ACTUATION=int(actuation),
     DAMPER=int(damper),
     IDIAG=int(idiag),
+    WPB=wpb,
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
     FSHFL=int(_FSHFL_IMPL),
     FSHRINK=int(_FSHRINK_IMPL),
@@ -4375,7 +4382,11 @@ def _implicitfast_native(nv: int, actuation: bool, damper: bool, masked: bool = 
     qprev_io: wp.array2d[float],
     wext: float,
   ):
-    wid, lane = wp.tid()
+    wb, lane32 = wp.tid()
+    wid = wb * wp.static(wpb) + lane32 // 32
+    if wid >= qvel.shape[0]:
+      return
+    lane = lane32 % 32
     if qacc_warm_out:  # (forward._advance's warmstart copy: qacc is final, the next solve reads it)
       for i in range(lane, wp.static(nv), 32):
         e = qacc_in[wid, i]
