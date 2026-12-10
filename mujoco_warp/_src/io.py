@@ -843,6 +843,31 @@ def _lowest_common_ancestor(body_parentid: np.ndarray, body1: int, body2: int) -
   return int(body1)
 
 
+_HULL_EXT = __import__("os").environ.get("MJW_HULL_EXT", "1") == "1"
+# the hull-local vertices furthest along +-x, +-y, +-z and the 8 diagonals: the support hill climb's first start
+_HULL_DIRS = np.concatenate(
+  [np.eye(3), -np.eye(3), np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], float) / np.sqrt(3)]
+)
+HULL_NEXT = len(_HULL_DIRS)
+
+
+def _graph_with_extremes(mjm: mujoco.MjModel, graphvert: np.ndarray):
+  """mesh_graph with each mesh's HULL_NEXT extreme vertices after its graph block (offsets in a block unchanged)."""
+  blocks, adr, n = [], np.full(mjm.nmesh, -1, dtype=np.int32), 0
+  for i in range(mjm.nmesh):
+    ga = mjm.mesh_graphadr[i]
+    if ga < 0:
+      continue
+    nv, nf = mjm.mesh_graph[ga], mjm.mesh_graph[ga + 1]
+    size = 2 + 3 * nv + 6 * nf
+    hull = graphvert[mjm.mesh_vertadr[i] : mjm.mesh_vertadr[i] + nv]
+    ext = np.argmax(hull @ _HULL_DIRS.T, axis=0).astype(np.int32)
+    blocks += [mjm.mesh_graph[ga : ga + size], ext]
+    adr[i] = n
+    n += size + HULL_NEXT
+  return np.concatenate(blocks).astype(np.int32), adr
+
+
 def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) -> types.Model:
   """Creates a model on device.
 
@@ -1611,6 +1636,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     numvert = mjm.mesh_graph[graphadr]
     vert_globalid = mjm.mesh_graph[graphadr + 2 + numvert : graphadr + 2 + 2 * numvert]
     m.mesh_graphvert[vertadr : vertadr + numvert] = mjm.mesh_vert[vertadr + vert_globalid]
+  if _HULL_EXT and mjm.nmesh and np.any(mjm.mesh_graphadr >= 0):
+    m.mesh_graph, m.mesh_graphadr = _graph_with_extremes(mjm, m.mesh_graphvert)
+    m.nmeshgraph = m.mesh_graph.size
 
   # filter plugins for only geom plugins, drop the rest
   m.plugin, m.plugin_attr = [], []

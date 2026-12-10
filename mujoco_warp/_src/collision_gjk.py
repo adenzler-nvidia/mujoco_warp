@@ -22,11 +22,14 @@ from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import hillclimb_hull
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.types import GeomType
+from mujoco_warp._src import io as _io
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import mat63
 
 _HILL_NATIVE = __import__("os").environ.get("MJW_HILL_NATIVE", "1") == "1"
+_HULL_EXT = _io._HULL_EXT
+_HULL_NEXT = _io.HULL_NEXT
 
 # TODO(team): improve compile time to enable backward pass
 wp.set_module_options({"enable_backward": False})
@@ -122,6 +125,7 @@ def _discrete_geoms(g1: int, g2: int) -> bool:
 
 
 _HILL_SRC = """
+#define HULL_NEXT @HULL_NEXT@
 #if defined(__CUDA_ARCH__)
 #define HILL_LD(x) __ldg(x)
 #else
@@ -130,7 +134,23 @@ _HILL_SRC = """
 const int* g = graph.data;
 const wp::vec3* v = vert.data + hull;
 int imax = imax0;
-float md = d.c[0] * v[imax].c[0] + d.c[1] * v[imax].c[1] + d.c[2] * v[imax].c[2];
+float md;
+if (imax < 0) {  // (a first call: the best of the hull's extreme vertices after its graph block, io.HULL_NEXT)
+  const int ga = vert_edgeadr - 2;
+  const int* ext = g + ga + 2 + 3 * HILL_LD(g + ga) + 6 * HILL_LD(g + ga + 1);
+  int e[HULL_NEXT];
+#pragma unroll
+  for (int k = 0; k < HULL_NEXT; ++k) e[k] = HILL_LD(ext + k);
+  md = -3.4e38f;
+#pragma unroll
+  for (int k = 0; k < HULL_NEXT; ++k) {
+    const wp::vec3 p = v[e[k]];
+    const float dd = d.c[0] * p.c[0] + d.c[1] * p.c[1] + d.c[2] * p.c[2];
+    if (dd > md) { md = dd; imax = e[k]; }
+  }
+} else {
+  md = d.c[0] * v[imax].c[0] + d.c[1] * v[imax].c[1] + d.c[2] * v[imax].c[2];
+}
 int prev = -1;
 while (imax != prev) {
   prev = imax;
@@ -164,7 +184,7 @@ return imax;
 """
 
 
-@wp.func_native(_HILL_SRC)
+@wp.func_native(_HILL_SRC.replace("@HULL_NEXT@", str(_HULL_NEXT)))
 def _hill_native(
   graph: wp.array[int], vert: wp.array[wp.vec3], vert_edgeadr: int, edge_localid: int, hull: int, imax0: int, d: wp.vec3
 ) -> int:
@@ -231,7 +251,7 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
     elif wp.static(_HILL_NATIVE):
       numvert = geom.graph[geom.graphadr]
       vert_globalid = geom.graphadr + 2 + numvert
-      imax = wp.where(geom.index > -1, geom.index, 0)
+      imax = wp.where(geom.index > -1, geom.index, wp.static(-1 if _HULL_EXT else 0))
       imax = _hill_native(
         geom.graph, geom.graphvert, geom.graphadr + 2, geom.graphadr + 2 + 2 * numvert, geom.vertadr, imax, local_dir
       )
