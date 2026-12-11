@@ -29,6 +29,7 @@ from mujoco_warp._src.collision_core import geom_collision_pair_from_types
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import multiccd_scratch_dims
 from mujoco_warp._src.collision_core import write_contact
+from mujoco_warp._src.collision_gjk import GJKResult
 from mujoco_warp._src.collision_gjk import _gjk_simplex_to_epa
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import epa_phase
@@ -871,6 +872,9 @@ def ccd_kernel_builder(
     collisionid: int,
     lane: int,
     defer: bool,
+    slot: int,
+    gjk_f_io: wp.array2d[float],
+    gjk_i_io: wp.array2d[int],
     epa_list_out: wp.array[int],
     epa_count_out: wp.array[int],
     # Data out:
@@ -904,17 +908,27 @@ def ccd_kernel_builder(
     origin = geom1.pos
     geom1.pos = wp.vec3(0.0)
     geom2.pos = geom2.pos - origin
-    needs_epa, dist, ncollision, w1, w2, gjk_result, geom1, geom2 = gjk_phase(
-      tolerance,
-      cutoff,
-      gjk_iterations,
-      geom1,
-      geom2,
-      geomtype1,
-      geomtype2,
-      geom1.pos,
-      geom2.pos,
-    )
+    if wp.static(phase == 2):  # (phase 1's GJK result: _store_gjk)
+      gjk_result = _load_gjk(gjk_f_io, gjk_i_io, slot)
+      geom1.index = gjk_result.index1
+      geom2.index = gjk_result.index2
+      needs_epa = True
+      dist = gjk_result.dist
+      ncollision = 1
+      w1 = gjk_result.x1
+      w2 = gjk_result.x2
+    else:
+      needs_epa, dist, ncollision, w1, w2, gjk_result, geom1, geom2 = gjk_phase(
+        tolerance,
+        cutoff,
+        gjk_iterations,
+        geom1,
+        geom2,
+        geomtype1,
+        geomtype2,
+        geom1.pos,
+        geom2.pos,
+      )
 
     if wp.static(phase == 1):
       # (EPA on a group of lanes in phase 2 while each thread has at most _EPA_LOAD candidates: then one thread's
@@ -923,6 +937,7 @@ def ccd_kernel_builder(
         k = wp.atomic_add(epa_count_out, 0, 1)  # kernel_analyzer: ignore[atomic]
         if k < epa_list_out.shape[0]:
           epa_list_out[k] = collisionid
+          _store_gjk(gjk_result, k, gjk_f_io, gjk_i_io)
           return
 
     ccdid = int(-1)
@@ -1213,6 +1228,8 @@ def ccd_kernel_builder(
     nccd_in: wp.array[int],
     epa_list_io: wp.array[int],
     epa_count_io: wp.array[int],
+    gjk_f_io: wp.array2d[float],
+    gjk_i_io: wp.array2d[int],
     # Data out:
     contact_dist_out: wp.array[float],
     contact_pos_out: wp.array[wp.vec3],
@@ -1343,6 +1360,9 @@ def ccd_kernel_builder(
         collisionid,
         lane,
         count <= wp.static(_EPA_LOAD) * grid_stride_in,
+        icollision,
+        gjk_f_io,
+        gjk_i_io,
         epa_list_io,
         epa_count_io,
         contact_dist_out,
@@ -1453,6 +1473,57 @@ _EPA_LOAD = int(__import__("os").environ.get("MJW_CCD_EPA_LOAD", "1"))
 _EPA_LIST = {}
 
 
+_GJK_F, _GJK_I = 43, 11  # (GJKResult: dist, x1, x2, the three simplices; dim, the simplex indices, index1 / 2)
+
+
+@wp.func
+def _store_gjk(r: GJKResult, k: int, f: wp.array2d[float], i: wp.array2d[int]):
+  f[k, 0] = r.dist
+  for c in range(3):
+    f[k, 1 + c] = r.x1[c]
+    f[k, 4 + c] = r.x2[c]
+  for a in range(4):
+    for c in range(3):
+      f[k, 7 + 3 * a + c] = r.simplex[a, c]
+      f[k, 19 + 3 * a + c] = r.simplex1[a, c]
+      f[k, 31 + 3 * a + c] = r.simplex2[a, c]
+    i[k, 1 + a] = r.simplex_index1[a]
+    i[k, 5 + a] = r.simplex_index2[a]
+  i[k, 0] = r.dim
+  i[k, 9] = r.index1
+  i[k, 10] = r.index2
+
+
+@wp.func
+def _load_gjk(f: wp.array2d[float], i: wp.array2d[int], k: int) -> GJKResult:
+  r = GJKResult()
+  r.separated = False
+  r.dist = f[k, 0]
+  r.x1 = wp.vec3(f[k, 1], f[k, 2], f[k, 3])
+  r.x2 = wp.vec3(f[k, 4], f[k, 5], f[k, 6])
+  s = mat43()
+  s1 = mat43()
+  s2 = mat43()
+  i1 = wp.vec4i()
+  i2 = wp.vec4i()
+  for a in range(4):
+    for c in range(3):
+      s[a, c] = f[k, 7 + 3 * a + c]
+      s1[a, c] = f[k, 19 + 3 * a + c]
+      s2[a, c] = f[k, 31 + 3 * a + c]
+    i1[a] = i[k, 1 + a]
+    i2[a] = i[k, 5 + a]
+  r.simplex = s
+  r.simplex1 = s1
+  r.simplex2 = s2
+  r.simplex_index1 = i1
+  r.simplex_index2 = i2
+  r.dim = i[k, 0]
+  r.index1 = i[k, 9]
+  r.index2 = i[k, 10]
+  return r
+
+
 def _epa_split(d: Data, ctx: CollisionContext):
   """(list, count) of the candidates that need EPA (ccd_kernel_builder's phases), persistent per Data."""
   dev = d.ncollision.device
@@ -1465,12 +1536,19 @@ def _epa_split(d: Data, ctx: CollisionContext):
     buf = ctx._epa_list  # (this step's earlier pass allocated it in the capture: a conditional pass cannot)
   if buf is None or buf[0] is not d.contact.dist:
     dev = d.ncollision.device
-    buf = (d.contact.dist, wp.zeros(d.naconmax, dtype=int, device=dev), wp.zeros(1, dtype=int, device=dev))
+    n = min(d.naconmax, ctx.epa_vert.shape[0] if ctx is not None else d.naconmax)  # (deferred: fit the grid)
+    buf = (
+      d.contact.dist,
+      wp.zeros(n, dtype=int, device=dev),
+      wp.zeros(1, dtype=int, device=dev),
+      wp.zeros((n, _GJK_F), dtype=float, device=dev),
+      wp.zeros((n, _GJK_I), dtype=int, device=dev),
+    )
     if not wp.get_device(dev).is_capturing:
       _EPA_LIST[key] = buf
     else:
       ctx._epa_list = buf
-  return buf[1], buf[2]
+  return buf[1], buf[2], buf[3], buf[4]
 
 
 def _pair_order(m: Model, d: Data, ctx: CollisionContext, collision_table) -> wp.array | None:
@@ -1761,9 +1839,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         # a scratch row per thread
         ccd_grid = min(ccd_grid, ctx.epa_vert.shape[0])
       split = _epa_split(d, ctx)
-      epa_list = epa_count = None
+      epa_list = epa_count = gjk_f = gjk_i = None
       if split is not None:
-        epa_list, epa_count = split
+        epa_list, epa_count, gjk_f, gjk_i = split
         epa_count.zero_()
         ccd_k = ccd_kernel_builder(
           g1,
@@ -1851,6 +1929,8 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         ctx.nccd,
         epa_list,
         epa_count,
+        gjk_f,
+        gjk_i,
       ]
       wp.launch(
         ccd_k, dim=ccd_grid, block_dim=m.block_dim.convex_ccd, inputs=ccd_inputs, outputs=contact_outputs + [d.overflow]
