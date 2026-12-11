@@ -870,6 +870,7 @@ def ccd_kernel_builder(
     tid: int,
     collisionid: int,
     lane: int,
+    defer: bool,
     epa_list_out: wp.array[int],
     epa_count_out: wp.array[int],
     # Data out:
@@ -916,7 +917,9 @@ def ccd_kernel_builder(
     )
 
     if wp.static(phase == 1):
-      if needs_epa:  # (EPA on a group of lanes in phase 2: one thread's EPA is the launch's longest chain)
+      # (EPA on a group of lanes in phase 2 while each thread has at most _EPA_LOAD candidates: then one thread's
+      # EPA is the launch's longest chain; with more, the grid is busy and the second pass only costs)
+      if needs_epa and defer:
         k = wp.atomic_add(epa_count_out, 0, 1)  # kernel_analyzer: ignore[atomic]
         if k < epa_list_out.shape[0]:
           epa_list_out[k] = collisionid
@@ -1339,6 +1342,7 @@ def ccd_kernel_builder(
         first,
         collisionid,
         lane,
+        count <= wp.static(_EPA_LOAD) * grid_stride_in,
         epa_list_io,
         epa_count_io,
         contact_dist_out,
@@ -1443,6 +1447,7 @@ def _pair_scatter(
 
 _EPA_SPLIT = __import__("os").environ.get("MJW_CCD_EPA_SPLIT", "1") == "1"
 _EPA_G = int(__import__("os").environ.get("MJW_CCD_EPA_G", "8"))  # (lanes per EPA: a power of two up to 32)
+_EPA_LOAD = int(__import__("os").environ.get("MJW_CCD_EPA_LOAD", "1"))
 _EPA_LIST = {}
 
 
