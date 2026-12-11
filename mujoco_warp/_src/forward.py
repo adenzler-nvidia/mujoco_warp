@@ -68,6 +68,77 @@ from mujoco_warp._src.warp_util import taped
 wp.set_module_options({"enable_backward": False})
 
 
+@wp.func
+def next_position(
+  # Data in:
+  qpos_in: wp.array2d[float],
+  # In:
+  jnttype: int,
+  qpos_adr: int,
+  timestep: float,
+  worldid: int,
+  qvel_lin: wp.vec3,
+  qvel_ang: wp.vec3,
+  # Data out:
+  qpos_out: wp.array2d[float],
+):
+  if jnttype == JointType.FREE:
+    qpos_pos = wp.vec3(qpos_in[worldid, qpos_adr], qpos_in[worldid, qpos_adr + 1], qpos_in[worldid, qpos_adr + 2])
+    qpos_new = qpos_pos + timestep * qvel_lin
+
+    qpos_quat = wp.quat(
+      qpos_in[worldid, qpos_adr + 3],
+      qpos_in[worldid, qpos_adr + 4],
+      qpos_in[worldid, qpos_adr + 5],
+      qpos_in[worldid, qpos_adr + 6],
+    )
+    qpos_quat_new = math.quat_integrate(qpos_quat, qvel_ang, timestep)
+
+    qpos_out[worldid, qpos_adr + 0] = qpos_new[0]
+    qpos_out[worldid, qpos_adr + 1] = qpos_new[1]
+    qpos_out[worldid, qpos_adr + 2] = qpos_new[2]
+    qpos_out[worldid, qpos_adr + 3] = qpos_quat_new[0]
+    qpos_out[worldid, qpos_adr + 4] = qpos_quat_new[1]
+    qpos_out[worldid, qpos_adr + 5] = qpos_quat_new[2]
+    qpos_out[worldid, qpos_adr + 6] = qpos_quat_new[3]
+
+  elif jnttype == JointType.BALL:
+    qpos_quat = wp.quat(
+      qpos_in[worldid, qpos_adr + 0],
+      qpos_in[worldid, qpos_adr + 1],
+      qpos_in[worldid, qpos_adr + 2],
+      qpos_in[worldid, qpos_adr + 3],
+    )
+    qpos_quat_new = math.quat_integrate(qpos_quat, qvel_ang, timestep)
+
+    qpos_out[worldid, qpos_adr + 0] = qpos_quat_new[0]
+    qpos_out[worldid, qpos_adr + 1] = qpos_quat_new[1]
+    qpos_out[worldid, qpos_adr + 2] = qpos_quat_new[2]
+    qpos_out[worldid, qpos_adr + 3] = qpos_quat_new[3]
+
+  else:  # HINGE / SLIDE
+    qpos_out[worldid, qpos_adr] = qpos_in[worldid, qpos_adr] + timestep * qvel_lin[0]
+
+
+@wp.func
+def next_velocity(
+  # Data in:
+  qvel_in: wp.array2d[float],
+  # In:
+  worldid: int,
+  dofid: int,
+  timestep: float,
+  qacc_val: float,
+  qacc_scale: float,
+  # Data out:
+  qvel_out: wp.array2d[float],
+) -> float:
+  qvel = qvel_in[worldid, dofid] + qacc_scale * qacc_val * timestep
+  qvel_out[worldid, dofid] = qvel
+  # Return the value for position integration without reading it back from qvel_out.
+  return qvel
+
+
 def check_discrete(m: Model):
   """Validate model configuration for discrete integrator."""
   if m.opt.enableflags & EnableBit.IPC:
@@ -190,16 +261,22 @@ def _next_position(enable_sleep: bool = False):
       if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
         return
 
-    _next_position_jnt(
-      opt_timestep[worldid % opt_timestep.shape[0]],
-      jnt_type[jntid],
-      jnt_qposadr[jntid],
-      jnt_dofadr[jntid],
-      qpos_in[worldid],
-      qvel_in[worldid],
-      qvel_scale_in,
-      qpos_out[worldid],
-    )
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    jnttype = jnt_type[jntid]
+    qpos_adr = jnt_qposadr[jntid]
+    dof_adr = jnt_dofadr[jntid]
+    qvel = qvel_in[worldid]
+    qvel_lin, qvel_ang = wp.vec3(), wp.vec3()
+    if jnttype == JointType.FREE:
+      qvel_lin = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
+      qvel_ang = wp.vec3(qvel[dof_adr + 3], qvel[dof_adr + 4], qvel[dof_adr + 5]) * qvel_scale_in
+      next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
+    elif jnttype == JointType.BALL:
+      qvel_ang = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
+      next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
+    else:
+      qvel_lin = wp.vec3(qvel[dof_adr] * qvel_scale_in, 0.0, 0.0)
+      next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
 
   return kernel
 
@@ -247,7 +324,7 @@ def _next_velocity(
             worldid,
             dofid,
           )
-    qvel_out[worldid, dofid] = qvel_in[worldid, dofid] + qacc_scale_in * qacc * timestep
+    next_velocity(qvel_in, worldid, dofid, timestep, qacc, qacc_scale_in, qvel_out)
 
   return kernel
 
@@ -1542,12 +1619,17 @@ def advance(
   check_badqacc: bool = True,
   qvel_end: Optional[wp.array] = None,
   state_done: bool = False,
+  sensordata_delay: Optional[wp.array] = None,
 ):
   """Advance state and time given activation derivatives and acceleration.
 
   state_done: qvel and qpos are already advanced (the fused implicitfast kernel).
   """
   # TODO(team): can we assume static timesteps?
+
+  # advance history buffers at pre-step state before integration
+  history.insert_ctrl_history(m, d)
+  sensor.advance_sensor_history(m, d, sensordata_delay=sensordata_delay)
 
   _advance_activation(m, d, act_dot)
 
@@ -1818,9 +1900,6 @@ def advance(
       outputs=[d.plastic],
     )
 
-  # advance history buffers before time advance
-  history.insert_ctrl_history(m, d)
-
   side_o = getattr(d, "_side_order", None)  # (solver_c: the next substep's solve order)
   d._side_order = None
   if side_o is not None:
@@ -1834,15 +1913,22 @@ def advance(
 
   if sleep_enabled:
     nslept = sleep.sleep(m, d)
-    can_capture_on_slept = m.opt.graph_conditional and m.nflex == 0 and not m.has_fluid
+    refresh_sensors, can_capture_sensors = sensor.prepare_slept_sensor_refresh(m, d)
+    can_capture_on_slept = m.opt.graph_conditional and m.nflex == 0 and not m.has_fluid and can_capture_sensors
     cfrc_int_in = wp.empty_like(d.cfrc_int) if can_capture_on_slept else None
 
     def _on_slept():
       fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
+      if refresh_sensors is not None:
+        refresh_sensors()
       sleep.update_sleep(m, d)
 
     if can_capture_on_slept:
       wp.capture_if(nslept, on_true=_on_slept)
+    elif refresh_sensors is not None and m.opt.graph_conditional and can_capture_sensors:
+      fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
+      wp.capture_if(nslept, on_true=refresh_sensors)
+      sleep.update_sleep(m, d)
     else:
       _on_slept()
 
@@ -2231,6 +2317,9 @@ def rungekutta4(m: Model, d: Data):
     subtree_com_t0 = None
     xquat_t0 = None
 
+  # pre-evaluate due delayed sensors at stage 0 before sub-stages overwrite d
+  sensordata_delay = sensor.eval_delayed_sensors(m, d)
+
   # stage velocities with the RKMK correction (rates of the rotation vectors of ball and
   # free joints); the first stage has a zero rotation vector, so it needs no correction
   qvel_stage = wp.clone(d.qvel)
@@ -2279,7 +2368,7 @@ def rungekutta4(m: Model, d: Data):
     if xquat_t0 is not None:
       wp.copy(d.xquat, xquat_t0)
 
-  advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False)
+  advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False, sensordata_delay=sensordata_delay)
 
   # effective acceleration of the step (RK weighted combination)
   wp.copy(d.qacc, qacc_rk)
@@ -3385,6 +3474,11 @@ def fwd_position(m: Model, d: Data, factorize: bool = True, skip_transmission: b
     factorize: Flag to factorize inertia matrix.
     skip_transmission: The transmission is computed later (forward's merged actuator kernel).
   """
+  fwd_position_rows(m, d, factorize, True, skip_transmission)
+
+
+def fwd_position_rows(m: Model, d: Data, factorize: bool, island_rows: bool, skip_transmission: bool = False):
+  """fwd_position; island_rows: see constraint.make_constraint_rows."""
   split = smooth.split_collision(m, d)
   d._split_side = None
   if split:  # (small nworld: geoms, broadphase, narrowphase on a side stream next to the full kinematics)
@@ -3471,7 +3565,10 @@ def fwd_position(m: Model, d: Data, factorize: bool = True, skip_transmission: b
   # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
-  constraint.make_constraint(m, d, update_active_dofs=False)
+  if island_rows:
+    constraint.make_constraint(m, d)
+  else:
+    constraint.make_constraint_rows(m, d, False)
 
   # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
   wp.launch(
@@ -5001,6 +5098,21 @@ def _actuator_force_body(
   actuator_force_out[worldid, uid] = force
 
 
+@wp.func
+def scalar_act_dot(dyntype: int, dynprm: vec10, control: float, activation: float, period: float) -> float:
+  """Returns the activation rate for integrator, filter, and muscle dynamics."""
+  if dyntype == DynType.INTEGRATOR:
+    return control
+  if dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
+    # rotational setpoint: filter toward the representative nearest the current act
+    if period > 0.0:
+      control -= period * wp.round((control - activation) / period)
+    return (control - activation) / wp.max(dynprm[0], MJ_MINVAL)
+  if dyntype == DynType.MUSCLE:
+    return util_misc.muscle_dynamics(control, activation, dynprm)
+  return 0.0
+
+
 @cache_kernel
 def _actuator_force(disable_actuator: bool = False):
   @wp.kernel(module="unique", module_options={"enable_backward": False})
@@ -5647,18 +5759,22 @@ def _fwd_acceleration_solve(m: Model, d: Data, enable_sleep: bool, factorize: bo
     smooth.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
 
 
-def _energy_pos(m: Model, d: Data, skip_sensor: bool = False):
-  if m.opt.enableflags & EnableBit.ENERGY:
-    if m.sensor_e_potential == 0 or (m.opt.disableflags & DisableBit.SENSOR) or skip_sensor:  # not computed by sensor
-      sensor.energy_pos(m, d)
-  else:
-    d.energy.zero_()
+def _fwd_pos_energy_and_sensors(m: Model, d: Data, factorize: bool, skip_sensor: bool = False) -> Tuple[bool, bool]:
+  """Run fwd_position, energy prerequisites, and sensor_pos; return (energy, e_kinetic_in_pos)."""
+  energy = bool(m.opt.enableflags & EnableBit.ENERGY)
+  run_sensor = not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR)
+  e_kinetic_in_pos = energy and run_sensor and m.sensor_e_kinetic
 
-
-def _energy_vel(m: Model, d: Data, skip_sensor: bool = False):
-  if m.opt.enableflags & EnableBit.ENERGY:
-    if m.sensor_e_kinetic == 0 or (m.opt.disableflags & DisableBit.SENSOR) or skip_sensor:  # not computed by sensor
+  fwd_position(m, d, factorize=factorize)
+  if energy:
+    sensor.energy_pos(m, d)
+    if e_kinetic_in_pos:
       sensor.energy_vel(m, d)
+  if run_sensor:
+    sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos, clear_energy_if_unused=not energy)
+  elif not energy:
+    d.energy.zero_()
+  return energy, e_kinetic_in_pos
 
 
 def _forward(m: Model, d: Data, skip_sensor: bool = False):
@@ -5690,11 +5806,18 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
     and bool(m.opt.disableflags & DisableBit.SENSOR)
     and not (m.opt.enableflags & EnableBit.ENERGY)
   )
-  if not skip_sensor and not side_zero:
-    d.sensordata.zero_()
-    sensor.sensor_pos(m, d)
+  energy = bool(m.opt.enableflags & EnableBit.ENERGY)
+  run_sensor = not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR)
+  e_kinetic_in_pos = energy and run_sensor and m.sensor_e_kinetic
   if not side_zero:
-    _energy_pos(m, d, skip_sensor)
+    if energy:
+      sensor.energy_pos(m, d)
+      if e_kinetic_in_pos:
+        sensor.energy_vel(m, d)
+    if run_sensor:
+      sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos, clear_energy_if_unused=not energy)
+    elif not energy:
+      d.energy.zero_()
 
   efm_con = (
     passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
@@ -5732,7 +5855,8 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
     )
   if not skip_sensor:
     sensor.sensor_vel(m, d)
-  _energy_vel(m, d, skip_sensor)
+  if energy and not e_kinetic_in_pos:
+    sensor.energy_vel(m, d)
 
   if merged:
     _qfrc_actuator_scatter(m, d)
@@ -5753,7 +5877,7 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
   else:
-    solver.solve(m, d, update_active_dofs=False, efm_con=efm_con)
+    solver.solve(m, d, efm_con=efm_con)
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   d._side_time = None
@@ -5779,12 +5903,10 @@ def _forward_body(m: Model, d: Data, skip_sensor: bool = False):
     d._side_time = side
   if m.opt.integrator == IntegratorType.DISCRETE and not ipc.ipc_skip_constraint(m):
     launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
-  if m.opt.run_rne_postconstraint or (
-    not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
-  ):
+  if m.opt.run_rne_postconstraint:
     smooth.rne_postconstraint(m, d)
   if not skip_sensor:
-    sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+    sensor.sensor_acc(m, d, skip_rne_postconstraint=m.opt.run_rne_postconstraint)
 
 
 def _arrays(obj, out):
@@ -5890,16 +6012,12 @@ def step(m: Model, d: Data):
 def step1(m: Model, d: Data):
   """Advance simulation in two phases: before input is set by user."""
   check_discrete(m)
-  fwd_position(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
-  d.sensordata.zero_()
-  sensor.sensor_pos(m, d)
-
-  _energy_pos(m, d)
+  energy, e_kinetic_in_pos = _fwd_pos_energy_and_sensors(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
 
   fwd_velocity(m, d, skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
   sensor.sensor_vel(m, d)
-
-  _energy_vel(m, d)
+  if energy and not e_kinetic_in_pos:
+    sensor.energy_vel(m, d)
 
   if not (m.opt.disableflags & DisableBit.ACTUATION):
     if m.callback.control:
@@ -5915,15 +6033,15 @@ def step2(m: Model, d: Data):
   fwd_actuation(m, d)
   fwd_acceleration(m, d, efm_con=efm_con)
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, update_active_dofs=False, efm_con=efm_con)
+    solver.solve(m, d, efm_con=efm_con)
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
-  if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
+  if m.opt.run_rne_postconstraint:
     smooth.rne_postconstraint(m, d)
-  sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+  sensor.sensor_acc(m, d, skip_rne_postconstraint=m.opt.run_rne_postconstraint)
 
   # integrate with Euler, implicitfast, or discrete
   if m.opt.integrator in (IntegratorType.IMPLICITFAST, IntegratorType.IMPLICIT):
