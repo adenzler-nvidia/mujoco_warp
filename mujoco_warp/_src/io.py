@@ -2631,8 +2631,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       jt = mjm.jnt_type[mjm.actuator_trnid[i, 0]]
       trn_adr[i] = trn_nnz
       trn_nnz += {int(mujoco.mjtJoint.mjJNT_FREE): 6, int(mujoco.mjtJoint.mjJNT_BALL): 3}.get(int(jt), 1)
-  m._trn_rowadr = wp.array(trn_adr, dtype=int) if nact else None
-  m._trn_nnz = trn_nnz
+  m._trn_rowadr = wp.array(trn_adr, dtype=int) if nact and os.environ.get("MJW_TRN_FIXED", "1") != "0" else None
+  m._trn_nnz = trn_nnz if m._trn_rowadr is not None else 0
   # experiment: per body the dofs of its chain as bits (nv <= 64; contact supports by xor, solver_cn)
   dmask = np.zeros(mjm.nbody, dtype=np.uint64)
   if mjm.nv <= 64:
