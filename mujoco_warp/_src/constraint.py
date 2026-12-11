@@ -8729,9 +8729,14 @@ def island_order_wanted(m: types.Model, d: types.Data) -> bool:
   model, unless the fused paths (MJW_FUSED) take it in world order; sleeping models always."""
   if d.njmax == 0 or not island.island_rows(m):
     return False
-  if m.opt.enableflags & EnableBit.SLEEP or _ISLANDS:
+  if m.opt.enableflags & EnableBit.SLEEP or _ISLANDS or m.nv > _ISLAND_NV:
     return True
   return not (_FUSED_ENV and not fastpath.generic_only(m))
+
+
+# past this many dofs the island solver ahead of the fused world solves (RTX PRO 6000: h8c 2625 -> 2411, h12 1042 ->
+# 930, h16 1508 -> 1369 ns per world-step; h8 at 216 a tie; three_humanoids, s1-s3 below: world 10-20% faster)
+_ISLAND_NV = int(__import__("os").environ.get("MJW_ISLAND_NV", "200"))
 
 
 _FUSED_ENV = __import__("os").environ.get("MJW_FUSED") == "1"
