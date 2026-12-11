@@ -1445,7 +1445,9 @@ def _pair_scatter(
     order_out[slot + block_offset_in[key // _SCAN_TILE]] = cid
 
 
-_EPA_SPLIT = __import__("os").environ.get("MJW_CCD_EPA_SPLIT", "1") == "1"
+# L40S: t1 -10..-18%, aloha_clutter -11..-13%, aloha_pot -16% at 2048 worlds (s1 +7%, apollo +2-4% there); RTX PRO
+# 6000 (sm_120, 6 CCD blocks per SM) within +-4%: off
+_EPA_SPLIT_ENV = __import__("os").environ.get("MJW_CCD_EPA_SPLIT")
 _EPA_G = int(__import__("os").environ.get("MJW_CCD_EPA_G", "8"))  # (lanes per EPA: a power of two up to 32)
 _EPA_LOAD = int(__import__("os").environ.get("MJW_CCD_EPA_LOAD", "1"))
 _EPA_LIST = {}
@@ -1453,7 +1455,9 @@ _EPA_LIST = {}
 
 def _epa_split(d: Data, ctx: CollisionContext):
   """(list, count) of the candidates that need EPA (ccd_kernel_builder's phases), persistent per Data."""
-  if not _EPA_SPLIT or d.ncollision.device.is_cpu:
+  dev = d.ncollision.device
+  on = _EPA_SPLIT_ENV == "1" if _EPA_SPLIT_ENV is not None else (dev.is_cuda and dev.arch < 120)
+  if not on or dev.is_cpu:
     return None
   key = id(d.contact.dist)
   buf = _EPA_LIST.get(key)

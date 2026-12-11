@@ -752,6 +752,48 @@ class CollisionTest(parameterized.TestCase):
     for expected, actual in zip(*contact):
       np.testing.assert_array_equal(actual, expected)
 
+  def test_ccd_epa_split(self):
+    """The candidates that need EPA, deferred to lane groups, give the single launch's contacts."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA only")
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <replicate count="6" offset=".15 0 0" euler="0 0 10">
+            <body>
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=64,
+      nconmax=64,
+    )
+    qpos = d.qpos.numpy()
+    qpos[:, 2::7] += np.linspace(0.0, 0.05, d.nworld)[:, None]
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    contact = []
+    env = collision_convex._EPA_SPLIT_ENV
+    try:
+      for split in ("0", "1"):
+        collision_convex._EPA_SPLIT_ENV = split
+        mjw.collision(m, d)
+        nacon = d.nacon.numpy()[0]
+        worldid, pos, dist = d.contact.worldid.numpy()[:nacon], d.contact.pos.numpy()[:nacon], d.contact.dist.numpy()[:nacon]
+        order = np.lexsort((*pos.T, worldid))
+        contact.append((worldid[order], pos[order], dist[order]))
+      listed = collision_convex._epa_split(d, None)[1].numpy()[0]
+    finally:
+      collision_convex._EPA_SPLIT_ENV = env
+    self.assertGreater(listed, 0)
+    self.assertLess(contact[0][2].min(), 0.0)
+    for expected, actual in zip(*contact):
+      np.testing.assert_array_equal(actual, expected)
+
   def test_native_ccd_disable_does_not_mutate_global_table(self):
     initial_type = MJ_COLLISION_TABLE[(GeomType.BOX, GeomType.BOX)]
     self.assertEqual(initial_type, CollisionType.CONVEX)
