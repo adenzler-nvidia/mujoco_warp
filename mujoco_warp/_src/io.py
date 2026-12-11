@@ -2063,6 +2063,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     elemid = M_elemid[np.maximum(gi, gj), np.minimum(gi, gj)]  # (nblock, sz, sz), -1 if absent
     elemid = np.where(elemid >= 0, elemid, mjm.nC)
     tile.elemid = wp.array(elemid.reshape(-1).astype(np.int32), dtype=int)
+  for tile in scalar_tiles:  # (the gather indices of the scalar tiles too: solver_fused.chol_solve_blocks)
+    starts = np.array(_lay["scalar_tiles"][tile.size], dtype=np.int32)
+    dofs = starts[:, None] + np.arange(tile.size)[None, :]
+    gi, gj = dofs[:, :, None], dofs[:, None, :]
+    elemid = M_elemid[np.maximum(gi, gj), np.minimum(gi, gj)]
+    tile._elemid_scalar = wp.array(np.where(elemid >= 0, elemid, mjm.nC).reshape(-1).astype(np.int32), dtype=int)
 
   # indices for sparse qD_fullm (used in RNE derivatives)
   # D-structure is the full square sparsity pattern (both upper and lower triangle)

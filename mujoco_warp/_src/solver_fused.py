@@ -2723,21 +2723,8 @@ def chol_solve_blocks_supported(m: types.Model, d: types.Data) -> bool:
 
 
 def _tile_elemid(m: types.Model, tile) -> wp.array:
-  """The tile's gather indices; scalar tiles (factor_solve_i's native layout) have none: built here (io.py's)."""
-  if tile.elemid.size > 0:
-    return tile.elemid
-  key = id(tile.adr)
-  if key not in _SCALAR_ELEMID or _SCALAR_ELEMID[key][0] is not tile.adr:
-    elemid = m.M_elemid.numpy() if isinstance(m.M_elemid, wp.array) else np.asarray(m.M_elemid)
-    dofs = tile.adr.numpy()[:, None] + np.arange(tile.size)[None, :]
-    gi, gj = dofs[:, :, None], dofs[:, None, :]
-    e = elemid[np.maximum(gi, gj), np.minimum(gi, gj)]
-    e = wp.array(np.where(e >= 0, e, m.nC).reshape(-1).astype(np.int32), dtype=int, device=tile.adr.device)
-    _SCALAR_ELEMID[key] = (tile.adr, e)
-  return _SCALAR_ELEMID[key][1]
-
-
-_SCALAR_ELEMID = {}  # id(tile.adr) -> (tile.adr, its gather indices)
+  """The tile's gather indices; scalar tiles (factor_solve_i's native layout) carry theirs from put_model."""
+  return tile.elemid if tile.elemid.size > 0 else tile._elemid_scalar
 
 
 def chol_solve_blocks(
