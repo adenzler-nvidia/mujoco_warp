@@ -2622,6 +2622,17 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       m._msp = wp.array(np.concatenate([head, mjm.M_colind]).astype(np.int32), dtype=int)
   # experiment: whether a position-stage sensor reads actuator lengths (forward's merged transmission)
   m._sensor_actpos = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_ACTUATORPOS))
+  # joint transmissions' moment rows at fixed addresses (in actuator order, as MuJoCo), the others after them
+  nact = mjm.actuator_trntype.shape[0]
+  trn_adr = np.full(nact, -1, dtype=np.int32)
+  trn_nnz = 0
+  for i in range(nact):
+    if mjm.actuator_trntype[i] in (mujoco.mjtTrn.mjTRN_JOINT, mujoco.mjtTrn.mjTRN_JOINTINPARENT):
+      jt = mjm.jnt_type[mjm.actuator_trnid[i, 0]]
+      trn_adr[i] = trn_nnz
+      trn_nnz += {mujoco.mjtJoint.mjJNT_FREE: 6, mujoco.mjtJoint.mjJNT_BALL: 3}.get(jt, 1)
+  m._trn_rowadr = wp.array(trn_adr, dtype=int) if nact else None
+  m._trn_nnz = trn_nnz
   # experiment: per body the dofs of its chain as bits (nv <= 64; contact supports by xor, solver_cn)
   dmask = np.zeros(mjm.nbody, dtype=np.uint64)
   if mjm.nv <= 64:
