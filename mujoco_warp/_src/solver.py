@@ -8370,7 +8370,9 @@ def _takes_cb(m: types.Model, d: types.Data) -> bool:
 # solver_cb against the generic solve, timed on the first eager steps of a model past _TUNE_NV dofs: the
 # faster one solves from then on (h8c_humanoids' 216 coupled dofs, ~4 iterations: the generic solve 11-24%
 # faster; h8 / h12: solver_cb 37-49%). Eager timing: these solves take milliseconds; launches hide behind them.
-_TUNE = os.environ.get("MJW_SOLVER_TUNE", "1") == "1"
+# (off: one state decides, and h8c's winner changes along a run: testspeed's first step picks the generic solve,
+# 17% slower on L40S over its 1000 steps; at the state after 100 steps it is 12-29% faster)
+_TUNE = os.environ.get("MJW_SOLVER_TUNE", "0") == "1"
 _TUNE_NV = int(os.environ.get("MJW_SOLVER_TUNE_NV", "64"))
 _TUNE_STEPS = 3  # (timed calls, after one untimed: the first compiles)
 _TUNE_MARGIN = 0.85  # (the generic solve must be this much faster: one state decides; h8c at step 0 vs later)

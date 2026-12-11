@@ -116,6 +116,9 @@ class NativeTest(parameterized.TestCase):
     d = mjw.put_data(mjm, mjd, nworld=4, nconmax=8 * nbox, njmax=24 * nbox)
     if not (solver._FUSED and solver_cb.supported(m, d)):
       self.skipTest("solver_cb off (MJW_FUSED)")
+    tune = solver._TUNE
+    solver._TUNE = True
+    self.addCleanup(setattr, solver, "_TUNE", tune)
     self.assertGreater(m.nv, solver._TUNE_NV)
     for _ in range(10):  # (the stack settles: contacts)
       mjw.step(m, d)
