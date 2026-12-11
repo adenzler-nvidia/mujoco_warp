@@ -95,6 +95,56 @@ class NativeTest(parameterized.TestCase):
     self.assertGreater(d.nacon.numpy()[0], 2 * nbox)
     np.testing.assert_allclose(out[1], out[0], rtol=1e-3, atol=1e-3)
 
+  def test_solver_tune(self):
+    """Past _TUNE_NV dofs the first eager solve times solver_cb against the generic solve and keeps its pick;
+    the timing call leaves solver_cb's result."""
+    from unittest import mock  # noqa: PLC0415
+
+    from mujoco_warp._src import solver  # noqa: PLC0415
+    from mujoco_warp._src import solver_cb  # noqa: PLC0415
+
+    nbox = 12  # (72 dofs)
+    boxes = "".join(
+      f'<body pos="{0.05 * (i % 2)} 0 {0.099 + 0.199 * i}"><freejoint/><geom type="box" size=".1 .1 .1"/></body>'
+      for i in range(nbox)
+    )
+    mjm = mujoco.MjModel.from_xml_string(
+      f'<mujoco><option jacobian="sparse"/><worldbody><geom type="plane" size="5 5 .1"/>{boxes}</worldbody></mujoco>'
+    )
+    mjd = mujoco.MjData(mjm)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=4, nconmax=8 * nbox, njmax=24 * nbox)
+    if not (solver._FUSED and solver_cb.supported(m, d)):
+      self.skipTest("solver_cb off (MJW_FUSED)")
+    self.assertGreater(m.nv, solver._TUNE_NV)
+    for _ in range(10):  # (the stack settles: contacts)
+      mjw.step(m, d)
+    solver._TUNED.pop(id(m.M_colind), None)
+    state = {k: getattr(d, k).numpy().copy() for k in ("qpos", "qvel", "qacc_warmstart")}
+
+    def restore():
+      for k, v in state.items():
+        getattr(d, k).assign(v)
+
+    mjw.forward(m, d)  # (times both, keeps solver_cb's result)
+    tuned = d.qacc.numpy().copy()
+    e = solver._TUNED[id(m.M_colind)]
+    self.assertIn(e[4], ("cb", "generic"))
+    self.assertGreater(e[2], 0.0)
+    self.assertGreater(e[3], 0.0)
+    calls = []
+    orig = solver_cb.solve
+    with mock.patch.object(solver_cb, "solve", lambda *a, **k: (calls.append(1), orig(*a, **k))[1]):
+      for pick in ("cb", "generic"):
+        e[4] = pick
+        restore()
+        calls.clear()
+        mjw.forward(m, d)
+        self.assertEqual(bool(calls), pick == "cb")
+        self.assertEqual(solver._takes_cb(m, d), pick == "cb")
+        if pick == "cb":
+          np.testing.assert_allclose(d.qacc.numpy(), tuned, rtol=1e-4, atol=1e-4)  # (solver_cb run twice: 1e-5)
+
   def test_euler_damping_blocks(self):
     """Euler's implicit damping on a tree's gathered block (the damping added as M is gathered): as MuJoCo C."""
     from mujoco_warp._src import solver_fused  # noqa: PLC0415

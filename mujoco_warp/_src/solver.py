@@ -8364,7 +8364,50 @@ def _takes_cb(m: types.Model, d: types.Data) -> bool:
     return False
   if _FUSED and not taped() and solver_fused.supported(m, d):
     return False
-  return bool(_FUSED and solver_cb.supported(m, d))
+  return bool(_FUSED and solver_cb.supported(m, d) and _cb_tune(m, d) != "generic")
+
+
+# solver_cb against the generic solve, timed on the first eager steps of a model past _TUNE_NV dofs: the
+# faster one solves from then on (h8c_humanoids' 216 coupled dofs, ~4 iterations: the generic solve 11-24%
+# faster; h8 / h12: solver_cb 37-49%). Eager timing: these solves take milliseconds; launches hide behind them.
+_TUNE = os.environ.get("MJW_SOLVER_TUNE", "1") == "1"
+_TUNE_NV = int(os.environ.get("MJW_SOLVER_TUNE_NV", "64"))
+_TUNE_STEPS = 3  # (timed calls, after one untimed: the first compiles)
+_TUNE_MARGIN = 0.95  # (the generic solve must be this much faster)
+_TUNED = {}  # id(m.M_colind) -> [m.M_colind, calls, cb time, generic time, decision or None]
+
+
+def _cb_tune(m: types.Model, d: types.Data) -> str:
+  """ "cb", "generic", or "measure" (this eager call times both)."""
+  if not _TUNE or m.nv <= _TUNE_NV or not d.qacc.device.is_cuda:
+    return "cb"
+  e = _TUNED.get(id(m.M_colind))
+  if e is None or e[0] is not m.M_colind:
+    e = _TUNED[id(m.M_colind)] = [m.M_colind, 0, 0.0, 0.0, None]
+  if e[4] is not None:
+    return e[4]
+  if d.qacc.device.is_capturing:
+    return "cb"
+  return "measure"
+
+
+def _cb_measure(m: types.Model, d: types.Data):
+  """Both solves on this step's rows, _TUNE_STEPS times after an untimed pair (the first compiles): solver_cb's
+  result stays. One call decides, so a graph captured right away (its priming step) gets the faster solve."""
+  e = _TUNED[id(m.M_colind)]
+  for k in range(_TUNE_STEPS + 1):
+    ev = [wp.Event(enable_timing=True) for _ in range(3)]
+    wp.record_event(ev[0])
+    _solve(m, d, create_solver_context(m, d, inplace_cholesky=True))
+    wp.record_event(ev[1])
+    solver_cb.solve(m, d)
+    wp.record_event(ev[2])
+    wp.synchronize_event(ev[2])
+    if k > 0:
+      e[3] += wp.get_event_elapsed_time(ev[0], ev[1])
+      e[2] += wp.get_event_elapsed_time(ev[1], ev[2])
+  e[1] = _TUNE_STEPS
+  e[4] = "generic" if e[3] < _TUNE_MARGIN * e[2] else "cb"
 
 
 @dataclasses.dataclass
@@ -9029,8 +9072,11 @@ def solve(
     solver_c.solve_c(m, d)
   elif default and _FUSED and not taped() and solver_fused.supported(m, d):
     solver_fused.solve_fused(m, d)
-  elif default and _FUSED and solver_cb.supported(m, d):
-    solver_cb.solve(m, d)
+  elif default and _FUSED and solver_cb.supported(m, d) and (tune := _cb_tune(m, d)) != "generic":
+    if tune == "measure":
+      _cb_measure(m, d)
+    else:
+      solver_cb.solve(m, d)
   else:
     if ctx is None:
       ctx = create_solver_context(m, d, inplace_cholesky=True)
