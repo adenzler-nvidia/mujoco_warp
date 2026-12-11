@@ -2627,10 +2627,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   trn_adr = np.full(nact, -1, dtype=np.int32)
   trn_nnz = 0
   for i in range(nact):
-    if mjm.actuator_trntype[i] in (mujoco.mjtTrn.mjTRN_JOINT, mujoco.mjtTrn.mjTRN_JOINTINPARENT):
+    if int(mjm.actuator_trntype[i]) in (int(mujoco.mjtTrn.mjTRN_JOINT), int(mujoco.mjtTrn.mjTRN_JOINTINPARENT)):
       jt = mjm.jnt_type[mjm.actuator_trnid[i, 0]]
       trn_adr[i] = trn_nnz
-      trn_nnz += {mujoco.mjtJoint.mjJNT_FREE: 6, mujoco.mjtJoint.mjJNT_BALL: 3}.get(jt, 1)
+      trn_nnz += {int(mujoco.mjtJoint.mjJNT_FREE): 6, int(mujoco.mjtJoint.mjJNT_BALL): 3}.get(int(jt), 1)
   m._trn_rowadr = wp.array(trn_adr, dtype=int) if nact else None
   m._trn_nnz = trn_nnz
   # experiment: per body the dofs of its chain as bits (nv <= 64; contact supports by xor, solver_cn)

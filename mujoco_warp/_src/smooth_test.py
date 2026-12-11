@@ -1445,6 +1445,59 @@ class SmoothTest(parameterized.TestCase):
     _assert_eq(d.actuator_length.numpy()[0], mjd.actuator_length, "actuator_length")
     _assert_eq(actuator_moment, mj_actuator_moment, "actuator_moment")
 
+  def test_transmission_fixed_rowadr(self):
+    """Joint transmissions' moment rows at MuJoCo's addresses, the others' rows after them."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="s0"/>
+          <body>
+            <freejoint name="f"/>
+            <geom size=".1"/>
+            <site name="s1" pos=".1 0 0"/>
+            <body pos=".3 0 0">
+              <joint name="b" type="ball"/>
+              <geom size=".1"/>
+              <body pos=".3 0 0">
+                <joint name="h" axis="0 1 0"/>
+                <geom size=".1"/>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+        <tendon><spatial name="t"><site site="s0"/><site site="s1"/></spatial></tendon>
+        <actuator>
+          <motor joint="h"/>
+          <motor tendon="t"/>
+          <motor joint="f" gear="1 2 3 4 5 6"/>
+          <motor joint="b" gear="1 2 3 0 0 0"/>
+        </actuator>
+      </mujoco>
+      """,
+      qvel_noise=0.1,
+      nworld=2,
+    )
+    np.testing.assert_array_equal(m._trn_rowadr.numpy(), [0, -1, 1, 7])
+    d.moment_rowadr.fill_(-1)
+    mjw.transmission(m, d)
+    for w in range(2):
+      rowadr = d.moment_rowadr.numpy()[w]
+      np.testing.assert_array_equal(rowadr[[0, 2, 3]], [0, 1, 7])
+      self.assertEqual(rowadr[1], 10)
+      actuator_moment = np.zeros((mjm.nu, mjm.nv))
+      mujoco.mju_sparse2dense(
+        actuator_moment,
+        d.actuator_moment.numpy()[w],
+        d.moment_rownnz.numpy()[w],
+        rowadr,
+        d.moment_colind.numpy()[w],
+      )
+      mj_actuator_moment = np.zeros((mjm.nu, mjm.nv))
+      mujoco.mju_sparse2dense(mj_actuator_moment, mjd.actuator_moment, mjd.moment_rownnz, mjd.moment_rowadr, mjd.moment_colind)
+      if w == 0:
+        _assert_eq(actuator_moment, mj_actuator_moment, "actuator_moment")
+
   @parameterized.parameters(1, 2)
   def test_transmission_refsite_quat(self, nworld):
     """Tests refsite rotational transmission with non-identity body and site quaternions."""
