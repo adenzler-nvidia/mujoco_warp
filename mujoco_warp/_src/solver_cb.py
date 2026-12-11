@@ -36,6 +36,7 @@ _ON = os.environ.get("MJW_CB", "1") == "1"
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
 _PREFER = os.environ.get("MJW_CB_PREFER", "0") == "1"  # (experiment: models with rows the native solve can't take; myoarm +34%)
+_PFH = os.environ.get("MJW_CB_PFH", "1") == "1"  # (H assembly: each row's entries loaded a row ahead)
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "0"))  # (warps per world; 0: _nwarp)
 
 
@@ -809,18 +810,50 @@ woodbury_retry:
 #pragma unroll
     for (int t = 0; t < RT; t++) {  // (each warp its rows one at a time, the lanes over the row's entry pairs)
       fq[t] = RID(t) < nefc && rs[t] == S_QUAD;
-      for (unsigned b = __ballot_sync(FULL, fq[t]); b; b &= b - 1) {
+      unsigned b0 = __ballot_sync(FULL, fq[t]);
+      int pcq = 0;  // (PFH: the next row's entries, loaded a row ahead of their use)
+      float pvq = 0.f;
+      if (PFH && b0) {
+        const int l = __ffs(b0) - 1;
+        const int n = __shfl_sync(FULL, rn[t], l), a = __shfl_sync(FULL, ra[t], l);
+        if (lane < n && n <= 32) {
+          pcq = JC_(a + lane);
+          pvq = JV(a + lane);
+        }
+      }
+      for (unsigned b = b0; b; b &= b - 1) {
         const int l = __ffs(b) - 1;
         const float D = __shfl_sync(FULL, rD[t], l);
         const int n = __shfl_sync(FULL, rn[t], l), a = __shfl_sync(FULL, ra[t], l);
         if (HSHFL && n <= 32) {  // (the row's entries loaded once, lane q its q-th; the pairs by shuffles)
           int cq = 0, roq = 0;
           float vq = 0.f;
+#if PFH
+          if (lane < n) {
+            cq = pcq;
+            vq = sqrtf(D) * pvq;
+          }
+          {
+            const unsigned b2 = b & (b - 1);
+            pcq = 0;
+            pvq = 0.f;
+            if (b2) {
+              const int l2 = __ffs(b2) - 1;
+              const int n2 = __shfl_sync(FULL, rn[t], l2), a2 = __shfl_sync(FULL, ra[t], l2);
+              if (lane < n2 && n2 <= 32) {
+                pcq = JC_(a2 + lane);
+                pvq = JV(a2 + lane);
+              }
+            }
+          }
+          if (lane < n) roq = sRo[cq];
+#else
           if (lane < n) {
             cq = JC_(a + lane);
             vq = sqrtf(D) * JV(a + lane);
             roq = sRo[cq];
           }
+#endif
           const int np = n * (n + 1) / 2;
           for (int p0 = 0; p0 < np; p0 += 32) {  // (all lanes: the shuffles need them)
             const int pq = min(p0 + lane, np - 1);
@@ -1465,7 +1498,7 @@ def _solve_cb(
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n#define ENVSCAN {int(_ENVSCAN)}\n#define JTFF {int(_JTFF)}\n"
-    f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
+    f"#define PFH {int(_PFH)}\n#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
   src += (
