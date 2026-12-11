@@ -8373,7 +8373,7 @@ def _takes_cb(m: types.Model, d: types.Data) -> bool:
 _TUNE = os.environ.get("MJW_SOLVER_TUNE", "1") == "1"
 _TUNE_NV = int(os.environ.get("MJW_SOLVER_TUNE_NV", "64"))
 _TUNE_STEPS = 3  # (timed calls, after one untimed: the first compiles)
-_TUNE_MARGIN = 0.95  # (the generic solve must be this much faster)
+_TUNE_MARGIN = 0.85  # (the generic solve must be this much faster: one state decides; h8c at step 0 vs later)
 _TUNED = {}  # id(m.M_colind) -> [m.M_colind, calls, cb time, generic time, decision or None]
 
 
