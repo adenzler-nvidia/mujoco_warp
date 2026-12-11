@@ -33,6 +33,21 @@ def _fwd_position(m, d):
   forward.fwd_position_rows(m, d, True, False)
 
 
+def setUpModule():
+  # (the fused paths keep world-ordered rows below constraint._ISLAND_NV: these tests need island order)
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  global _ISLANDS
+  _ISLANDS = constraint._ISLANDS
+  constraint._ISLANDS = True
+
+
+def tearDownModule():
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  constraint._ISLANDS = _ISLANDS
+
+
 class IslandDiscoveryTopologyTest(absltest.TestCase):
   """Tests island discovery across fundamental graph topologies."""
 

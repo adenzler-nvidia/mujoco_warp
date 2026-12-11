@@ -187,6 +187,21 @@ _ROWS_XML = """
 """
 
 
+def setUpModule():
+  # (the fused paths keep world-ordered rows below constraint._ISLAND_NV: these tests need island order)
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  global _ISLANDS
+  _ISLANDS = constraint._ISLANDS
+  constraint._ISLANDS = True
+
+
+def tearDownModule():
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  constraint._ISLANDS = _ISLANDS
+
+
 class IslandSolverTest(parameterized.TestCase):
   def test_rows_in_island_order(self):
     """Island-mode constraint rows: the same rows, grouped by island, and the same islands."""
