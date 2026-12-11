@@ -36,6 +36,7 @@ _ON = os.environ.get("MJW_CB", "1") == "1"
 _MIN_NV = int(os.environ.get("MJW_CB_MIN_NV", "41"))  # (below: the native and fused solves)
 _LS_MAX = 40
 _PREFER = os.environ.get("MJW_CB_PREFER", "0") == "1"  # (experiment: models with rows the native solve can't take; myoarm +34%)
+_ILP = os.environ.get("MJW_CB_ILP", "1") == "1"  # (row / M dot products in four chains)
 _NWARP = int(os.environ.get("MJW_CB_WARPS", "0"))  # (warps per world; 0: _nwarp)
 
 
@@ -288,18 +289,46 @@ auto mulm = [&](const float* x, float* out) {
   __syncthreads();
   for (int i = tid; i < NV; i += NT) {
     const int a = A1(int, M_rowadr, i), n = A1(int, M_rownnz, i);
-    float s = 0.f;
-    for (int q = 0; q < n; q++) s += MV(a + q) * x[A1(int, M_colind, a + q)];
-    for (int q = A1(int, M_tadr, i); q < A1(int, M_tadr, i + 1); q++) s += MV(A1(int, M_tm, q)) * x[A1(int, M_tk, q)];
-    out[i] = s;
+    float s = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;  // (four chains in flight)
+    int q = 0;
+#if ILP
+    for (; q + 3 < n; q += 4) {
+      s += MV(a + q) * x[A1(int, M_colind, a + q)];
+      s1 += MV(a + q + 1) * x[A1(int, M_colind, a + q + 1)];
+      s2 += MV(a + q + 2) * x[A1(int, M_colind, a + q + 2)];
+      s3 += MV(a + q + 3) * x[A1(int, M_colind, a + q + 3)];
+    }
+#endif
+    for (; q < n; q++) s += MV(a + q) * x[A1(int, M_colind, a + q)];
+    q = A1(int, M_tadr, i);
+    const int q1 = A1(int, M_tadr, i + 1);
+#if ILP
+    for (; q + 3 < q1; q += 4) {
+      s += MV(A1(int, M_tm, q)) * x[A1(int, M_tk, q)];
+      s1 += MV(A1(int, M_tm, q + 1)) * x[A1(int, M_tk, q + 1)];
+      s2 += MV(A1(int, M_tm, q + 2)) * x[A1(int, M_tk, q + 2)];
+      s3 += MV(A1(int, M_tm, q + 3)) * x[A1(int, M_tk, q + 3)];
+    }
+#endif
+    for (; q < q1; q++) s += MV(A1(int, M_tm, q)) * x[A1(int, M_tk, q)];
+    out[i] = (s + s1) + (s2 + s3);
   }
   __syncthreads();
 };
 // J x for a row of n entries from a (sparse)
 auto jrow = [&](int n, int a, const float* x) {
-  float s = 0.f;
-  for (int q = 0; q < n; q++) s += JV(a + q) * x[JC_(a + q)];
-  return s;
+  float s = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;  // (four chains in flight)
+  int q = 0;
+#if ILP
+  for (; q + 3 < n; q += 4) {
+    s += JV(a + q) * x[JC_(a + q)];
+    s1 += JV(a + q + 1) * x[JC_(a + q + 1)];
+    s2 += JV(a + q + 2) * x[JC_(a + q + 2)];
+    s3 += JV(a + q + 3) * x[JC_(a + q + 3)];
+  }
+#endif
+  for (; q < n; q++) s += JV(a + q) * x[JC_(a + q)];
+  return (s + s1) + (s2 + s3);
 };
 auto kind = [&](int r) { return r < ne ? 0 : (r < ne + nf ? 1 : 2); };
 // piecewise row: force-side derivative ds, curvature dd, zone
@@ -1465,7 +1494,7 @@ def _solve_cb(
     f"#define NV {nv}\n#define NTRI {ntri}\n#define ENVCAP {envcap}\n#define NJ {njmax}\n#define RT {rt}\n#define NDL {(nv + nt - 1) // nt}\n"
     f"#define ELL {int(ell)}\n#define DENSE {int(dense)}\n#define NWARP {nwarp}\n#define CAP {_CAP}\n#define UPD {int(_UPD)}\n#define UPAR {int(_UPAR)}\n"
     f"#define NMC {nmc}\n#define JC {jc}\n#define SLS {int(sls)}\n#define HSHFL {int(_HSHFL)}\n#define ROWB {int(_ROWB)}\n#define ENVSCAN {int(_ENVSCAN)}\n#define JTFF {int(_JTFF)}\n"
-    f"#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
+    f"#define ILP {int(_ILP)}\n#define LS_MAX {_LS_MAX}\n#define WARMSTART {int(warmstart)}\n#define RUN_QS {int(run_qacc_smooth)}\n"
     f"#define OVF_IT {int(types.OverflowType.ITERATIONS)}\n#define OVF_LS {int(types.OverflowType.LS_ITERATIONS)}\n"
   )
   src += (
