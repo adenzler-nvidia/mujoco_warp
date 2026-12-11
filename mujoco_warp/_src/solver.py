@@ -2439,6 +2439,9 @@ def _solve_init_search_cg_tiled(proximal: bool = False):
   return kernel
 
 
+# Deliberately Warp-only: MuJoCo C updates its Cholesky factor incrementally, so an iteration is
+# cheap and the rank-1 update and downdate per jump cost more than the saved iterations. Here an
+# iteration rebuilds and refactors H. The iterates differ from C; the converged solution does not.
 @wp.func
 def _band_jump_weight(
   # Model:
