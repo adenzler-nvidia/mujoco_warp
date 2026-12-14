@@ -77,6 +77,7 @@ def _island_pool_size(nv: int, ntree: int, tile: int) -> tuple[int, int]:
 
 # persistent blocks per SM of the group kernels
 _BLOCKS_PER_SM = 32
+_COND = __import__("os").environ.get("MJW_ISL_CN_COND", "1") == "1"  # (the island kernels behind a graph conditional)
 # threads of a block of the group kernels (seed and dense rows' H), and of a megakernel block
 _GROUP_BLOCK_DIM = 64
 _MEGAKERNEL_BLOCK_DIM = 32
@@ -172,6 +173,8 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
     group_asleep_in: wp.array2d[bool],
     tree_group_in: wp.array2d[int],
     island_group_in: wp.array2d[int],
+    group_dense_in: wp.array2d[wp.vec4i],
+    cn_cap: int,
     # Out:
     group_count_out: wp.array[int],
     group_list_out: wp.array2d[int],
@@ -215,7 +218,10 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
       done = True
       niter_out[worldid, g] = 0
       if g < ngroup:
-        if not group_asleep_in[worldid, g]:
+        dense = group_dense_in[worldid, g]
+        # (island_cn.solve_direct's groups: not listed)
+        taken = cn_cap > 0 and dense[0] > 0 and dense[2] <= cn_cap
+        if not group_asleep_in[worldid, g] and not taken:
           done = False
           alpha_out[worldid, g] = 0.0
           improvement_out[worldid, g] = 0.0
@@ -2209,7 +2215,7 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   quadratic rows, and the contacts in the cone's middle zone are added to what is factored.
   """
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-  if island_cn.supported(m, d):  # (the dense one-tile groups, done before the kernels below skip them)
+  if island_cn.supported(m, d) and not island_cn.direct_cap(m, d):  # (dense one-tile groups: the kernels below skip)
     island_cn.solve(m, d, ctx, g)
   init_kernel = _init_rows(island.dense_width(m), not elliptic)
   init_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, init_kernel)
@@ -2285,7 +2291,7 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   )
 
 
-def _layout(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+def _layout(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, cn: bool = True):
   """The awake groups' lists, pool tiles and rows, counted from a zeroed group_count."""
   wp.launch_tiled(
     _group_layout(m.ntree, _blocked_rows(m.nv), island.SCAN_CHUNK),
@@ -2302,6 +2308,8 @@ def _layout(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.Is
       g.group_asleep,
       g.tree_group,
       g.island_group,
+      g.group_dense,
+      island_cn.direct_cap(m, d) if cn else 0,
     ],
     outputs=[
       ctx.group_count,
@@ -2343,7 +2351,14 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   _layout(m, d, ctx, g)
   # the start point (as the world solver: the warmstart, without it qacc_smooth) and M qacc there
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
-  support.mul_m(m, d, d.efc.Ma, qacc0)
+  direct = island_cn.direct_cap(m, d) > 0
+  # (island_cn.solve_direct takes the dense groups: the rest only where a world lists a group)
+  cond = direct and _COND and m.opt.graph_conditional
+  listed = ctx.group_count[0:1]
+  if cond:
+    wp.capture_if(listed, on_true=lambda: support.mul_m(m, d, d.efc.Ma, qacc0))
+  else:
+    support.mul_m(m, d, d.efc.Ma, qacc0)
   wp.launch(
     _dofs,
     dim=(d.nworld, m.nv),
@@ -2374,8 +2389,13 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       ctx.Ma,
     ],
   )
-  # unconditional: entering a conditional body costs more than kernels without groups
-  _solve_groups(m, d, ctx, g)
+  if direct:
+    island_cn.solve_direct(m, d, g)
+  if cond:
+    wp.capture_if(listed, on_true=lambda: _solve_groups(m, d, ctx, g))
+  else:
+    # unconditional: entering a conditional body costs more than kernels without groups
+    _solve_groups(m, d, ctx, g)
 
   return ctx
 
@@ -2672,7 +2692,7 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
   ctx = _create_context(d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone), solver_ctx.Jaref)
   ctx.group_count.zero_()
   g = island.group_buffers(m, d)
-  _layout(m, d, ctx, g)
+  _layout(m, d, ctx, g, cn=False)  # (every group: the megakernel's right-hand side)
   nrow = ctx.qacc.shape[1]
   # without qacc_smooth the trees outside the islands are groups
   solve_m = not smooth.skip_qacc_smooth(m, d)

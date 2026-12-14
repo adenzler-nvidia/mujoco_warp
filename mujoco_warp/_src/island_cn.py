@@ -451,6 +451,69 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 """
 
 
+_DIRECT = [  # (_direct_src: the groups straight from island_layout's buffers and Data's arrays, no island_solver context)
+  (
+    """const int ngroup = AT1(int, group_count, 1);
+for (int p = gwarp; p < ngroup; p += nwarp) {{
+  const int u = AT(int, group_list, 1, p);
+  const int w = u / ntree;""",
+    """const int total = qacc0_in.shape[0] * ntree;
+for (int u = gwarp; u < total; u += nwarp) {{
+  const int w = u / ntree, gg = u - (u / ntree) * ntree;
+  if (gg >= AT1(int, ngroup_in, w) || AT(bool, group_asleep_in, w, gg)) continue;""",
+  ),
+  (
+    "  const int vbase = AT1(int, vbase_in, u);",
+    "  const int dofl = lane < n ? AT(int, map_idof2dof, w, AT(int, group_idofadr_in, w, gg) + lane) : -1;",
+  ),
+  ("  const float scale = AT1(float, scale_in, u);\n", ""),
+  (
+    "    const int tree = AT1(int, dof_treeid, AT(int, row2dof, w, vbase + c));",
+    "    const int tree = AT1(int, dof_treeid, __shfl_sync(FULL, dofl, c));",
+  ),
+  (
+    """  if (lane >= n && lane < NV) sM[TRI(lane, lane)] = 1.f;
+  __syncwarp();""",
+    """  if (lane >= n && lane < NV) sM[TRI(lane, lane)] = 1.f;
+  __syncwarp();
+  // (MuJoCo's convergence scale of an island: its inertia trace)
+  const float scale = 1.f / fmaxf(MINVAL, wsum(lane < n ? sM[TRI(lane, lane)] : 0.f));""",
+  ),
+  (
+    """  float qacc = dl ? AT(float, qacc_io, w, vbase + lane) : 0.f;
+  float Ma = dl ? AT(float, Ma_io, w, vbase + lane) : 0.f;
+  const float qs = dl ? AT(float, qfrc_smooth_in, w, vbase + lane) : 0.f;""",
+    """  float qacc = dl ? AT(float, qacc0_in, w, dofl) : 0.f;
+  float Ma = 0.f;
+#pragma unroll
+  for (int j = 0; j < NV; j++) Ma += MR(j) * __shfl_sync(FULL, qacc, j);
+  const float qs = dl ? AT(float, qfrc_smooth_in, w, dofl) : 0.f;""",
+  ),
+  (
+    """    AT(float, qacc_io, w, vbase + lane) = qacc;
+    AT(float, Ma_io, w, vbase + lane) = Ma;
+    AT(float, frc_out, w, vbase + lane) = frc;
+  }}
+  if (lane == 0) {{
+    AT1(int, niter_out, u) = niter;
+    AT1(bool, state_changed_out, u) = true;
+    AT1(bool, done_out, u) = true;""",
+    """    AT(float, qacc_io, w, dofl) = qacc;
+    AT(float, Ma_io, w, dofl) = Ma;
+    AT(float, frc_out, w, dofl) = frc;
+  }}
+  if (lane == 0) {{""",
+  ),
+]
+
+
+def _direct_src(src: str) -> str:
+  for a, b in _DIRECT:
+    assert src.count(a) == 1, a
+    src = src.replace(a, b)
+  return src
+
+
 def _helpers() -> str:
   a = solver_cn._SRC.index("auto wsum = [](float v) {{")
   b = solver_cn._SRC.index("#if CPAIR == 1", a)
@@ -458,8 +521,8 @@ def _helpers() -> str:
 
 
 @cache_kernel
-def _group_newton(nv: int, rt: int, wpb: int):
-  src = _SRC.format(
+def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False):
+  src = (_direct_src(_SRC) if direct else _SRC).format(
     NV=nv,
     NTRI=nv * (nv + 1) // 2,
     RT=rt,
@@ -527,6 +590,11 @@ def _group_newton(nv: int, rt: int, wpb: int):
     done_out: wp.array[bool],
     solver_niter_out: wp.array[int],
     overflow_io: wp.array[int],
+    ngroup_in: wp.array[int],
+    group_asleep_in: wp.array2d[bool],
+    group_idofadr_in: wp.array2d[int],
+    map_idof2dof: wp.array2d[int],
+    qacc0_in: wp.array2d[float],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=_MAXREG or None)
@@ -567,6 +635,11 @@ def _group_newton(nv: int, rt: int, wpb: int):
     done_out: wp.array[bool],
     solver_niter_out: wp.array[int],
     overflow_io: wp.array[int],
+    ngroup_in: wp.array[int],
+    group_asleep_in: wp.array2d[bool],
+    group_idofadr_in: wp.array2d[int],
+    map_idof2dof: wp.array2d[int],
+    qacc0_in: wp.array2d[float],
   ):
     blk, lane = wp.tid()
     group_newton(
@@ -607,6 +680,11 @@ def _group_newton(nv: int, rt: int, wpb: int):
       done_out,
       solver_niter_out,
       overflow_io,
+      ngroup_in,
+      group_asleep_in,
+      group_idofadr_in,
+      map_idof2dof,
+      qacc0_in,
     )
 
   return kernel
@@ -668,12 +746,80 @@ def solve(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.Isla
       ctx.done.reshape(flat),
       d.solver_niter,
       d.overflow,
+      None,
+      None,
+      None,
+      None,
+      None,
+    ],
+    block_dim=32 * _WPB,
+  )
+
+
+def direct_cap(m: types.Model, d: types.Data) -> int:
+  """Rows of the dense groups solve_direct takes (0: off): island_solver lists none of them."""
+  return 32 * _RT if (_DIRECT_ON and supported(m, d)) else 0
+
+
+def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
+  """Solves the awake dense groups of up to direct_cap rows from island_layout's buffers, into Data."""
+  flat = d.nworld * m.ntree
+  nblock = max(1, min((flat + _WPB - 1) // _WPB, d.qacc.device.sm_count * _BLOCKS_PER_SM))
+  qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
+  wp.launch_tiled(
+    _group_newton(island.dense_width(m), _RT, _WPB, True),
+    dim=nblock,
+    inputs=[
+      m.ntree,
+      m.opt.tolerance,
+      m.opt.ls_tolerance,
+      m.opt.iterations,
+      m.opt.ls_iterations,
+      m.dof_treeid,
+      m.tree_dofadr,
+      m.tree_dofnum,
+      m.M_rownnz,
+      m.M_rowadr,
+      m.M_colind,
+      m.M_hinit_i,
+      d.M,
+      d.efc.type,
+      d.efc.J,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.frictionloss,
+      None,
+      None,
+      g.group_dense.reshape(flat),
+      None,
+      None,
+      None,
+      d.qfrc_smooth,
+      nblock,
+    ],
+    outputs=[
+      d.qacc,
+      d.efc.Ma,
+      d.qfrc_constraint,
+      d.efc.force,
+      d.efc.state,
+      None,
+      None,
+      None,
+      d.solver_niter,
+      d.overflow,
+      g.ngroup,
+      g.group_asleep,
+      g.group_idofadr,
+      d.map_idof2dof,
+      qacc0,
     ],
     block_dim=32 * _WPB,
   )
 
 
 _JAC_ON = os.environ.get("MJW_ISL_CN_JAC", "1") == "1"
+_DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
 
 _JAC_SRC = r"""
 #define FULL 0xffffffffu

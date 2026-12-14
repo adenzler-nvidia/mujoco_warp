@@ -575,7 +575,8 @@ class IslandSolverTest(parameterized.TestCase):
     the world solver's stable-state fast path; the welded pair has only equality rows.
     """
     _, _, m, d = _fixture()
-    ctx = island_solver.solve(m, d)
+    with mock.patch.object(island_cn, "_ON", False):  # (island_cn keeps no gradient)
+      ctx = island_solver.solve(m, d)
     g = island.group_buffers(m, d)
     nisland = g.ngroup.numpy()[0]
     grad_true = ctx.Ma.numpy()[0] - ctx.qfrc_smooth.numpy()[0] - ctx.frc.numpy()[0]
@@ -1423,6 +1424,7 @@ class IslandSolverTest(parameterized.TestCase):
       contexts = []
       with (
         mock.patch.object(island, "_DENSE", dense),
+        mock.patch.object(island_cn, "_ON", False),  # (the megakernel's lists of every kind)
         mock.patch.object(
           island_solver, "_create_context", side_effect=lambda *args: contexts.append(create(*args)) or contexts[-1]
         ),
