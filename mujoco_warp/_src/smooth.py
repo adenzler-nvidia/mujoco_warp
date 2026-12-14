@@ -1334,8 +1334,12 @@ def tm_classes(m: Model, d: Data):
   cls = getattr(m, "_kin_tm", None)
   if not cls or not _KIN_FUSED or not _M_ELEM or not d.qpos.device.is_cuda or taped() or m.nflex:
     return None
-  if m.opt.enableflags & EnableBit.SLEEP or (kin_cn.native_ok(m) and not _TM_ALWAYS):
+  if m.opt.enableflags & EnableBit.SLEEP:
     return None
+  if kin_cn.native_ok(m):  # (a world fits the kernel: trees side by side pay where most bodies are in repeated trees)
+    big = max(cls, key=lambda c: c.nt * (c.nbody - 1))
+    if not _TM_ALWAYS or big.nt < 2:  # (sharpa_wave, s1: one large tree beside small ones, +3-5%)
+      return None
   return cls
 
 
