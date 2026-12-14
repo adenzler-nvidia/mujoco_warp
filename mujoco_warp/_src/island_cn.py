@@ -55,6 +55,8 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define HV4 {HV4}
+#define JV4 {JV4}
 #define RSQ_(x) (1.f / sqrtf(x))
 #define FDIV_(a, b) ((a) / (b))
 #define MINVAL {MINVAL}f
@@ -141,6 +143,19 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   }}
   // the lane's rows' J v, v on the lanes (through shared memory: broadcast vector loads)
   auto rows_dot = [&](float v, float* out) {{
+    if (!(JV4 && al16)) {{  // (a shuffle per column, every lane's rows)
+#pragma unroll
+      for (int t = 0; t < RT; t++) out[t] = 0.f;
+      for (int c = 0; c < n; c++) {{
+        const float vc = __shfl_sync(FULL, v, c);
+#pragma unroll
+        for (int t = 0; t < RT; t++) {{
+          const int r = lane + 32 * t;
+          if (r < nrow) out[t] += J[r * stride + c] * vc;
+        }}
+      }}
+      return;
+    }}
     if (lane < NV) sv[lane] = lane < n ? v : 0.f;
     __syncwarp();
 #pragma unroll
@@ -149,16 +164,12 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
       float acc = 0.f;
       if (r < nrow) {{
         const float* Jr = J + r * stride;
-        if (al16) {{
 #pragma unroll
-          for (int q = 0; q < NV / 4; q++) {{
-            if (4 * q >= stride) break;
-            const float4 a = *reinterpret_cast<const float4*>(Jr + 4 * q);
-            const float4 b = *reinterpret_cast<const float4*>(sv + 4 * q);
-            acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-          }}
-        }} else {{
-          for (int c = 0; c < n; c++) acc += Jr[c] * sv[c];
+        for (int q = 0; q < NV / 4; q++) {{
+          if (4 * q >= stride) break;
+          const float4 a = *reinterpret_cast<const float4*>(Jr + 4 * q);
+          const float4 b = *reinterpret_cast<const float4*>(sv + 4 * q);
+          acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
         }}
       }}
       out[t] = acc;
@@ -228,7 +239,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
         if (d == 0.f) continue;  // (uniform)
         const float* Jr = J + (32 * t + rr) * stride;
         const float ad = dl ? Jr[lane] * d : 0.f;
-        if (al16) {{  // (the row by uniform vector loads, not a shuffle per entry)
+        if (HV4 && al16) {{  // (the row by uniform vector loads, not a shuffle per entry)
 #pragma unroll
           for (int q = 0; q < NV / 4; q++) {{
             if (4 * q >= stride) break;
@@ -239,9 +250,9 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
             H[4 * q + 3] += ad * v.w;
           }}
         }} else {{
+          const float a = dl ? Jr[lane] : 0.f;
 #pragma unroll
-          for (int j = 0; j < NV; j++)
-            if (j < n) H[j] += ad * Jr[j];
+          for (int j = 0; j < NV; j++) H[j] += ad * __shfl_sync(FULL, a, j);
         }}
       }}
     }}
@@ -371,6 +382,8 @@ def _group_newton(nv: int, rt: int, wpb: int):
     RT=rt,
     WPB=wpb,
     INCH=int(_INCH),
+    HV4=int(os.environ.get("MJW_ISL_CN_HV4", "1") == "1"),
+    JV4=int(os.environ.get("MJW_ISL_CN_JV4", "1") == "1"),
     MINVAL=repr(float(types.MJ_MINVAL)),
     S_QUAD=int(types.ConstraintState.QUADRATIC),
     S_SAT=int(types.ConstraintState.SATISFIED),
