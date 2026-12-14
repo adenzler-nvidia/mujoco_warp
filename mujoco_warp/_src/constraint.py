@@ -5597,6 +5597,8 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
     adhesion_in: wp.array[float],
     efc_stride_in: int,
     island_rowadr_in: wp.array2d[int],
+    efc_group_in: wp.array2d[int],
+    group_dense_in: wp.array2d[wp.vec4i],
     # Data out:
     efc_type_out: wp.array2d[int],
     efc_id_out: wp.array2d[int],
@@ -5630,6 +5632,11 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
         conid = efc_id_out[worldid, efcid]
         if conid < 0:
           continue
+        if efc_group_in:  # (island_cn.contact_jac_group wrote the dense groups' rows)
+          grp = efc_group_in[worldid, efcid]
+          if grp >= 0:
+            if group_dense_in[worldid, grp][0] > 0:
+              continue
         dimid = efcid - contact_efc_address_in[conid, 0]
         condim = condim_in[conid]
 
@@ -6961,6 +6968,18 @@ def _ce_nojac(m: types.Model, d: types.Data) -> bool:
 _LEAN_ROWS = __import__("os").environ.get("MJW_CF_LEANROWS", "1") == "1"
 
 
+def _island_lean_rows(m: types.Model, d: types.Data) -> bool:
+  """Lean forward without sensors: nothing reads the dense island groups' contact rows' pos, margin, vel, J qvel."""
+  from mujoco_warp._src import smooth  # noqa: PLC0415
+
+  return (
+    _LEAN_ROWS
+    and smooth._LEAN
+    and getattr(d, "_in_forward", False)
+    and (m.nsensor == 0 or bool(m.opt.disableflags & types.DisableBit.SENSOR))
+  )
+
+
 def _lean_rows(m: types.Model, d: types.Data) -> bool:
   """Lean forward with solver_cb's solve and no sensors: nothing reads the contact rows' pos, margin, vel, J qvel."""
   from mujoco_warp._src import smooth  # noqa: PLC0415
@@ -7790,6 +7809,7 @@ def _make_rows(
 
       has_flex = m.nflex > 0
       flg_speculative = speculative_enabled(m)
+      gdense = None  # (island_cn wrote these groups' rows: the update skips them)
       contact_fused = island_cursor is None and contact_fused_supported(m, d)
       d._rows_native = contact_fused
       if contact_fused and crows_active(m, d):
@@ -8068,7 +8088,9 @@ def _make_rows(
             )
             if island_cursor is not None and island_cn.jac_supported(m) and d.qacc.device.is_cuda:
               if island_cn._JACG and getattr(m, "_body_subtree_last", None) is not None:
-                island_cn.contact_jac_group(m, d, island.group_buffers(m, d), island_rowadr)
+                island_cn.contact_jac_group(m, d, island.group_buffers(m, d), island_rowadr, _island_lean_rows(m, d))
+                if island_cn.rows_fused(m):
+                  gdense = island.group_buffers(m, d)
               else:
                 island_cn.contact_jac(m, d, island.group_buffers(m, d), island_rowadr)
             elif island_cursor is not None:
@@ -8288,6 +8310,8 @@ def _make_rows(
               d.efc.frictionloss,
             ],
           )
+        elif gdense is not None:
+          pass  # (island_cn.contact_jac_group wrote every contact row's impedance)
         else:
           kernel = _efc_contact_update(m.opt.cone, m.flg_adhesion, is_discrete)
           efc_threads = efc_threads_per_world(d.nworld, d.njmax, d.qvel.device, kernel, num_waves=1)
@@ -8322,6 +8346,8 @@ def _make_rows(
               d.contact.adhesion,
               efc_threads,
               island_rowadr if isl else None,
+              gdense.efc_group if gdense is not None else None,
+              gdense.group_dense if gdense is not None else None,
             ],
             outputs=[
               d.efc.type,

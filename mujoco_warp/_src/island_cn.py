@@ -950,7 +950,10 @@ def contact_jac(m: types.Model, d: types.Data, g: types.IslandGroups, island_row
   )
 
 
-_JACG = os.environ.get("MJW_ISL_CN_JACG", "1") == "1"  # (contact rows a warp per group, contacts prefetched by lane)
+_JACG = os.environ.get("MJW_ISL_CN_JACG", "1") == "1"
+_ROWSF = (
+  os.environ.get("MJW_ISL_CN_ROWSF", "1") == "1"
+)  # (the dense groups' contact rows' D, aref with their J)  # (contact rows a warp per group, contacts prefetched by lane)
 
 _JACG_SRC = r"""
 #define FULL 0xffffffffu
@@ -972,12 +975,14 @@ for (int u = gwarp; u < total; u += nwarp) {{
   const int w = u / ntree, g = u - (u / ntree) * ntree;
   const int* gd = PTR2(int, group_dense, w, g);
   const int dn = gd[0];
-  if (dn == 0) continue;
+  // (ROWSF: the sparse groups' contact rows too, their impedance from J qvel; _efc_contact_update does not run)
+  if (dn == 0 && (!ROWSF || g >= AT1(int, ngroup, w))) continue;
+  const bool dj = dn > 0;
   const int stride = (dn + 3) / 4 * 4, adr0 = gd[1], rowadr = gd[3];
   const int nv = AT(int, group_nv, w, g), idofadr = AT(int, group_idofadr, w, g);
   const int island0 = AT(int, group_island0, w, g), nisl = AT(int, group_nisland, w, g);
   // the lane's DOF: its cdof and qvel, and its body's subtree (bodies in depth-first order: a range)
-  const int dof = lane < nv ? AT(int, map_idof2dof, w, idofadr + lane) : -1;
+  const int dof = dj && lane < nv ? AT(int, map_idof2dof, w, idofadr + lane) : -1;
   float cd[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}}, qv = 0.f;
   int sb0 = 1 << 30, sb1 = -1;
   if (dof >= 0) {{
@@ -1003,6 +1008,7 @@ for (int u = gwarp; u < total; u += nwarp) {{
       unsigned fmask = __ballot_sync(FULL, first);
       // the lane's contact (if it starts one): loaded by all such lanes at once
       float pos[3], fr[9], mu[5], o1[3], o2[3];
+      float rD = 0.f, rki = 0.f, rb = 0.f, rpos = 0.f, rincl = 0.f;
       int condim = 0, b1 = 0, b2 = 0;
       if (first) {{
         condim = AT1(int, contact_dim, id);
@@ -1025,6 +1031,41 @@ for (int u = gwarp; u < total; u += nwarp) {{
           o1[i] = pos[i] - c1[i];
           o2[i] = pos[i] - c2[i];
         }}
+#if ROWSF  // (the rows' impedance per contact: constraint._efc_contact_update, _efc_row; pyramidal, not discrete)
+        {{
+          const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
+          const float iri = AT1(float, opt_impratio_invsqrt, w % opt_impratio_invsqrt.shape[0]);
+          const int bw = w % body_invweight0.shape[0];
+          float invw = AT(float, body_invweight0, bw, b1) + AT(float, body_invweight0, bw, b2);
+          if (condim > 1) {{
+            invw = invw + mu[0] * mu[0] * invw;
+            invw = invw * 2.f * mu[0] * mu[0] * iri * iri;
+          }}
+          const float* sr = PTR1(float, contact_solref, id);
+          const float* si = PTR1(float, contact_solimp, id);
+          rincl = AT1(float, contact_includemargin, id);
+          rpos = AT1(float, contact_dist, id) - rincl;
+          float timeconst = sr[0];
+          const float dampratio = sr[1];
+          if (!(disableflags & DSBL_REFSAFE)) timeconst = fmaxf(timeconst, 2.f * dt);
+          const float dmin = fminf(fmaxf(si[0], MINIMP), MAXIMP), dmax = fminf(fmaxf(si[1], MINIMP), MAXIMP);
+          const float width = fmaxf(MINVAL, si[2]), mid = fminf(fmaxf(si[3], MINIMP), MAXIMP), power = fmaxf(1.f, si[4]);
+          const float dmax_sq = dmax * dmax;
+          const float k = sr[0] <= 0.f ? -sr[0] / fmaxf(MINVAL, dmax_sq)
+                                       : 1.f / fmaxf(MINVAL, dmax_sq * timeconst * timeconst * dampratio * dampratio);
+          rb = sr[1] <= 0.f ? -sr[1] / fmaxf(MINVAL, dmax) : 2.f / fmaxf(MINVAL, dmax * timeconst);
+          const float imp_x = fabsf(rpos) / width;
+          float imp;
+          if (dmin == dmax || si[2] <= MINVAL) imp = 0.5f * (dmin + dmax);
+          else if (imp_x <= 0.f) imp = dmin;
+          else if (imp_x >= 1.f) imp = dmax;
+          else if (power == 1.f) imp = dmin + imp_x * (dmax - dmin);
+          else if (imp_x <= mid) imp = fminf(fmaxf(dmin + (1.f / powf(mid, power - 1.f)) * powf(imp_x, power) * (dmax - dmin), dmin), dmax);
+          else imp = fminf(fmaxf(dmin + (1.f - (1.f / powf(1.f - mid, power - 1.f)) * powf(1.f - imp_x, power)) * (dmax - dmin), dmin), dmax);
+          rD = 1.f / fmaxf(invw * (1.f - imp) / imp, MINVAL);
+          rki = k * imp;
+        }}
+#endif
       }}
       while (fmask) {{
         const int s = __ffs(fmask) - 1;
@@ -1056,8 +1097,12 @@ for (int u = gwarp; u < total; u += nwarp) {{
           for (int i = 0; i < 3; i++) jr[i] = (a2 ? cd[i] : 0.f) - (a1 ? cd[i] : 0.f);
         }}
         const int efc0 = c0 + s;
+        const int cid = __shfl_sync(FULL, id, s);
+        const float RD = __shfl_sync(FULL, rD, s), RKI = __shfl_sync(FULL, rki, s), RB = __shfl_sync(FULL, rb, s);
+        const float RPOS = __shfl_sync(FULL, rpos, s), RINCL = __shfl_sync(FULL, rincl, s);
         const int nrow = ELLIPTIC ? cdim : (cdim == 1 ? 1 : 2 * (cdim - 1));
-        for (int dimid = 0; dimid < nrow; dimid++) {{
+        float myjq = 0.f;
+        for (int dimid = 0; dimid < (dj ? nrow : 0); dimid++) {{
           const int efcid = efc0 + dimid;
           if (efcid >= end) break;
           float J;
@@ -1076,11 +1121,32 @@ for (int u = gwarp; u < total; u += nwarp) {{
 #endif
           if (lane < stride) Jw[(size_t)(efcid - rowadr) * stride + lane] = J;
           const float jq = wsum(J * qv);
+#if ROWSF
+          if (lane == dimid) myjq = jq;
+#else
           if (lane == 0) AT(float, efc_Jqvel, w, efcid) = jq;
+#endif
         }}
+#if ROWSF  // (the contact's rows' scalars, a lane each: consecutive rows)
+        if (lane < nrow && efc0 + lane < end) {{
+          const int efcid = efc0 + lane;
+          if (!dj) myjq = AT(float, efc_Jqvel, w, efcid);  // (sparse rows: _efc_contact_jac_sparse's)
+          AT(float, efc_D, w, efcid) = RD;
+          AT(float, efc_aref, w, efcid) = -RKI * RPOS - RB * myjq;
+          AT(int, efc_type, w, efcid) = cdim == 1 ? T_FL : T_PYR;
+          AT(int, efc_idout, w, efcid) = cid;
+          AT(float, efc_frictionloss, w, efcid) = 0.f;
+#if !LEANR
+          AT(float, efc_Jqvel, w, efcid) = myjq;
+          AT(float, efc_vel, w, efcid) = myjq;
+          AT(float, efc_pos, w, efcid) = RPOS + RINCL;
+          AT(float, efc_margin, w, efcid) = RINCL;
+#endif
+        }}
+#endif
       }}
       // rows of contacts rejected at njmax: zero
-      unsigned zm = zmask;
+      unsigned zm = dj ? zmask : 0u;
       while (zm) {{
         const int s = __ffs(zm) - 1;
         zm &= zm - 1;
@@ -1093,9 +1159,12 @@ for (int u = gwarp; u < total; u += nwarp) {{
 
 
 @cache_kernel
-def _contact_jac_group(elliptic: bool, nmaxcondim: int):
+def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, leanr: bool = False):
   src = (
-    f"#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n"
+    f"#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n#define ROWSF {int(rowsf)}\n#define LEANR {int(leanr)}\n"
+    f"#define MINVAL {float(types.MJ_MINVAL)!r}f\n#define MINIMP {float(types.MJ_MINIMP)!r}f\n#define MAXIMP {float(types.MJ_MAXIMP)!r}f\n"
+    f"#define DSBL_REFSAFE {int(types.DisableBit.REFSAFE)}\n#define T_FL {int(types.ConstraintType.CONTACT_FRICTIONLESS)}\n"
+    f"#define T_PYR {int(types.ConstraintType.CONTACT_PYRAMIDAL)}\n"
     f"#define ROW_CLASSES {island.ROW_CLASSES}\n#define ROW_CONTACT {island.ROW_CONTACT}\n" + _JACG_SRC.format()
   )
 
@@ -1128,8 +1197,25 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int):
     group_nv: wp.array2d[int],
     group_island0: wp.array2d[int],
     group_nisland: wp.array2d[int],
+    ngroup: wp.array[int],
     efc_J: wp.array3d[float],
     efc_Jqvel: wp.array2d[float],
+    opt_timestep: wp.array[float],
+    opt_impratio_invsqrt: wp.array[float],
+    disableflags: int,
+    body_invweight0: wp.array2d[wp.vec2],
+    contact_dist: wp.array[float],
+    contact_includemargin: wp.array[float],
+    contact_solref: wp.array[wp.vec2],
+    contact_solimp: wp.array[types.vec5],
+    efc_D: wp.array2d[float],
+    efc_aref: wp.array2d[float],
+    efc_type: wp.array2d[int],
+    efc_idout: wp.array2d[int],
+    efc_frictionloss: wp.array2d[float],
+    efc_vel: wp.array2d[float],
+    efc_pos: wp.array2d[float],
+    efc_margin: wp.array2d[float],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
@@ -1160,8 +1246,25 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int):
     group_nv: wp.array2d[int],
     group_island0: wp.array2d[int],
     group_nisland: wp.array2d[int],
+    ngroup: wp.array[int],
     efc_J: wp.array3d[float],
     efc_Jqvel: wp.array2d[float],
+    opt_timestep: wp.array[float],
+    opt_impratio_invsqrt: wp.array[float],
+    disableflags: int,
+    body_invweight0: wp.array2d[wp.vec2],
+    contact_dist: wp.array[float],
+    contact_includemargin: wp.array[float],
+    contact_solref: wp.array[wp.vec2],
+    contact_solimp: wp.array[types.vec5],
+    efc_D: wp.array2d[float],
+    efc_aref: wp.array2d[float],
+    efc_type: wp.array2d[int],
+    efc_idout: wp.array2d[int],
+    efc_frictionloss: wp.array2d[float],
+    efc_vel: wp.array2d[float],
+    efc_pos: wp.array2d[float],
+    efc_margin: wp.array2d[float],
   ):
     blk, lane = wp.tid()
     jac(
@@ -1192,19 +1295,42 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int):
       group_nv,
       group_island0,
       group_nisland,
+      ngroup,
       efc_J,
       efc_Jqvel,
+      opt_timestep,
+      opt_impratio_invsqrt,
+      disableflags,
+      body_invweight0,
+      contact_dist,
+      contact_includemargin,
+      contact_solref,
+      contact_solimp,
+      efc_D,
+      efc_aref,
+      efc_type,
+      efc_idout,
+      efc_frictionloss,
+      efc_vel,
+      efc_pos,
+      efc_margin,
     )
 
   return kernel
 
 
-def contact_jac_group(m: types.Model, d: types.Data, g: types.IslandGroups, island_rowadr: wp.array):
+def rows_fused(m: types.Model) -> bool:
+  """Whether contact_jac_group also writes the dense groups' rows' impedance (_efc_contact_update skips them)."""
+  return _ROWSF and m.opt.cone == types.ConeType.PYRAMIDAL and not m.flg_adhesion
+
+
+def contact_jac_group(m: types.Model, d: types.Data, g: types.IslandGroups, island_rowadr: wp.array, leanr: bool = False):
   """contact_jac a warp per group: its contacts loaded by its lanes at once, rows by contact."""
+  rowsf = rows_fused(m)
   flat = d.nworld * m.ntree
   nblock = max(1, min((flat + 3) // 4, d.qacc.device.sm_count * 16))
   wp.launch_tiled(
-    _contact_jac_group(m.opt.cone == types.ConeType.ELLIPTIC, int(m.nmaxcondim)),
+    _contact_jac_group(m.opt.cone == types.ConeType.ELLIPTIC, int(m.nmaxcondim), rowsf, leanr),
     dim=nblock,
     inputs=[
       d.nworld,
@@ -1233,7 +1359,27 @@ def contact_jac_group(m: types.Model, d: types.Data, g: types.IslandGroups, isla
       g.group_nv,
       g.group_island0,
       g.group_nisland,
+      g.ngroup,
     ],
-    outputs=[d.efc.J, d.efc.Jqvel],
+    outputs=[
+      d.efc.J,
+      d.efc.Jqvel,
+      m.opt.timestep,
+      m.opt.impratio_invsqrt,
+      int(m.opt.disableflags),
+      m.body_invweight0,
+      d.contact.dist,
+      d.contact.includemargin,
+      d.contact.solref,
+      d.contact.solimp,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.type,
+      d.efc.id,
+      d.efc.frictionloss,
+      d.efc.vel,
+      d.efc.pos,
+      d.efc.margin,
+    ],
     block_dim=128,
   )
