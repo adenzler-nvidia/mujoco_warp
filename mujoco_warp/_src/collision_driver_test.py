@@ -28,6 +28,7 @@ from mujoco_warp import DisableBit
 from mujoco_warp import GeomType
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
+from mujoco_warp._src import collision_driver
 from mujoco_warp._src import types
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
@@ -4073,6 +4074,31 @@ class BoxBoxTest(parameterized.TestCase):
     self.assertGreater(sum(n > 1 for n in ncon), 10)
     self.assertGreater(sum(n == 1 for n in ncon), 10)
     self.assertGreater(sum(n == 0 for n in ncon), 10)
+
+
+class TreeCullTest(absltest.TestCase):
+  def test_sap_world_tree_cull(self):
+    """The world pair scan's tree culling finds the same candidates as the full scan."""
+    rng = np.random.default_rng(0)
+    pos = rng.uniform(-0.6, 0.6, size=(72, 3)) + np.array([0, 0, 0.5])
+    bodies = "".join(
+      f'<body pos="{p[0]} {p[1]} {p[2]}"><freejoint/><geom type="{("sphere", "box", "capsule")[i % 3]}" size=".08 .05 .04"/></body>'
+      for i, p in enumerate(pos)
+    )
+    xml = f'<mujoco><worldbody><geom type="plane" size="5 5 .1"/>{bodies}</worldbody></mujoco>'
+    out = []
+    for cull in (True, False):
+      with mock.patch.object(collision_driver, "_BP_TCULL", cull), mock.patch.object(collision_driver, "_SAPW_TC", {}):
+        _, _, m, d = test_data.fixture(xml=xml, nworld=2)
+        self.assertGreaterEqual(m.nxn_geom_pair_filtered.shape[0], collision_driver._BP_SAPW_MINPAIR)
+        self.assertEqual(collision_driver._sapw_tree_cull(m)[0] is not None, cull)
+        mjw.collision(m, d)
+        n = d.nacon.numpy()[0]
+        geom = d.contact.geom.numpy()[:n]
+        wid = d.contact.worldid.numpy()[:n]
+        out.append(sorted(map(tuple, np.concatenate([wid[:, None], np.sort(geom, axis=1)], axis=1).tolist())))
+    self.assertGreater(len(out[0]), 72)
+    self.assertEqual(out[0], out[1])
 
 
 if __name__ == "__main__":

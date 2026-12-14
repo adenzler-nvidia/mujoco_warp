@@ -17,6 +17,7 @@ import dataclasses
 import os
 from typing import Optional
 
+import numpy as np
 import warp as wp
 
 from mujoco_warp._src import history
@@ -2214,17 +2215,25 @@ for (int t = tid; t < WPB * NG; t += NT) {
 }
 __syncthreads();
 const int cap = cand_out.shape[1];
+#if TCULL  // (pairs of two trees after the always-tested ones, by tree pair: tested if the trees' boxes overlap)
+const int np = A1(int, tcull, 0), nseg = A1(int, tcull, 1);
+__shared__ float sTb[NTR * 6];
+for (int t = tid; t < NTR; t += NT) {  // (a tree's box: its geoms' bounding spheres; a plane: everything)
+  const int ga = A1(int, tcull, 2 + 4 * nseg + 2 * t), gb = A1(int, tcull, 3 + 4 * nseg + 2 * t);
+  float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+  for (int g = ga; g < gb; g++) {
+    const float4 a = sP[g];
+    if (a.w < 0.f) { lo[0] = lo[1] = lo[2] = -1e30f; hi[0] = hi[1] = hi[2] = 1e30f; break; }
+    lo[0] = fminf(lo[0], a.x - a.w); lo[1] = fminf(lo[1], a.y - a.w); lo[2] = fminf(lo[2], a.z - a.w);
+    hi[0] = fmaxf(hi[0], a.x + a.w); hi[1] = fmaxf(hi[1], a.y + a.w); hi[2] = fmaxf(hi[2], a.z + a.w);
+  }
+  for (int k2 = 0; k2 < 3; k2++) { sTb[6 * t + k2] = lo[k2]; sTb[6 * t + 3 + k2] = hi[k2]; }
+}
+__syncthreads();
+#else
 const int np = packed.shape[0];
-// (UNR pairs per thread and pass, their loads issued together: the list misses L1)
-for (int e0 = tid; e0 < np; e0 += UNR * NT) {
- int pks[UNR];
-#pragma unroll
- for (int u = 0; u < UNR; u++) pks[u] = e0 + u * NT < np ? A1(int, packed, e0 + u * NT) : 0;
-#pragma unroll
- for (int u = 0; u < UNR; u++) {
-  const int e = e0 + u * NT;
-  if (e >= np) break;
-  const int pk = pks[u];  // (geom1 | geom2 << 11 | explicit or sensor pair << 22)
+#endif
+auto pairtest = [&](const int e, const int pk) {
   const int g0 = pk & 2047, h0 = (pk >> 11) & 2047;
   for (int k = 0; k < WPB; k++) {
     const int w = wid * WPB + k;
@@ -2258,8 +2267,30 @@ for (int e0 = tid; e0 < np; e0 += UNR * NT) {
     const int slot = atomicAdd(&sCnt[k], 1);
     if (slot < cap) A2(int, cand_out, w, slot) = e;
   }
+};
+// (UNR pairs per thread and pass, their loads issued together: the list misses L1)
+for (int e0 = tid; e0 < np; e0 += UNR * NT) {
+ int pks[UNR];
+#pragma unroll
+ for (int u = 0; u < UNR; u++) pks[u] = e0 + u * NT < np ? A1(int, packed, e0 + u * NT) : 0;
+#pragma unroll
+ for (int u = 0; u < UNR; u++) {
+  const int e = e0 + u * NT;
+  if (e >= np) break;
+  pairtest(e, pks[u]);  // (geom1 | geom2 << 11 | explicit or sensor pair << 22)
  }
 }
+#if TCULL
+for (int sg = 0; sg < nseg; sg++) {  // (WPB 1: the block's world)
+  const int t1 = A1(int, tcull, 2 + 4 * sg), t2 = A1(int, tcull, 3 + 4 * sg);
+  bool ov = true;
+  for (int k2 = 0; k2 < 3; k2++)
+    ov = ov && sTb[6 * t1 + k2] <= sTb[6 * t2 + 3 + k2] && sTb[6 * t2 + k2] <= sTb[6 * t1 + 3 + k2];
+  if (!ov) continue;
+  const int ea = A1(int, tcull, 4 + 4 * sg), eb = A1(int, tcull, 5 + 4 * sg);
+  for (int e = ea + tid; e < eb; e += NT) pairtest(e, A1(int, packed, e));
+}
+#endif
 __syncthreads();
 if (tid < WPB && wid * WPB + tid < nw) A1(int, count_out, wid * WPB + tid) = sCnt[tid] <= cap ? sCnt[tid] : -1;
 """
@@ -2271,10 +2302,10 @@ def _sapw_wpb(ngeom: int) -> int:
 
 
 @cache_kernel
-def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False):
+def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False, ntr: int = 0):
   box = bool(bp_filter & (BroadphaseFilter.AABB | BroadphaseFilter.OBB))
   src = (
-    f"#define SLEEP {int(sleep)}\n#define AWAKE {int(SleepState.AWAKE)}\n#define UNR {_BP_SAPW_UNR}\n"
+    f"#define TCULL {int(ntr > 0)}\n#define NTR {max(ntr, 1)}\n#define SLEEP {int(sleep)}\n#define AWAKE {int(SleepState.AWAKE)}\n#define UNR {_BP_SAPW_UNR}\n"
     f"#define NG {ngeom}\n#define NT {_BP_SAPW_TPB}\n#define WPB {_sapw_wpb(ngeom)}\n#define SPH {int(bool(bp_filter & BroadphaseFilter.SPHERE))}\n"
     f"#define PLANE {int(bool(bp_filter & BroadphaseFilter.PLANE))}\n#define BOX {int(box)}\n"
   ) + _SAPW_SRC
@@ -2291,6 +2322,7 @@ def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False):
     geom_xquat: wp.array2d[wp.quat],
     geom_bodyid: wp.array[int],
     body_awake: wp.array2d[int],
+    tcull: wp.array[int],
     cand_out: wp.array2d[int],
     count_out: wp.array[int],
   ): ...
@@ -2306,6 +2338,7 @@ def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False):
     geom_xquat: wp.array2d[wp.quat],
     geom_bodyid: wp.array[int],
     body_awake: wp.array2d[int],
+    tcull: wp.array[int],
     cand_out: wp.array2d[int],
     count_out: wp.array[int],
   ):
@@ -2321,6 +2354,7 @@ def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False):
       geom_xquat,
       geom_bodyid,
       body_awake,
+      tcull,
       cand_out,
       count_out,
     )
@@ -2442,6 +2476,59 @@ def _sapw_pack(pairs: wp.array[wp.vec2i], pairids: wp.array[wp.vec2i], packed: w
   packed[e] = pairs[e][0] | (pairs[e][1] << 11) | (wp.where(pid[0] >= 0 or pid[1] >= 0, 1, 0) << 22)
 
 
+_BP_TCULL = os.environ.get("MJW_BP_TCULL", "1") == "1"
+_SAPW_TC = {}  # id(m.nxn_pairid_filtered) -> (key, pairs, pairids, packed, table, ntree)
+
+
+def _sapw_tree_cull(m: Model):
+  """The pair list with tree culling (sap world): the pairs always tested (one tree, the world, explicit), then
+  per pair of trees its pairs; the table: [always, segments, per segment (t1, t2, start, end), per tree geoms
+  (start, end)]. None where geoms are not contiguous per tree, or with fewer than two trees."""
+  key = id(m.nxn_pairid_filtered)
+  e = _SAPW_TC.get(key)
+  if e is not None and e[0] is m.nxn_pairid_filtered:
+    return e[1:]
+  out = None
+  if _BP_TCULL and _BP_SAPW_WPB == 1 and m.ntree >= 2:
+    pairs = m.nxn_geom_pair_filtered.numpy()
+    pid = m.nxn_pairid_filtered.numpy()
+    gt = m.body_treeid.numpy()[m.geom_bodyid.numpy()]
+    ranges = []
+    ok = True
+    for t in range(m.ntree):
+      idx = np.nonzero(gt == t)[0]
+      if idx.size and idx[-1] - idx[0] + 1 != idx.size:
+        ok = False
+        break
+      ranges.append((int(idx[0]), int(idx[-1]) + 1) if idx.size else (0, 0))
+    if ok and len(pairs):
+      t1, t2 = gt[pairs[:, 0]], gt[pairs[:, 1]]
+      always = (t1 < 0) | (t2 < 0) | (t1 == t2) | (pid[:, 0] >= 0) | (pid[:, 1] >= 0)
+      a, b = np.minimum(t1, t2), np.maximum(t1, t2)
+      seg_key = np.where(always, -1, a * m.ntree + b)
+      order = np.argsort(seg_key, kind="stable")
+      na = int(always.sum())
+      segs = []
+      ks = seg_key[order]
+      i = na
+      while i < len(order):
+        j = i
+        while j < len(order) and ks[j] == ks[i]:
+          j += 1
+        segs.append((int(ks[i] // m.ntree), int(ks[i] % m.ntree), i, j))
+        i = j
+      if segs:
+        tab = [na, len(segs)] + [v for sg in segs for v in sg] + [v for r in ranges for v in r]
+        dev = m.nxn_pairid_filtered.device
+        pr = wp.array(pairs[order], dtype=wp.vec2i, device=dev)
+        pi = wp.array(pid[order], dtype=wp.vec2i, device=dev)
+        packed = wp.empty(len(order), dtype=int, device=dev)
+        wp.launch(_sapw_pack, dim=len(order), inputs=[pr, pi], outputs=[packed])
+        out = (pr, pi, packed, wp.array(np.asarray(tab, dtype=np.int32), dtype=int, device=dev), m.ntree)
+  _SAPW_TC[key] = (m.nxn_pairid_filtered, out)
+  return (out,)
+
+
 def _sapw_cap(m: Model) -> int:
   return min(m.nxn_geom_pair_filtered.shape[0], max(4 * m.ngeom, 256))
 
@@ -2471,8 +2558,12 @@ def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: b
     wp.launch(_sapw_pack, dim=packed.shape[0], inputs=[m.nxn_geom_pair_filtered, m.nxn_pairid_filtered], outputs=[packed])
     _SAPW_PACK[pkey] = (m.nxn_pairid_filtered, packed)
   packed = _SAPW_PACK[pkey][1]
+  pairs, pairids, tcull, ntr = m.nxn_geom_pair_filtered, m.nxn_pairid_filtered, None, 0
+  tc = _sapw_tree_cull(m)[0] if m.ntree <= 256 else None
+  if tc is not None:  # (tree culling: the pairs in the culled order, for both kernels)
+    pairs, pairids, packed, tcull, ntr = tc
   wp.launch_tiled(
-    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter), bool(enable_sleep and _BP_SAPW_SLEEP)),
+    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter), bool(enable_sleep and _BP_SAPW_SLEEP), ntr),
     dim=(d.nworld + _sapw_wpb(m.ngeom) - 1) // _sapw_wpb(m.ngeom),
     inputs=[
       packed,
@@ -2484,6 +2575,7 @@ def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: b
       d.geom_xquat,
       m.geom_bodyid,
       d.body_awake,
+      tcull,
     ],
     outputs=[cand, count],
     block_dim=_BP_SAPW_TPB,
@@ -2514,8 +2606,8 @@ def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: b
       m.geom_gap,
       m.pair_margin,
       m.pair_gap,
-      m.nxn_geom_pair_filtered,
-      m.nxn_pairid_filtered,
+      pairs,
+      pairids,
       d.geom_xpos,
       d.geom_xquat,
       d.body_awake,
