@@ -839,6 +839,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
 
 
 _JAC_ON = os.environ.get("MJW_ISL_CN_JAC", "1") == "1"
+_SPCOND = os.environ.get("MJW_ISL_CN_SPCOND", "1") == "1"  # (any_sparse: the sparse jac conditional)
 _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
 
 _JAC_SRC = r"""
@@ -965,6 +966,42 @@ def _zero_rejected_rows(
   stride = island.dense_stride(dense[0])
   for c in range(stride):
     efc_J_out[worldid, 0, dense[1] + (efcid - dense[3]) * stride + c] = 0.0
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _any_sparse(
+  # In:
+  ngroup_in: wp.array[int],
+  group_dense_in: wp.array2d[wp.vec4i],
+  group_nefc_in: wp.array2d[int],
+  # Out:
+  flag_out: wp.array[int],
+):
+  worldid, g = wp.tid()
+  if g < ngroup_in[worldid] and group_dense_in[worldid, g][0] == 0 and group_nefc_in[worldid, g] > 0:
+    flag_out[0] = 1
+
+
+_FLAGS = {}  # id(d.qacc) -> (d.qacc, flag)
+
+
+def sparse_cond(m: types.Model, d: types.Data) -> bool:
+  """Whether the sparse contact rows' kernel runs behind a graph conditional on any_sparse."""
+  dev = d.qacc.device
+  if not (_JACG and _SPCOND and m.opt.graph_conditional and jac_supported(m) and dev.is_cuda):
+    return False
+  # (a conditional node only on the capturing stream itself: Warp would synchronize a side stream)
+  return not dev.is_capturing or dev.captures.get(dev.stream) is not None
+
+
+def any_sparse(m: types.Model, d: types.Data, g: types.IslandGroups) -> wp.array:
+  """A flag (1 element): whether any world has a group with sparse rows."""
+  e = _FLAGS.get(id(d.qacc))
+  if e is None or e[0] is not d.qacc:
+    e = _FLAGS[id(d.qacc)] = (d.qacc, wp.zeros(1, dtype=int, device=d.qacc.device))
+  e[1].zero_()
+  wp.launch(_any_sparse, dim=(d.nworld, m.ntree), inputs=[g.ngroup, g.group_dense, g.group_nefc], outputs=[e[1]])
+  return e[1]
 
 
 def jac_supported(m: types.Model) -> bool:

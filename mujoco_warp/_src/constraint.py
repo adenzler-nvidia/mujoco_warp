@@ -8053,39 +8053,47 @@ def _make_rows(
             )
           else:
             max_records = ((d.naconmax + ncontact_stride - 1) // ncontact_stride) * nmaxdim if det_atomics else 0
-            wp.launch(
-              _efc_contact_jac_sparse(m.opt.cone, nmaxdim, max_records, det_atomics),
-              dim=ncontact_stride * _CONTACT_JAC_LANES,
-              block_dim=m.block_dim.contact_jac_sparse,
-              inputs=[
-                m.body_rootid,
-                m.body_weldid,
-                m.body_dofnum,
-                m.body_dofadr,
-                m.dof_parentid,
-                m.geom_bodyid,
-                d.qvel,
-                d.subtree_com,
-                d.cdof,
-                d.contact.efc_address,
-                d.efc.J_rownnz,
-                d.efc.J_rowadr,
-                d.naconmax,
-                d.nacon,
-                d.contact.dim,
-                d.contact.geom,
-                d.contact.pos,
-                contact_frame_2d,
-                contact_friction_2d,
-                d.contact.worldid,
-                ncontact_stride,
-              ],
-              outputs=[
-                d.efc.J_colind,
-                d.efc.J,
-                d.efc.Jqvel,
-              ],
-            )
+
+            def sparse_jac():
+              wp.launch(
+                _efc_contact_jac_sparse(m.opt.cone, nmaxdim, max_records, det_atomics),
+                dim=ncontact_stride * _CONTACT_JAC_LANES,
+                block_dim=m.block_dim.contact_jac_sparse,
+                inputs=[
+                  m.body_rootid,
+                  m.body_weldid,
+                  m.body_dofnum,
+                  m.body_dofadr,
+                  m.dof_parentid,
+                  m.geom_bodyid,
+                  d.qvel,
+                  d.subtree_com,
+                  d.cdof,
+                  d.contact.efc_address,
+                  d.efc.J_rownnz,
+                  d.efc.J_rowadr,
+                  d.naconmax,
+                  d.nacon,
+                  d.contact.dim,
+                  d.contact.geom,
+                  d.contact.pos,
+                  contact_frame_2d,
+                  contact_friction_2d,
+                  d.contact.worldid,
+                  ncontact_stride,
+                ],
+                outputs=[
+                  d.efc.J_colind,
+                  d.efc.J,
+                  d.efc.Jqvel,
+                ],
+              )
+
+            # (island order with island_cn's dense rows: the sparse rows' kernel only where a group has them)
+            if island_cursor is not None and island_cn.sparse_cond(m, d):
+              wp.capture_if(island_cn.any_sparse(m, d, island.group_buffers(m, d)), on_true=sparse_jac)
+            else:
+              sparse_jac()
             if island_cursor is not None and island_cn.jac_supported(m) and d.qacc.device.is_cuda:
               if island_cn._JACG and getattr(m, "_body_subtree_last", None) is not None:
                 island_cn.contact_jac_group(m, d, island.group_buffers(m, d), island_rowadr, _island_lean_rows(m, d))
