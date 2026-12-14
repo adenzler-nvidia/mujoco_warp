@@ -4604,7 +4604,9 @@ def _island_dense_rows(efc_J: np.ndarray, d: types.Data, groups, worldid: int):
     if n == 0:
       continue
     cols = idof2dof[group_idofadr[g] : group_idofadr[g] + n]
-    stride = (n + 3) // 4 * 4
+    from mujoco_warp._src import island  # noqa: PLC0415
+
+    stride = (n + island.DENSE_ALIGN - 1) // island.DENSE_ALIGN * island.DENSE_ALIGN
     efc_J[rowadr : rowadr + nrow, cols] = J[base : base + nrow * stride].reshape((nrow, stride))[:, :n]
 
 

@@ -52,6 +52,7 @@ _INCH = os.environ.get("MJW_ISL_CN_INCH", "1") == "1"  # (H by the rows that cha
 
 _SRC = r"""
 #define NV {NV}
+#define DALIGN {DALIGN}
 #define NTRI {NTRI}
 #define NH {NV}
 #define NT 0
@@ -129,7 +130,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   const int* gd = (const int*)((char*)group_dense.data + (size_t)u * group_dense.strides[0]);
   const int n = gd[0], jadr = gd[1], nrow = gd[2], row0 = gd[3];
   if (n == 0 || n > NV || nrow > 32 * RT) continue;  // (sparse rows, or too many: the megakernel's)
-  const int stride = (n + 3) / 4 * 4;
+  const int stride = (n + DALIGN - 1) / DALIGN * DALIGN;
   const int vbase = AT1(int, vbase_in, u);
   const float* J = (const float*)((char*)efc_J.data + (size_t)w * efc_J.strides[0]) + jadr;
   // (rows of 16-byte aligned starts: float4 loads; the row stride is a multiple of 4)
@@ -548,6 +549,7 @@ def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False, arch: int = 
     NV=nv,
     NTRI=nv * (nv + 1) // 2,
     RT=rt,
+    DALIGN=island.DENSE_ALIGN,
     WPB=wpb,
     INCH=int(_INCH),
     JSH=int(_JC > 0),
@@ -846,6 +848,7 @@ _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: g
 
 _JAC_SRC = r"""
 #define FULL 0xffffffffu
+#define DALIGN {DALIGN}
 #define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define PTR1(T, a, i) ((const T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
@@ -870,7 +873,7 @@ for (int conid = gwarp; conid < ncon; conid += nwarp) {{
   const int* gd = PTR2(int, group_dense, w, grp);
   const int dn = gd[0];
   if (dn == 0) continue;  // (sparse rows: _efc_contact_jac_sparse's)
-  const int stride = (dn + 3) / 4 * 4, adr0 = gd[1], rowadr = gd[3];
+  const int stride = (dn + DALIGN - 1) / DALIGN * DALIGN, adr0 = gd[1], rowadr = gd[3];
   const int nv = AT(int, group_nv, w, grp), idofadr = AT(int, group_idofadr, w, grp);
   const int dof = lane < nv ? AT(int, map_idof2dof, w, idofadr + lane) : -1;
   const int condim = AT1(int, contact_dim, conid);
@@ -1014,7 +1017,8 @@ def jac_supported(m: types.Model) -> bool:
 def _contact_jac(elliptic: bool, nmaxcondim: int):
   src = (
     f"#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n"
-    f"#define ROW_CLASSES {island.ROW_CLASSES}\n#define ROW_CONTACT {island.ROW_CONTACT}\n" + _JAC_SRC.format()
+    f"#define ROW_CLASSES {island.ROW_CLASSES}\n#define ROW_CONTACT {island.ROW_CONTACT}\n"
+    + _JAC_SRC.format(DALIGN=island.DENSE_ALIGN)
   )
 
   @wp.func_native(src)
@@ -1162,6 +1166,7 @@ _ROWSF = (
 
 _JACG_SRC = r"""
 #define FULL 0xffffffffu
+#define DALIGN {DALIGN}
 #define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
 #define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
 #define PTR1(T, a, i) ((const T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
@@ -1183,7 +1188,7 @@ for (int u = gwarp; u < total; u += nwarp) {{
   // (ROWSF: the sparse groups' contact rows too, their impedance from J qvel; _efc_contact_update does not run)
   if (dn == 0 && (!ROWSF || g >= AT1(int, ngroup, w))) continue;
   const bool dj = dn > 0;
-  const int stride = (dn + 3) / 4 * 4, adr0 = gd[1], rowadr = gd[3];
+  const int stride = (dn + DALIGN - 1) / DALIGN * DALIGN, adr0 = gd[1], rowadr = gd[3];
   const int nv = AT(int, group_nv, w, g), idofadr = AT(int, group_idofadr, w, g);
   const int island0 = AT(int, group_island0, w, g), nisl = AT(int, group_nisland, w, g);
   // the lane's DOF: its cdof and qvel, and its body's subtree (bodies in depth-first order: a range)
@@ -1370,7 +1375,8 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, lea
     f"#define MINVAL {float(types.MJ_MINVAL)!r}f\n#define MINIMP {float(types.MJ_MINIMP)!r}f\n#define MAXIMP {float(types.MJ_MAXIMP)!r}f\n"
     f"#define DSBL_REFSAFE {int(types.DisableBit.REFSAFE)}\n#define T_FL {int(types.ConstraintType.CONTACT_FRICTIONLESS)}\n"
     f"#define T_PYR {int(types.ConstraintType.CONTACT_PYRAMIDAL)}\n"
-    f"#define ROW_CLASSES {island.ROW_CLASSES}\n#define ROW_CONTACT {island.ROW_CONTACT}\n" + _JACG_SRC.format()
+    f"#define ROW_CLASSES {island.ROW_CLASSES}\n#define ROW_CONTACT {island.ROW_CONTACT}\n"
+    + _JACG_SRC.format(DALIGN=island.DENSE_ALIGN)
   )
 
   @wp.func_native(src)

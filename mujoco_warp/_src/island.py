@@ -1795,10 +1795,14 @@ MERGE_NV = 32
 MIN_NV = MERGE_NV
 
 
+# dense rows padded to whole 32-byte sectors (8): row stores of a block then write no partial sectors
+DENSE_ALIGN = int(__import__("os").environ.get("MJW_DENSE_ALIGN", "8"))
+
+
 @wp.func
 def dense_stride(n: int) -> int:
-  """Entries a dense row of n DOFs takes in its block: n padded to 4 (aligned vector loads)."""
-  return (n + 3) // 4 * 4
+  """Entries a dense row of n DOFs takes in its block: n padded to DENSE_ALIGN."""
+  return (n + wp.static(DENSE_ALIGN - 1)) // wp.static(DENSE_ALIGN) * wp.static(DENSE_ALIGN)
 
 
 @wp.func
@@ -2303,7 +2307,9 @@ def _island_world(ntree: int, chunk: int):
       bound += wp.int64(group_nefc_out[worldid, i]) * wp.int64(rownnz)
     bound = wp.tile_reduce(wp.add, wp.tile(bound))[0]
     sparse = int(wp.min(bound, wp.int64(cap) + wp.int64(1)))
-    dadr0 = (4 - (worldid % 4) * (efc_J_out.shape[2] % 4) % 4) % 4
+    dadr0 = (
+      wp.static(DENSE_ALIGN) - (worldid * (efc_J_out.shape[2] % wp.static(DENSE_ALIGN))) % wp.static(DENSE_ALIGN)
+    ) % wp.static(DENSE_ALIGN)
     dadr = dadr0
     need = dadr + sparse
     for gc in range(NCH):
