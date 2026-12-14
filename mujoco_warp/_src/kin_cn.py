@@ -115,6 +115,7 @@ _SRC = r"""
 #define VEL @VEL@
 #define GRAV @GRAV@
 #define VWRITE @VWRITE@
+#define CVELW @CVELW@
 #define SKIP @SKIP@  // experiment (MJW_KIN_SKIP): outputs not to write, bits 1 crb, 4 cinert, 16 force-stage extras, 32 xpos / xquat, 64
 // actuator moments, vel_deriv, dof_frictionadr, qfrc_bias with the force stage (implicitfast takes IDIAG)
 #define FRC @FRC@
@@ -919,6 +920,10 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
       __syncwarp();
       if (live)
         for (int t = 0; t < 6; t++) { svel[6 * b + t] = cv[t]; sacc[6 * b + t] = g0[t] + ca[t]; }
+#if CVELW  // (cvel for the contact rows' J qvel: island_cn.contact_jac_group)
+      if (live)
+        for (int t = 0; t < 6; t++) (&AT(float, cvel_out, w, b))[t] = cv[t];
+#endif
       __syncwarp();
     }
     if (0)
@@ -958,6 +963,8 @@ for (int b = lane; b < NBODY; b += 32) {  // inertial frames
         for (int k = 0; k < 6; k++) { svel[6 * b + k] = cv[k]; sacc[6 * b + k] = ca[k]; }
 #if VWRITE
         for (int k = 0; k < 6; k++) { (&AT(float, cvel_out, w, b))[k] = cv[k]; (&AT(float, cacc_out, w, b))[k] = ca[k]; }
+#elif CVELW
+        for (int k = 0; k < 6; k++) (&AT(float, cvel_out, w, b))[k] = cv[k];
 #endif
       }
       __syncwarp();
@@ -1792,6 +1799,7 @@ def _kinematics_native(
   skip64: bool = True,
   wpb: int = 1,
   tm: tuple | None = None,
+  cvelw: bool = False,
 ):
   """tm: tree mode (kin_tm), (trees, ((kind, per-tree offsets), ...))."""
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
@@ -1833,6 +1841,7 @@ def _kinematics_native(
     "VEL": int(vel and with_com),
     "GRAV": int(grav),
     "VWRITE": int(vwrite),
+    "CVELW": int(cvelw and vel and with_com),
     "SKIP": (_KIN_SKIP & ~(0 if skip64 and skip64_ok() else 64)) if lean else 0,
     "KPAD": int(os.environ.get("MJW_KIN_PAD", "0")),
     "FLATW": int(os.environ.get("MJW_KIN_FLATW", "1") == "1"),

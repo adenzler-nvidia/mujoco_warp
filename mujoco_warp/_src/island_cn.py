@@ -844,6 +844,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
 
 _JAC_ON = os.environ.get("MJW_ISL_CN_JAC", "1") == "1"
 _SPCOND = os.environ.get("MJW_ISL_CN_SPCOND", "1") == "1"  # (any_sparse: the sparse jac conditional)
+_JQV = os.environ.get("MJW_ISL_CN_JQV", "1") == "1"  # (contact J qvel from cvel: kinematics writes it)
 _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
 
 _JAC_SRC = r"""
@@ -1217,7 +1218,7 @@ for (int u = gwarp; u < total; u += nwarp) {{
       const unsigned zmask = __ballot_sync(FULL, r < end && id < 0);
       unsigned fmask = __ballot_sync(FULL, first);
       // the lane's contact (if it starts one): loaded by all such lanes at once
-      float pos[3], fr[9], mu[5], o1[3], o2[3];
+      float pos[3], fr[9], mu[5], o1[3], o2[3], dv[3] = {{0.f, 0.f, 0.f}}, dw[3] = {{0.f, 0.f, 0.f}};
       float rD = 0.f, rki = 0.f, rb = 0.f, rpos = 0.f, rincl = 0.f;
       int condim = 0, b1 = 0, b2 = 0;
       if (first) {{
@@ -1241,6 +1242,16 @@ for (int u = gwarp; u < total; u += nwarp) {{
           o1[i] = pos[i] - c1[i];
           o2[i] = pos[i] - c2[i];
         }}
+#if JQV  // (J qvel from the bodies' velocities at the contact: cvel's linear part + angular x offset)
+        {{
+          const float* v1 = PTR2(float, cvel, w, b1);
+          const float* v2 = PTR2(float, cvel, w, b2);
+          dw[0] = v2[0] - v1[0]; dw[1] = v2[1] - v1[1]; dw[2] = v2[2] - v1[2];
+          dv[0] = (v2[3] + v2[1] * o2[2] - v2[2] * o2[1]) - (v1[3] + v1[1] * o1[2] - v1[2] * o1[1]);
+          dv[1] = (v2[4] + v2[2] * o2[0] - v2[0] * o2[2]) - (v1[4] + v1[2] * o1[0] - v1[0] * o1[2]);
+          dv[2] = (v2[5] + v2[0] * o2[1] - v2[1] * o2[0]) - (v1[5] + v1[0] * o1[1] - v1[1] * o1[0]);
+        }}
+#endif
 #if ROWSF  // (the rows' impedance per contact: constraint._efc_contact_update, _efc_row; pyramidal, not discrete)
         {{
           const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
@@ -1282,7 +1293,12 @@ for (int u = gwarp; u < total; u += nwarp) {{
         fmask &= fmask - 1;
         const int cdim = __shfl_sync(FULL, condim, s);
         const int B1 = __shfl_sync(FULL, b1, s), B2 = __shfl_sync(FULL, b2, s);
-        float O1[3], O2[3], F[9], MU[5];
+        float O1[3], O2[3], F[9], MU[5], DV[3], DW[3];
+#pragma unroll
+        for (int i = 0; i < 3; i++) {{
+          DV[i] = JQV ? __shfl_sync(FULL, dv[i], s) : 0.f;
+          DW[i] = JQV ? __shfl_sync(FULL, dw[i], s) : 0.f;
+        }}
 #pragma unroll
         for (int i = 0; i < 3; i++) {{
           O1[i] = __shfl_sync(FULL, o1[i], s);
@@ -1330,7 +1346,24 @@ for (int u = gwarp; u < total; u += nwarp) {{
           }}
 #endif
           if (lane < stride) Jw[(size_t)(efcid - rowadr) * stride + lane] = J;
+#if JQV
+          float jq;
+#if ELLIPTIC
+          if (NMAXCONDIM <= 3 || dimid < 3) jq = DV[0] * F[3 * dimid] + DV[1] * F[3 * dimid + 1] + DV[2] * F[3 * dimid + 2];
+          else jq = DW[0] * F[3 * (dimid - 3)] + DW[1] * F[3 * (dimid - 3) + 1] + DW[2] * F[3 * (dimid - 3) + 2];
+#else
+          jq = DV[0] * F[0] + DV[1] * F[1] + DV[2] * F[2];
+          if (NMAXCONDIM > 1 && cdim > 1) {{
+            const int d2 = dimid / 2 + 1;
+            const float sg = MU[d2 - 1] * (1.f - 2.f * (float)(dimid & 1));
+            const float* v = d2 <= 2 ? DV : DW;
+            const int fi = d2 <= 2 ? 3 * d2 : 3 * (d2 - 3);
+            jq += sg * (v[0] * F[fi] + v[1] * F[fi + 1] + v[2] * F[fi + 2]);
+          }}
+#endif
+#else
           const float jq = wsum(J * qv);
+#endif
 #if ROWSF
           if (lane == dimid) myjq = jq;
 #else
@@ -1369,9 +1402,9 @@ for (int u = gwarp; u < total; u += nwarp) {{
 
 
 @cache_kernel
-def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, leanr: bool = False):
+def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, leanr: bool = False, jqv: bool = False):
   src = (
-    f"#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n#define ROWSF {int(rowsf)}\n#define LEANR {int(leanr)}\n"
+    f"#define JQV {int(jqv)}\n#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n#define ROWSF {int(rowsf)}\n#define LEANR {int(leanr)}\n"
     f"#define MINVAL {float(types.MJ_MINVAL)!r}f\n#define MINIMP {float(types.MJ_MINIMP)!r}f\n#define MAXIMP {float(types.MJ_MAXIMP)!r}f\n"
     f"#define DSBL_REFSAFE {int(types.DisableBit.REFSAFE)}\n#define T_FL {int(types.ConstraintType.CONTACT_FRICTIONLESS)}\n"
     f"#define T_PYR {int(types.ConstraintType.CONTACT_PYRAMIDAL)}\n"
@@ -1427,6 +1460,7 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, lea
     efc_vel: wp.array2d[float],
     efc_pos: wp.array2d[float],
     efc_margin: wp.array2d[float],
+    cvel: wp.array2d[wp.spatial_vector],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
@@ -1476,6 +1510,7 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, lea
     efc_vel: wp.array2d[float],
     efc_pos: wp.array2d[float],
     efc_margin: wp.array2d[float],
+    cvel: wp.array2d[wp.spatial_vector],
   ):
     blk, lane = wp.tid()
     jac(
@@ -1525,6 +1560,7 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, lea
       efc_vel,
       efc_pos,
       efc_margin,
+      cvel,
     )
 
   return kernel
@@ -1541,7 +1577,9 @@ def contact_jac_group(m: types.Model, d: types.Data, g: types.IslandGroups, isla
   flat = d.nworld * m.ntree
   nblock = max(1, min((flat + 3) // 4, d.qacc.device.sm_count * 16))
   wp.launch_tiled(
-    _contact_jac_group(m.opt.cone == types.ConeType.ELLIPTIC, int(m.nmaxcondim), rowsf, leanr),
+    _contact_jac_group(
+      m.opt.cone == types.ConeType.ELLIPTIC, int(m.nmaxcondim), rowsf, leanr, _JQV and bool(getattr(d, "_cvel_ok", False))
+    ),
     dim=nblock,
     inputs=[
       d.nworld,
@@ -1591,6 +1629,7 @@ def contact_jac_group(m: types.Model, d: types.Data, g: types.IslandGroups, isla
       d.efc.vel,
       d.efc.pos,
       d.efc.margin,
+      d.cvel,
     ],
     block_dim=128,
   )

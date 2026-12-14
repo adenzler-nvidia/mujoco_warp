@@ -3495,6 +3495,7 @@ def fwd_position_rows(m: Model, d: Data, factorize: bool, island_rows: bool, ski
     d._kin_geom_mode = 2
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
   d._kin_col_zero = not split and m.opt.run_collision_detection and not sleep_enabled
+  d._cvel_ok = False  # (set by the native kinematics when it writes this step's cvel)
   try:
     fwd_kinematics(m, d)
   finally:

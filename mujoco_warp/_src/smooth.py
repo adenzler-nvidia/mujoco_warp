@@ -1327,6 +1327,14 @@ def launch_geoms_only(m: Model, d: Data):
     d._kin_geom_mode = 0
 
 
+def _cvel_wanted(m: Model, d: Data) -> bool:
+  """Whether the native kinematics writes cvel for island_cn's contact rows (their J qvel)."""
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+  from mujoco_warp._src import island_cn  # noqa: PLC0415
+
+  return island_cn._JQV and d.njmax > 0 and constraint.island_order_wanted(m, d)
+
+
 def tm_classes(m: Model, d: Data):
   """kin_cn's tree-mode classes for this step's fused kinematics (None: the world kernels)."""
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
@@ -1383,6 +1391,7 @@ def _launch_kinematics_fused_one(m: Model, d: Data, with_com: bool, cls, first: 
   vel = False
   frc = False
   rows = 0
+  cvelw = False
   tm = None
   if cls is not None:
     tm = (cls.nt, tuple((k, tuple(int(x) for x in cls.offs[k])) for k in kin_cn.TM_KINDS))
@@ -1427,9 +1436,12 @@ def _launch_kinematics_fused_one(m: Model, d: Data, with_com: bool, cls, first: 
     d._kin_ftf = kin_fac[-1]
     skip64 = kin_cn.skip64_ok(m, d)  # (bit 64 only if this step's implicitfast reads none of its outputs)
     kwpb = kin_cn.wpb_of(d, frc)
-    kernel = kin_cn._kinematics_native(*kin_fac, (), sites, skip64, kwpb, tm)
+    cvelw = vel and _cvel_wanted(m, d)
+    kernel = kin_cn._kinematics_native(*kin_fac, (), sites, skip64, kwpb, tm, cvelw)
   d._kin_vel_done = vel
   d._kin_frc = frc
+  # (this step's cvel before the constraints: the native kernel with the velocities, written)
+  d._cvel_ok = bool(vel and (kin_fac[7] or cvelw)) if (kin_cn.native_ok(m) or cls is not None) and _M_ELEM else False
   d._kin_velderiv = (
     _velderiv_buffer(m, d) if (frc and not (lean and kin_cn._KIN_SKIP & 64 and kin_cn.skip64_ok(m, d))) else None
   )
@@ -1593,7 +1605,7 @@ def _launch_kinematics_fused_one(m: Model, d: Data, with_com: bool, cls, first: 
     sub = {id(getattr(m, k)): getattr(cls, k.lstrip("_")) for k in _TM_STRUCT}
     kin_args = [cls.ngeom, cls.nsite] + [sub.get(id(a), a) if isinstance(a, wp.array) else a for a in kin_args[2:]]
   if native and kin_cn._BAKE:  # (array layouts as compile-time constants: kin_cn.layout_of)
-    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites, skip64, kwpb, tm)
+    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites, skip64, kwpb, tm, cvelw)
   kw2 = native and kin_cn.kw2_on(d, frc) and getattr(d, "_kin_geom_mode", 0) != 1 and cls is None
   wpb = kwpb if native and not kw2 and not (kin_cn.persist_grid(d) and cls is None) else 1
   nvw = d.nworld * (cls.nt if cls is not None else 1)  # (tree mode: a virtual world per tree)
