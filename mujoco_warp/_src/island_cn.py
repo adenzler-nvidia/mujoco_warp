@@ -92,11 +92,19 @@ __shared__ float sJca[WPB][JC * JS];
 float* const sJc = sJca[threadIdx.x >> 5];
 #endif
 float* const sJ = sJa[threadIdx.x >> 5];
+#if INCH
 __shared__ float sHa[WPB][NTRI];
+float* const sH = sHa[threadIdx.x >> 5];  // (H's last assembly: the next one adds the rows that changed)
+#else
+float* const sH = nullptr;
+#endif
+#if MSH
 __shared__ float sMa[WPB][NTRI];
 float* const sM = sMa[threadIdx.x >> 5];  // (M's block)
+#else
+float* const sM = sLa[threadIdx.x >> 5];  // (M built in the factor's space, its rows then in registers)
+#endif
 float* const sv = sva[threadIdx.x >> 5];
-float* const sH = sHa[threadIdx.x >> 5];  // (H's last assembly: the next one adds the rows that changed)
 float* const sL = sLa[threadIdx.x >> 5];
 float* const sy = sya[threadIdx.x >> 5];
 float* const sbx = sbxa[threadIdx.x >> 5];
