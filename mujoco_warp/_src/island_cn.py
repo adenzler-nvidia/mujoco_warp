@@ -33,7 +33,18 @@ _ON = os.environ.get("MJW_ISL_CN", "1") == "1"
 _RT = int(os.environ.get("MJW_ISL_CN_RT", "2"))  # (rows per lane: groups with more rows stay with the megakernel)
 _WPB = int(os.environ.get("MJW_ISL_CN_WPB", "4"))
 _BLOCKS_PER_SM = int(os.environ.get("MJW_ISL_CN_BPS", "16"))
-_MAXREG = int(os.environ.get("MJW_ISL_CN_MAXREG", "128"))  # (RTX PRO 6000: h16 -13% with MSH, WPB 4; L40S neutral)
+_MAXREG = os.environ.get("MJW_ISL_CN_MAXREG")
+_MSH = os.environ.get("MJW_ISL_CN_MSH")
+
+
+def _msh_regs(arch: int) -> tuple[bool, int]:
+  """M's rows in shared memory (else registers) and the register cap: RTX PRO 6000 (sm_120) shared and 128 (h16
+  -13%, registers +6%); L40S (sm_89) registers and 168 (h16 -8%)."""
+  msh = arch >= 100 if _MSH is None else _MSH == "1"
+  regs = (128 if msh else 168) if _MAXREG is None else int(_MAXREG)
+  return msh, regs
+
+
 _JC = int(os.environ.get("MJW_ISL_CN_JC", "0"))  # (rows of J in shared memory; 0: none)
 _INCH = os.environ.get("MJW_ISL_CN_INCH", "1") == "1"  # (H by the rows that changed after the first assembly)
 
@@ -529,7 +540,8 @@ def _helpers() -> str:
 
 
 @cache_kernel
-def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False):
+def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False, arch: int = 120):
+  msh, maxreg = _msh_regs(arch)
   src = (_direct_src(_SRC) if direct else _SRC).format(
     NV=nv,
     NTRI=nv * (nv + 1) // 2,
@@ -540,7 +552,7 @@ def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False):
     JC=max(_JC, 1),
     HSJ=int(os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"),
     JRS=int(os.environ.get("MJW_ISL_CN_JRS", "0") == "1"),
-    MSH=int(os.environ.get("MJW_ISL_CN_MSH", "1") == "1"),
+    MSH=int(msh),
     HV4=int(os.environ.get("MJW_ISL_CN_HV4", "0") == "1"),
     JV4=int(os.environ.get("MJW_ISL_CN_JV4", "0") == "1"),
     MINVAL=repr(float(types.MJ_MINVAL)),
@@ -605,7 +617,7 @@ def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False):
     qacc0_in: wp.array2d[float],
   ): ...
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=_MAXREG or None)
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=maxreg or None)
   def kernel(
     ntree: int,
     opt_tolerance: wp.array[float],
@@ -713,7 +725,7 @@ def solve(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.Isla
   flat = d.nworld * m.ntree
   nblock = max(1, min((flat + _WPB - 1) // _WPB, d.qacc.device.sm_count * _BLOCKS_PER_SM))
   wp.launch_tiled(
-    _group_newton(island.dense_width(m), _RT, _WPB),
+    _group_newton(island.dense_width(m), _RT, _WPB, False, d.qacc.device.arch),
     dim=nblock,
     inputs=[
       m.ntree,
@@ -775,7 +787,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
   nblock = max(1, min((flat + _WPB - 1) // _WPB, d.qacc.device.sm_count * _BLOCKS_PER_SM))
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
   wp.launch_tiled(
-    _group_newton(island.dense_width(m), _RT, _WPB, True),
+    _group_newton(island.dense_width(m), _RT, _WPB, True, d.qacc.device.arch),
     dim=nblock,
     inputs=[
       m.ntree,
