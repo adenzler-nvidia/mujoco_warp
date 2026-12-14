@@ -31,9 +31,9 @@ from mujoco_warp._src.warp_util import cache_kernel
 
 _ON = os.environ.get("MJW_ISL_CN", "1") == "1"
 _RT = int(os.environ.get("MJW_ISL_CN_RT", "2"))  # (rows per lane: groups with more rows stay with the megakernel)
-_WPB = int(os.environ.get("MJW_ISL_CN_WPB", "2"))
+_WPB = int(os.environ.get("MJW_ISL_CN_WPB", "4"))
 _BLOCKS_PER_SM = int(os.environ.get("MJW_ISL_CN_BPS", "16"))
-_MAXREG = int(os.environ.get("MJW_ISL_CN_MAXREG", "0"))
+_MAXREG = int(os.environ.get("MJW_ISL_CN_MAXREG", "128"))  # (RTX PRO 6000: h16 -13% with MSH, WPB 4; L40S neutral)
 _INCH = os.environ.get("MJW_ISL_CN_INCH", "1") == "1"  # (H by the rows that changed after the first assembly)
 
 _SRC = r"""
@@ -412,7 +412,7 @@ def _group_newton(nv: int, rt: int, wpb: int):
     RT=rt,
     WPB=wpb,
     INCH=int(_INCH),
-    MSH=int(os.environ.get("MJW_ISL_CN_MSH", "0") == "1"),
+    MSH=int(os.environ.get("MJW_ISL_CN_MSH", "1") == "1"),
     HV4=int(os.environ.get("MJW_ISL_CN_HV4", "0") == "1"),
     JV4=int(os.environ.get("MJW_ISL_CN_JV4", "0") == "1"),
     MINVAL=repr(float(types.MJ_MINVAL)),
