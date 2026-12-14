@@ -587,7 +587,7 @@ def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False, arch: int = 
     DALIGN=island.DENSE_ALIGN,
     WPB=wpb,
     INCH=int(_INCH),
-    JR8=int(os.environ.get("MJW_ISL_CN_JR8", "1") == "1"),
+    JR8=int(os.environ.get("MJW_ISL_CN_JR8", "1" if arch >= 100 else "0") == "1"),  # (sm_120 -2..-4%, L40S +2%)
     JSH=int(_JC > 0),
     JC=max(_JC, 1),
     HSJ=int(os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"),
