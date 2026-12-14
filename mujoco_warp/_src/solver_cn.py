@@ -4520,7 +4520,7 @@ if (lane < NT) AT(float, x_out, w, start + NH + lane) = x1;
 
 
 @cache_kernel
-def chol_block_native(n: int, wpb: int = 1):
+def chol_block_native(n: int, wpb: int = 1, arch: int = 0):
   """Solves (M + timestep diag) x = y on dense blocks of size n <= 64, a warp each.
 
   _solve_cn's factor: the tail past 32 rows a row per lane, not replicated as in solver_fused._warp_chol.
@@ -4542,7 +4542,7 @@ def chol_block_native(n: int, wpb: int = 1):
     FSHRINK=int(os.environ.get("MJW_BLK_FSHRINK", str(int(_FSHRINK_IMPL and n <= 56)))),  # (s3's 59: -5..-14% off)
     FSHFL=int(os.environ.get("MJW_BLK_FSHFL", "0")),
     WPB=wpb,
-    GPF=int(os.environ.get("MJW_BLK_GPF", "1") == "1"),
+    GPF=int(os.environ.get("MJW_BLK_GPF", "1" if arch >= 100 else "0") == "1"),  # (sm_120: s3 -5%, G1s -3%; L40S +1-4%)
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
   )
 

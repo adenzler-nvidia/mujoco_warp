@@ -2745,7 +2745,7 @@ def chol_solve_blocks(
       from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
       wpb = blk_wpb(d.qacc.device)
-      kernel = solver_cn.chol_block_native(tile.size, wpb)
+      kernel = solver_cn.chol_block_native(tile.size, wpb, d.qacc.device.arch)
       wp.launch_tiled(
         kernel,
         dim=((d.nworld + wpb - 1) // wpb, tile.adr.size),
