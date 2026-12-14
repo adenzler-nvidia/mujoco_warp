@@ -2017,12 +2017,82 @@ def _euler_damp_qfrc(enable_sleep: bool = False):
   return kernel
 
 
+_EULER_BUF = {}  # id(d.qacc) -> (d.qacc, (qacc, damping derivative, solved flags))
+
+
+def euler_bufs(m: Model, d: Data):
+  """Euler's damping solve buffers: kept, so island_cn can solve its trees' share ahead (euler_pre_ok)."""
+  e = _EULER_BUF.get(id(d.qacc))
+  if e is None or e[0] is not d.qacc or e[1][0].shape != (d.nworld, m.nv):
+    dev = d.qacc.device
+    bufs = (
+      wp.empty((d.nworld, m.nv), dtype=float, device=dev),
+      wp.empty((d.nworld, m.nv), dtype=float, device=dev),
+      wp.zeros((d.nworld, m.nv), dtype=int, device=dev),
+    )
+    e = _EULER_BUF[id(d.qacc)] = (d.qacc, bufs)
+  return e[1]
+
+
+def _euler_blk_ok(m: Model, d: Data) -> bool:
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  return (
+    _WARP_CHOL
+    and _EULER_BLK
+    and not enable_sleep
+    and not taped()
+    and solver_fused.chol_solve_blocks_supported(m, d)
+    and m.qLD_block_total == d.qLD.shape[1]
+  )
+
+
+def euler_pre_ok(m: Model, d: Data) -> bool:
+  """Whether the step's solve may do Euler's damping solve of its trees (the native block solve skips them)."""
+  return (
+    _EULER_PRE
+    and m.opt.integrator == IntegratorType.EULER
+    and not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER))
+    and _euler_blk_ok(m, d)
+    and solver_fused.chol_blocks_native_all(m, d)
+  )
+
+
+def euler_damp_deriv(m: Model, d: Data, out: wp.array2d[float]):
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  wp.launch(
+    _compute_damping_deriv(enable_sleep),
+    dim=(d.nworld, m.nv),
+    inputs=[
+      m.jnt_actuatorid,
+      m.dof_jntid,
+      m.dof_treeid,
+      m.dof_damping,
+      m.dof_dampingpoly,
+      m.actuator_trntype,
+      m.actuator_trnid,
+      m.actuator_damping,
+      m.actuator_dampingpoly,
+      m.actuator_gear,
+      d.qvel,
+      d.tree_awake,
+    ],
+    outputs=[out],
+  )
+
+
 @event_scope
 def euler(m: Model, d: Data):
   """Euler integrator, semi-implicit in velocity."""
   # integrate damping implicitly
   if not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER)):
     enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+    pre = bool(getattr(d, "_euler_pre", False)) and euler_pre_ok(m, d)
+    d._euler_pre = False
+    if pre:  # (the solve did the damping derivative and its trees' share of the solve, island_cn)
+      qacc, damp_deriv, skip = euler_bufs(m, d)
+      solver_fused.chol_solve_blocks(m, d, d.M, qacc, d.efc.Ma, diag=damp_deriv, skip=skip)
+      advance(m, d, qacc)
+      return
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
 
     # Compute damping derivative
@@ -3361,6 +3431,7 @@ def _implicitfast_fused_launch(m: Model, d: Data):
 # experiment: the implicitfast solve with the warp-per-block Cholesky of the fused solver
 _WARP_CHOL = __import__("os").environ.get("MJW_WARP_CHOL") == "1"
 _EULER_BLK = __import__("os").environ.get("MJW_EULER_BLK", "1") == "1"  # (euler's damping solve on the blocks)
+_EULER_PRE = __import__("os").environ.get("MJW_EULER_PRE", "1") == "1"  # (island_cn solves its trees' share)
 
 
 @event_scope

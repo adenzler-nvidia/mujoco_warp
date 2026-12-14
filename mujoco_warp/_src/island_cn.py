@@ -71,6 +71,7 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define EUL {EUL}
 #define PF8 {PF8}
 #define JR8 {JR8}
 #define JSH {JSH}
@@ -599,6 +600,26 @@ for (int u = gwarp; u < total; u += nwarp) {{
     AT(float, Ma_io, w, dofl) = Ma;
     AT(float, frc_out, w, dofl) = frc;
   }}
+#if EUL  // (forward.euler's implicit damping on the group's trees: (M + h D) qacc_e = M qacc; its block solve skips them)
+  {{
+    const float hdt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
+    const float dd = dl ? AT(float, eul_damp, w, dofl) : 0.f;
+#pragma unroll
+    for (int j = 0; j < NV; j++)
+      if (j <= lane && lane < NV) sL[TRI(lane, j)] = MR(j) + (j == lane ? hdt * dd : 0.f);
+    if (lane < NV) sy[lane] = Ma;
+    __syncwarp();
+    float x0, x1;
+    id0 = 1.f;
+    {{
+EULFACTOR
+    }}
+    if (dl) {{
+      AT(float, eul_qacc, w, dofl) = x0;
+      AT(int, eul_skip, w, dofl) = 1;
+    }}
+  }}
+#endif
   if (lane == 0) {{""",
   ),
 ]
@@ -637,33 +658,39 @@ def _group_newton(
   djac: bool = False,
   rowsf: bool = False,
   leanr: bool = False,
+  eul: bool = False,
 ):
   msh, maxreg = _msh_regs(arch)
-  src = (_direct_src(_SRC, djac) if direct else _SRC).format(
-    NV=nv,
-    NTRI=nv * (nv + 1) // 2,
-    RT=rt,
-    DALIGN=island.DENSE_ALIGN,
-    WPB=wpb,
-    INCH=int(_INCH),
-    PF8=int(os.environ.get("MJW_ISL_CN_PF8", "1") == "1"),
-    JR8=int(os.environ.get("MJW_ISL_CN_JR8", "1" if arch >= 100 else "0") == "1"),  # (sm_120 -2..-4%, L40S +2%)
-    JSH=int(_JC > 0),
-    JC=max(_JC, 1),
-    HSJ=int(os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"),
-    JRS=int(os.environ.get("MJW_ISL_CN_JRS", "0") == "1"),
-    MSH=int(msh),
-    HV4=int(os.environ.get("MJW_ISL_CN_HV4", "0") == "1"),
-    JV4=int(os.environ.get("MJW_ISL_CN_JV4", "0") == "1"),
-    MINVAL=repr(float(types.MJ_MINVAL)),
-    S_QUAD=int(types.ConstraintState.QUADRATIC),
-    S_SAT=int(types.ConstraintState.SATISFIED),
-    S_LNEG=int(types.ConstraintState.LINEARNEG),
-    S_LPOS=int(types.ConstraintState.LINEARPOS),
-    OVF_IT=int(types.OverflowType.ITERATIONS),
-    OVF_LS=int(types.OverflowType.LS_ITERATIONS),
-    HELPERS=_helpers(),
-    FACTOR=solver_cn._factor_src().replace("{{", "{").replace("}}", "}"),
+  src = (
+    (_direct_src(_SRC, djac) if direct else _SRC)
+    .replace("EULFACTOR", "{FACTOR}")
+    .format(
+      NV=nv,
+      NTRI=nv * (nv + 1) // 2,
+      RT=rt,
+      DALIGN=island.DENSE_ALIGN,
+      WPB=wpb,
+      INCH=int(_INCH),
+      EUL=int(eul and direct),
+      PF8=int(os.environ.get("MJW_ISL_CN_PF8", "1") == "1"),
+      JR8=int(os.environ.get("MJW_ISL_CN_JR8", "1" if arch >= 100 else "0") == "1"),  # (sm_120 -2..-4%, L40S +2%)
+      JSH=int(_JC > 0),
+      JC=max(_JC, 1),
+      HSJ=int(os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"),
+      JRS=int(os.environ.get("MJW_ISL_CN_JRS", "0") == "1"),
+      MSH=int(msh),
+      HV4=int(os.environ.get("MJW_ISL_CN_HV4", "0") == "1"),
+      JV4=int(os.environ.get("MJW_ISL_CN_JV4", "0") == "1"),
+      MINVAL=repr(float(types.MJ_MINVAL)),
+      S_QUAD=int(types.ConstraintState.QUADRATIC),
+      S_SAT=int(types.ConstraintState.SATISFIED),
+      S_LNEG=int(types.ConstraintState.LINEARNEG),
+      S_LPOS=int(types.ConstraintState.LINEARPOS),
+      OVF_IT=int(types.OverflowType.ITERATIONS),
+      OVF_LS=int(types.OverflowType.LS_ITERATIONS),
+      HELPERS=_helpers(),
+      FACTOR=solver_cn._factor_src().replace("{{", "{").replace("}}", "}"),
+    )
   )
   src = (
     _jac_defines(False, 3, rowsf, leanr, False)
@@ -753,6 +780,9 @@ def _group_newton(
     efc_pos: wp.array2d[float],
     efc_margin: wp.array2d[float],
     cvel: wp.array2d[wp.spatial_vector],
+    eul_damp: wp.array2d[float],
+    eul_qacc: wp.array2d[float],
+    eul_skip: wp.array2d[int],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=maxreg or None)
@@ -833,6 +863,9 @@ def _group_newton(
     efc_pos: wp.array2d[float],
     efc_margin: wp.array2d[float],
     cvel: wp.array2d[wp.spatial_vector],
+    eul_damp: wp.array2d[float],
+    eul_qacc: wp.array2d[float],
+    eul_skip: wp.array2d[int],
   ):
     blk, lane = wp.tid()
     group_newton(
@@ -913,6 +946,9 @@ def _group_newton(
       efc_pos,
       efc_margin,
       cvel,
+      eul_damp,
+      eul_qacc,
+      eul_skip,
     )
 
   return kernel
@@ -1014,6 +1050,9 @@ def solve(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.Isla
       None,
       None,
       None,
+      None,
+      None,
+      None,
     ],
     block_dim=32 * _WPB,
   )
@@ -1035,9 +1074,19 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
   nblock = max(1, min((flat + _WPB - 1) // _WPB, d.qacc.device.sm_count * _BLOCKS_PER_SM))
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
   djac = bool(getattr(d, "_isl_djac", False)) and djac_ok(m, d)
+  from mujoco_warp._src import forward  # noqa: PLC0415
+
+  eul = _EUL and forward.euler_pre_ok(m, d)
+  eulb = (None, None, None)
+  if eul:  # (forward.euler's damping solve of these groups' trees here: M is at hand)
+    qe, damp, skip = forward.euler_bufs(m, d)
+    skip.zero_()
+    forward.euler_damp_deriv(m, d, damp)
+    eulb = (damp, qe, skip)
+    d._euler_pre = True
   leanr = bool(getattr(d, "_isl_leanr", False))
   wp.launch_tiled(
-    _group_newton(island.dense_width(m), _RT, _WPB, True, d.qacc.device.arch, djac, rows_fused(m), leanr),
+    _group_newton(island.dense_width(m), _RT, _WPB, True, d.qacc.device.arch, djac, rows_fused(m), leanr, eul),
     dim=nblock,
     inputs=[
       m.ntree,
@@ -1118,6 +1167,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
       d.efc.pos,
       d.efc.margin,
       d.cvel,
+      *eulb,
     ],
     block_dim=32 * _WPB,
   )
@@ -1126,6 +1176,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
 _JAC_ON = os.environ.get("MJW_ISL_CN_JAC", "1") == "1"
 _SPCOND = os.environ.get("MJW_ISL_CN_SPCOND", "1") == "1"  # (any_sparse: the sparse jac conditional)
 _JQV = os.environ.get("MJW_ISL_CN_JQV", "0") == "1"  # (contact J qvel from cvel: the cvel writes cost more, +1%)
+_EUL = os.environ.get("MJW_ISL_CN_EUL", "1") == "1"  # (forward.euler's damping solve of the groups' trees)
 _DJAC = os.environ.get("MJW_ISL_CN_DJAC", "1") == "1"  # (solve_direct computes its contact rows)
 _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
 

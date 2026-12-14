@@ -4469,6 +4469,11 @@ float* const sy = sya[threadIdx.x >> 5];
 float* const sbx = sbxa[threadIdx.x >> 5];
 const int lane = threadIdx.x & 31;
 const int start = AT1(int, block_dof, blk), nc = M_in.shape[1];
+if (skip_io.data && AT(int, skip_io, w, start)) {{  // (solved already: island_cn's Euler solve; the flag is for one step)
+  __syncwarp();
+  if (lane == 0) AT(int, skip_io, w, start) = 0;
+  return;
+}}
 const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
 const int* eid = &AT1(int, block_elemid, blk * NV * NV);
 #if GPF  // (every entry's index, then every value: the gathers' loads in flight together)
@@ -4557,6 +4562,7 @@ def chol_block_native(n: int, wpb: int = 1, arch: int = 0):
     y_in: wp.array2d[float],
     diag_in: wp.array2d[float],
     x_out: wp.array2d[float],
+    skip_io: wp.array2d[int],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
@@ -4568,11 +4574,12 @@ def chol_block_native(n: int, wpb: int = 1, arch: int = 0):
     y_in: wp.array2d[float],
     diag_in: wp.array2d[float],
     x_out: wp.array2d[float],
+    skip_io: wp.array2d[int],
   ):
     wb, blk, lane = wp.tid()
     w = wb * wp.static(wpb) + lane // 32
     if w >= y_in.shape[0]:
       return
-    block_solve(w, blk, opt_timestep, M_in, block_elemid, block_dof, y_in, diag_in, x_out)
+    block_solve(w, blk, opt_timestep, M_in, block_elemid, block_dof, y_in, diag_in, x_out, skip_io)
 
   return kernel

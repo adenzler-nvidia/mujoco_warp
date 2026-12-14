@@ -2715,6 +2715,11 @@ def _blk_native(n: int, device) -> bool:
   return _BLK_NATIVE and (n > NV_MAX or n <= 35 or device.arch >= 120)
 
 
+def chol_blocks_native_all(m: types.Model, d: types.Data) -> bool:
+  """Whether chol_solve_blocks with a diagonal takes the native solve for every block (its skip flags)."""
+  return chol_solve_blocks_supported(m, d) and all(_blk_native(t.size, d.qacc.device) for t in m.M_tiles)
+
+
 def chol_solve_blocks_supported(m: types.Model, d: types.Data) -> bool:
   """Whether factor_solve_i's matrix is only dense blocks of size <= _BLK_MAX."""
   if not d.qacc.device.is_cuda or not m.M_tiles:
@@ -2728,7 +2733,7 @@ def _tile_elemid(m: types.Model, tile) -> wp.array:
 
 
 def chol_solve_blocks(
-  m: types.Model, d: types.Data, M: wp.array2d[float], x: wp.array2d[float], y: wp.array2d[float], diag=None
+  m: types.Model, d: types.Data, M: wp.array2d[float], x: wp.array2d[float], y: wp.array2d[float], diag=None, skip=None
 ):
   """Solves (M + timestep diag) x = y on the dense gathered blocks of M (factor_solve_i without the factor)."""
   for tile in m.M_tiles:
@@ -2750,7 +2755,7 @@ def chol_solve_blocks(
         kernel,
         dim=((d.nworld + wpb - 1) // wpb, tile.adr.size),
         inputs=[m.opt.timestep, M, _tile_elemid(m, tile), tile.adr, y, diag],
-        outputs=[x],
+        outputs=[x, skip],
         block_dim=32 * wpb,
       )
       continue
