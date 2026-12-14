@@ -20,6 +20,7 @@ import warp as wp
 
 from mujoco_warp._src import fastpath
 from mujoco_warp._src import island
+from mujoco_warp._src import island_cn
 from mujoco_warp._src import math
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
@@ -8065,7 +8066,9 @@ def _make_rows(
                 d.efc.Jqvel,
               ],
             )
-            if island_cursor is not None:
+            if island_cursor is not None and island_cn.jac_supported(m) and d.qacc.device.is_cuda:
+              island_cn.contact_jac(m, d, island.group_buffers(m, d), island_rowadr)
+            elif island_cursor is not None:
               g = island.group_buffers(m, d)
               wp.launch_tiled(
                 _efc_contact_jac_dense(island.dense_width(m), m.opt.cone, int(m.nmaxcondim), True),
