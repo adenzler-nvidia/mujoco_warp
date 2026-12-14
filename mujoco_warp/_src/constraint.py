@@ -3304,6 +3304,8 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
+    sparse_count_out: wp.array[int],
+    sparse_list_out: wp.array[int],
   ):
     conid = wp.tid()
 
@@ -3409,6 +3411,10 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
           efcid = base_efcid + dim
           efc_J_rowadr_out[worldid, efcid] = wp.where(empty, rowadr, rowadr + dim * rownnz)
           efc_J_rownnz_out[worldid, efcid] = wp.where(empty, 0, rownnz)
+    if sparse_list_out:  # (the sparse rows' contacts: _efc_contact_jac_sparse takes only these)
+      if not empty:
+        k = wp.atomic_add(sparse_count_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+        sparse_list_out[k] = conid
 
   return kernel
 
@@ -3922,6 +3928,8 @@ def _efc_contact_jac_sparse(cone_type: types.ConeType, nmaxdim: int, max_records
     friction_in: wp.array2d[float],
     worldid_in: wp.array[int],
     ncontact_per_pass: int,
+    contact_count_in: wp.array[int],
+    contact_list_in: wp.array[int],
     # Data out:
     efc_J_colind_out: wp.array3d[int],
     efc_J_out: wp.array3d[float],
@@ -3930,7 +3938,13 @@ def _efc_contact_jac_sparse(cone_type: types.ConeType, nmaxdim: int, max_records
     tid = wp.tid()
     lane = tid % _CONTACT_JAC_LANES
 
-    for conid in range(tid / _CONTACT_JAC_LANES, wp.min(nacon_in[0], naconmax_in), ncontact_per_pass):
+    ncon = wp.min(nacon_in[0], naconmax_in)
+    if contact_list_in:  # (only the listed contacts: _efc_contact_init's sparse ones)
+      ncon = contact_count_in[0]
+    for ci in range(tid / _CONTACT_JAC_LANES, ncon, ncontact_per_pass):
+      conid = ci
+      if contact_list_in:
+        conid = contact_list_in[ci]
       efcid0 = contact_efc_address_in[conid, 0]
       if efcid0 < 0:
         continue
@@ -6968,6 +6982,21 @@ def _ce_nojac(m: types.Model, d: types.Data) -> bool:
 _LEAN_ROWS = __import__("os").environ.get("MJW_CF_LEANROWS", "1") == "1"
 
 
+_SPLIST = __import__("os").environ.get("MJW_SPLIST", "1") == "1"
+_SPLIST_BUF = {}  # id(d.qacc) -> (d.qacc, (count, list))
+
+
+def _sparse_list(d: types.Data):
+  e = _SPLIST_BUF.get(id(d.qacc))
+  if e is None or e[0] is not d.qacc:
+    dev = d.qacc.device
+    e = _SPLIST_BUF[id(d.qacc)] = (
+      d.qacc,
+      (wp.zeros(1, dtype=int, device=dev), wp.empty(max(d.naconmax, 1), dtype=int, device=dev)),
+    )
+  return e[1]
+
+
 def _island_lean_rows(m: types.Model, d: types.Data) -> bool:
   """Lean forward without sensors: nothing reads the dense island groups' contact rows' pos, margin, vel, J qvel."""
   from mujoco_warp._src import smooth  # noqa: PLC0415
@@ -7810,6 +7839,7 @@ def _make_rows(
       has_flex = m.nflex > 0
       flg_speculative = speculative_enabled(m)
       gdense = None  # (island_cn wrote these groups' rows: the update skips them)
+      slist = None  # (_sparse_list: island order's contacts with sparse rows)
       contact_fused = island_cursor is None and contact_fused_supported(m, d)
       d._rows_native = contact_fused
       if contact_fused and crows_active(m, d):
@@ -7942,6 +7972,18 @@ def _make_rows(
             ],
           )
         else:
+          # (island order: a list of the contacts with sparse rows for _efc_contact_jac_sparse)
+          slist = (
+            _sparse_list(d)
+            if island_cursor is not None
+            and m.is_sparse
+            and _SPLIST
+            and not has_flex
+            and not (m.opt.deterministic & types.DeterminismType.ATOMICS)
+            else None
+          )
+          if slist:
+            slist[0].zero_()
           wp.launch(
             _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
             dim=d.naconmax,
@@ -7979,6 +8021,8 @@ def _make_rows(
               d.efc.Jqvel,
               efc_nnz,
               island_cursor,
+              slist[0] if slist else None,
+              slist[1] if slist else None,
             ],
           )
 
@@ -8081,6 +8125,8 @@ def _make_rows(
                   contact_friction_2d,
                   d.contact.worldid,
                   ncontact_stride,
+                  slist[0] if slist else None,
+                  slist[1] if slist else None,
                 ],
                 outputs=[
                   d.efc.J_colind,
@@ -8090,7 +8136,9 @@ def _make_rows(
               )
 
             # (island order with island_cn's dense rows: the sparse rows' kernel only where a group has them)
-            if island_cursor is not None and island_cn.sparse_cond(m, d):
+            if slist:
+              sparse_jac()
+            elif island_cursor is not None and island_cn.sparse_cond(m, d):
               wp.capture_if(island_cn.any_sparse(m, d, island.group_buffers(m, d)), on_true=sparse_jac)
             else:
               sparse_jac()
