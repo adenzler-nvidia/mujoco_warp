@@ -604,11 +604,21 @@ for (int u = gwarp; u < total; u += nwarp) {{
 ]
 
 
-def _direct_src(src: str) -> str:
+def _direct_src(src: str, djac: bool = False) -> str:
   for a, b in _DIRECT:
     assert src.count(a) == 1, a
     src = src.replace(a, b)
+  if djac:  # (the group's contact rows first, as contact_jac_group's, which then skips the group)
+    a = "  if (n == 0 || n > NV || nrow > 32 * RT) continue;  // (sparse rows, or too many: the megakernel's)\n"
+    assert src.count(a) == 1
+    src = src.replace(a, a + "  {{\n    const int g = gg;\n    const int dn = n;\n" + _jacg_body() + "  }}\n  __syncwarp();\n")
   return src
+
+
+def _jacg_body() -> str:
+  a = _JACG_SRC.index("  const bool dj = dn > 0;")
+  b = _JACG_SRC.rindex("}}")  # (the group loop's end)
+  return _JACG_SRC[a:b]
 
 
 def _helpers() -> str:
@@ -618,9 +628,18 @@ def _helpers() -> str:
 
 
 @cache_kernel
-def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False, arch: int = 120):
+def _group_newton(
+  nv: int,
+  rt: int,
+  wpb: int,
+  direct: bool = False,
+  arch: int = 120,
+  djac: bool = False,
+  rowsf: bool = False,
+  leanr: bool = False,
+):
   msh, maxreg = _msh_regs(arch)
-  src = (_direct_src(_SRC) if direct else _SRC).format(
+  src = (_direct_src(_SRC, djac) if direct else _SRC).format(
     NV=nv,
     NTRI=nv * (nv + 1) // 2,
     RT=rt,
@@ -647,6 +666,9 @@ def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False, arch: int = 
     FACTOR=solver_cn._factor_src().replace("{{", "{").replace("}}", "}"),
   )
   src = (
+    _jac_defines(False, 3, rowsf, leanr, False)
+    + "#define PTR1(T, a, i) ((const T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))\n"
+    "#define PTR2(T, a, i, j) ((const T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))\n"
     f"#define CT_EQUALITY {int(types.ConstraintType.EQUALITY)}\n"
     f"#define CT_FRICTION_DOF {int(types.ConstraintType.FRICTION_DOF)}\n"
     f"#define CT_FRICTION_TENDON {int(types.ConstraintType.FRICTION_TENDON)}\n" + src
@@ -696,6 +718,41 @@ def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False, arch: int = 
     group_idofadr_in: wp.array2d[int],
     map_idof2dof: wp.array2d[int],
     qacc0_in: wp.array2d[float],
+    body_rootid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    dof_bodyid: wp.array[int],
+    body_subtree_last: wp.array[int],
+    qvel: wp.array2d[float],
+    subtree_com: wp.array2d[wp.vec3],
+    cdof: wp.array2d[wp.spatial_vector],
+    efc_id: wp.array2d[int],
+    island_nefc: wp.array2d[int],
+    island_iefcadr: wp.array2d[int],
+    njmax: int,
+    contact_dim: wp.array[int],
+    contact_geom: wp.array[wp.vec2i],
+    contact_pos: wp.array[wp.vec3],
+    contact_frame: wp.array[wp.mat33],
+    contact_friction: wp.array[types.vec5],
+    island_rowadr: wp.array2d[int],
+    group_idofadr: wp.array2d[int],
+    group_nv: wp.array2d[int],
+    group_island0: wp.array2d[int],
+    group_nisland: wp.array2d[int],
+    efc_Jqvel: wp.array2d[float],
+    opt_timestep: wp.array[float],
+    opt_impratio_invsqrt: wp.array[float],
+    disableflags: int,
+    body_invweight0: wp.array2d[wp.vec2],
+    contact_dist: wp.array[float],
+    contact_includemargin: wp.array[float],
+    contact_solref: wp.array[wp.vec2],
+    contact_solimp: wp.array[types.vec5],
+    efc_idout: wp.array2d[int],
+    efc_vel: wp.array2d[float],
+    efc_pos: wp.array2d[float],
+    efc_margin: wp.array2d[float],
+    cvel: wp.array2d[wp.spatial_vector],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=maxreg or None)
@@ -741,6 +798,41 @@ def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False, arch: int = 
     group_idofadr_in: wp.array2d[int],
     map_idof2dof: wp.array2d[int],
     qacc0_in: wp.array2d[float],
+    body_rootid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    dof_bodyid: wp.array[int],
+    body_subtree_last: wp.array[int],
+    qvel: wp.array2d[float],
+    subtree_com: wp.array2d[wp.vec3],
+    cdof: wp.array2d[wp.spatial_vector],
+    efc_id: wp.array2d[int],
+    island_nefc: wp.array2d[int],
+    island_iefcadr: wp.array2d[int],
+    njmax: int,
+    contact_dim: wp.array[int],
+    contact_geom: wp.array[wp.vec2i],
+    contact_pos: wp.array[wp.vec3],
+    contact_frame: wp.array[wp.mat33],
+    contact_friction: wp.array[types.vec5],
+    island_rowadr: wp.array2d[int],
+    group_idofadr: wp.array2d[int],
+    group_nv: wp.array2d[int],
+    group_island0: wp.array2d[int],
+    group_nisland: wp.array2d[int],
+    efc_Jqvel: wp.array2d[float],
+    opt_timestep: wp.array[float],
+    opt_impratio_invsqrt: wp.array[float],
+    disableflags: int,
+    body_invweight0: wp.array2d[wp.vec2],
+    contact_dist: wp.array[float],
+    contact_includemargin: wp.array[float],
+    contact_solref: wp.array[wp.vec2],
+    contact_solimp: wp.array[types.vec5],
+    efc_idout: wp.array2d[int],
+    efc_vel: wp.array2d[float],
+    efc_pos: wp.array2d[float],
+    efc_margin: wp.array2d[float],
+    cvel: wp.array2d[wp.spatial_vector],
   ):
     blk, lane = wp.tid()
     group_newton(
@@ -786,6 +878,41 @@ def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False, arch: int = 
       group_idofadr_in,
       map_idof2dof,
       qacc0_in,
+      body_rootid,
+      geom_bodyid,
+      dof_bodyid,
+      body_subtree_last,
+      qvel,
+      subtree_com,
+      cdof,
+      efc_id,
+      island_nefc,
+      island_iefcadr,
+      njmax,
+      contact_dim,
+      contact_geom,
+      contact_pos,
+      contact_frame,
+      contact_friction,
+      island_rowadr,
+      group_idofadr,
+      group_nv,
+      group_island0,
+      group_nisland,
+      efc_Jqvel,
+      opt_timestep,
+      opt_impratio_invsqrt,
+      disableflags,
+      body_invweight0,
+      contact_dist,
+      contact_includemargin,
+      contact_solref,
+      contact_solimp,
+      efc_idout,
+      efc_vel,
+      efc_pos,
+      efc_margin,
+      cvel,
     )
 
   return kernel
@@ -852,6 +979,41 @@ def solve(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.Isla
       None,
       None,
       None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      0,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      0,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
     ],
     block_dim=32 * _WPB,
   )
@@ -862,13 +1024,20 @@ def direct_cap(m: types.Model, d: types.Data) -> int:
   return 32 * _RT if (_DIRECT_ON and supported(m, d)) else 0
 
 
+def djac_ok(m: types.Model, d: types.Data) -> bool:
+  """Whether solve_direct computes its groups' contact rows (contact_jac_group skips them)."""
+  return _DJAC and direct_cap(m, d) > 0 and _JACG and getattr(m, "_body_subtree_last", None) is not None and rows_fused(m)
+
+
 def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
   """Solves the awake dense groups of up to direct_cap rows from island_layout's buffers."""
   flat = d.nworld * m.ntree
   nblock = max(1, min((flat + _WPB - 1) // _WPB, d.qacc.device.sm_count * _BLOCKS_PER_SM))
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
+  djac = bool(getattr(d, "_isl_djac", False)) and djac_ok(m, d)
+  leanr = bool(getattr(d, "_isl_leanr", False))
   wp.launch_tiled(
-    _group_newton(island.dense_width(m), _RT, _WPB, True, d.qacc.device.arch),
+    _group_newton(island.dense_width(m), _RT, _WPB, True, d.qacc.device.arch, djac, rows_fused(m), leanr),
     dim=nblock,
     inputs=[
       m.ntree,
@@ -914,6 +1083,41 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
       g.group_idofadr,
       d.map_idof2dof,
       qacc0,
+      m.body_rootid,
+      m.geom_bodyid,
+      m.dof_bodyid,
+      m._body_subtree_last if djac else None,
+      d.qvel,
+      d.subtree_com,
+      d.cdof,
+      d.efc.id,
+      d.island_nefc,
+      d.island_iefcadr,
+      d.njmax,
+      d.contact.dim,
+      d.contact.geom,
+      d.contact.pos,
+      d.contact.frame,
+      d.contact.friction,
+      g.island_rowadr,
+      g.group_idofadr,
+      g.group_nv,
+      g.group_island0,
+      g.group_nisland,
+      d.efc.Jqvel,
+      m.opt.timestep,
+      m.opt.impratio_invsqrt,
+      int(m.opt.disableflags),
+      m.body_invweight0,
+      d.contact.dist,
+      d.contact.includemargin,
+      d.contact.solref,
+      d.contact.solimp,
+      d.efc.id,
+      d.efc.vel,
+      d.efc.pos,
+      d.efc.margin,
+      d.cvel,
     ],
     block_dim=32 * _WPB,
   )
@@ -922,6 +1126,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
 _JAC_ON = os.environ.get("MJW_ISL_CN_JAC", "1") == "1"
 _SPCOND = os.environ.get("MJW_ISL_CN_SPCOND", "1") == "1"  # (any_sparse: the sparse jac conditional)
 _JQV = os.environ.get("MJW_ISL_CN_JQV", "0") == "1"  # (contact J qvel from cvel: the cvel writes cost more, +1%)
+_DJAC = os.environ.get("MJW_ISL_CN_DJAC", "1") == "1"  # (solve_direct computes its contact rows)
 _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
 
 _JAC_SRC = r"""
@@ -1265,6 +1470,9 @@ for (int u = gwarp; u < total; u += nwarp) {{
   const int dn = gd[0];
   // (ROWSF: the sparse groups' contact rows too, their impedance from J qvel; _efc_contact_update does not run)
   if (dn == 0 && (!ROWSF || g >= AT1(int, ngroup, w))) continue;
+#if SKIPT  // (island_cn.solve_direct's groups: it computes their rows itself, DJAC)
+  if (dn > 0 && gd[2] <= SKIPT && g < AT1(int, ngroup, w) && !AT(bool, group_asleep, w, g)) continue;
+#endif
   const bool dj = dn > 0;
   const int stride = (dn + DALIGN - 1) / DALIGN * DALIGN, adr0 = gd[1], rowadr = gd[3];
   const int nv = AT(int, group_nv, w, g), idofadr = AT(int, group_idofadr, w, g);
@@ -1478,14 +1686,28 @@ for (int u = gwarp; u < total; u += nwarp) {{
 """
 
 
-@cache_kernel
-def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, leanr: bool = False, jqv: bool = False):
-  src = (
-    f"#define JQV {int(jqv)}\n#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n#define ROWSF {int(rowsf)}\n#define LEANR {int(leanr)}\n"
-    f"#define MINVAL {float(types.MJ_MINVAL)!r}f\n#define MINIMP {float(types.MJ_MINIMP)!r}f\n#define MAXIMP {float(types.MJ_MAXIMP)!r}f\n"
+def _jac_defines(elliptic: bool, nmaxcondim: int, rowsf: bool, leanr: bool, jqv: bool, skipt: int = 0) -> str:
+  return (
+    f"#define JQV {int(jqv)}\n#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n#define ROWSF {int(rowsf)}\n"
+    f"#define LEANR {int(leanr)}\n#define SKIPT {skipt}\n"
+    f"#define MINIMP {float(types.MJ_MINIMP)!r}f\n#define MAXIMP {float(types.MJ_MAXIMP)!r}f\n"
     f"#define DSBL_REFSAFE {int(types.DisableBit.REFSAFE)}\n#define T_FL {int(types.ConstraintType.CONTACT_FRICTIONLESS)}\n"
     f"#define T_PYR {int(types.ConstraintType.CONTACT_PYRAMIDAL)}\n"
     f"#define ROW_CLASSES {island.ROW_CLASSES}\n#define ROW_CONTACT {island.ROW_CONTACT}\n"
+  )
+
+
+def _contact_jac_group(
+  elliptic: bool, nmaxcondim: int, rowsf: bool = False, leanr: bool = False, jqv: bool = False, skipt: int = 0
+):
+  return _contact_jac_group_k(elliptic, nmaxcondim, rowsf, leanr, jqv, skipt)
+
+
+@cache_kernel
+def _contact_jac_group_k(elliptic: bool, nmaxcondim: int, rowsf: bool, leanr: bool, jqv: bool, skipt: int):
+  src = (
+    f"#define MINVAL {float(types.MJ_MINVAL)!r}f\n"
+    + _jac_defines(elliptic, nmaxcondim, rowsf, leanr, jqv, skipt)
     + _JACG_SRC.format(DALIGN=island.DENSE_ALIGN)
   )
 
@@ -1519,6 +1741,7 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, lea
     group_island0: wp.array2d[int],
     group_nisland: wp.array2d[int],
     ngroup: wp.array[int],
+    group_asleep: wp.array2d[bool],
     efc_J: wp.array3d[float],
     efc_Jqvel: wp.array2d[float],
     opt_timestep: wp.array[float],
@@ -1569,6 +1792,7 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, lea
     group_island0: wp.array2d[int],
     group_nisland: wp.array2d[int],
     ngroup: wp.array[int],
+    group_asleep: wp.array2d[bool],
     efc_J: wp.array3d[float],
     efc_Jqvel: wp.array2d[float],
     opt_timestep: wp.array[float],
@@ -1619,6 +1843,7 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, lea
       group_island0,
       group_nisland,
       ngroup,
+      group_asleep,
       efc_J,
       efc_Jqvel,
       opt_timestep,
@@ -1651,11 +1876,20 @@ def rows_fused(m: types.Model) -> bool:
 def contact_jac_group(m: types.Model, d: types.Data, g: types.IslandGroups, island_rowadr: wp.array, leanr: bool = False):
   """contact_jac a warp per group: its contacts loaded by its lanes at once, rows by contact."""
   rowsf = rows_fused(m)
+  d._isl_leanr = leanr  # (solve_direct's rows, DJAC: the same outputs)
+  # (lean forward: the solve follows and writes these rows; make_constraint alone leaves them)
+  skipt = direct_cap(m, d) if (leanr and djac_ok(m, d)) else 0
+  d._isl_djac = skipt > 0
   flat = d.nworld * m.ntree
   nblock = max(1, min((flat + 3) // 4, d.qacc.device.sm_count * 16))
   wp.launch_tiled(
     _contact_jac_group(
-      m.opt.cone == types.ConeType.ELLIPTIC, int(m.nmaxcondim), rowsf, leanr, _JQV and bool(getattr(d, "_cvel_ok", False))
+      m.opt.cone == types.ConeType.ELLIPTIC,
+      int(m.nmaxcondim),
+      rowsf,
+      leanr,
+      _JQV and bool(getattr(d, "_cvel_ok", False)),
+      skipt,
     ),
     dim=nblock,
     inputs=[
@@ -1686,6 +1920,7 @@ def contact_jac_group(m: types.Model, d: types.Data, g: types.IslandGroups, isla
       g.group_island0,
       g.group_nisland,
       g.ngroup,
+      g.group_asleep,
     ],
     outputs=[
       d.efc.J,
