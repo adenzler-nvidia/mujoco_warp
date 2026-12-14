@@ -77,6 +77,7 @@ def _island_pool_size(nv: int, ntree: int, tile: int) -> tuple[int, int]:
 
 # persistent blocks per SM of the group kernels
 _BLOCKS_PER_SM = 32
+_LAYOUT_REGS = int(__import__("os").environ.get("MJW_ISL_LAYOUT_REGS", "0"))
 _COND = __import__("os").environ.get("MJW_ISL_CN_COND", "1") == "1"  # (the island kernels behind a graph conditional)
 # threads of a block of the group kernels (seed and dense rows' H), and of a megakernel block
 _GROUP_BLOCK_DIM = 64
@@ -157,7 +158,7 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
   K = min(ntree, chunk)
   NCH = (ntree + K - 1) // K
 
-  @wp.kernel(module="unique", enable_backward=False)
+  @wp.kernel(module="unique", enable_backward=False, cuda_max_registers=_LAYOUT_REGS or None)
   def kernel(
     # Model:
     tree_dofadr: wp.array[int],

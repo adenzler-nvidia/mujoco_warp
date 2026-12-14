@@ -1796,6 +1796,7 @@ MIN_NV = MERGE_NV
 
 
 # dense rows padded to 4 (vector loads); 8 (whole 32-byte sectors) was 1-2% slower
+_WORLD_REGS = int(__import__("os").environ.get("MJW_ISL_WORLD_REGS", "0"))
 DENSE_ALIGN = int(__import__("os").environ.get("MJW_DENSE_ALIGN", "4"))
 
 
@@ -2014,7 +2015,8 @@ def _island_world(ntree: int, chunk: int):
   NT = ntree * ROW_CLASSES
   KC = K * ROW_CLASSES
 
-  @wp.kernel(module="unique", enable_backward=False)
+  # a warp per world: the register cap sets the worlds per SM (MJW_ISL_WORLD_REGS, 0: none)
+  @wp.kernel(module="unique", enable_backward=False, cuda_max_registers=_WORLD_REGS or None)
   def kernel(
     # Model:
     nv: int,
