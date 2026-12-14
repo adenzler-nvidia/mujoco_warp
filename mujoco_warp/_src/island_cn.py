@@ -34,6 +34,7 @@ _RT = int(os.environ.get("MJW_ISL_CN_RT", "2"))  # (rows per lane: groups with m
 _WPB = int(os.environ.get("MJW_ISL_CN_WPB", "4"))
 _BLOCKS_PER_SM = int(os.environ.get("MJW_ISL_CN_BPS", "16"))
 _MAXREG = int(os.environ.get("MJW_ISL_CN_MAXREG", "128"))  # (RTX PRO 6000: h16 -13% with MSH, WPB 4; L40S neutral)
+_JC = int(os.environ.get("MJW_ISL_CN_JC", "0"))  # (rows of J in shared memory; 0: none)
 _INCH = os.environ.get("MJW_ISL_CN_INCH", "1") == "1"  # (H by the rows that changed after the first assembly)
 
 _SRC = r"""
@@ -56,6 +57,8 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define JSH {JSH}
+#define JC {JC}
 #define HSJ {HSJ}
 #define JRS {JRS}
 #define MSH {MSH}
@@ -83,6 +86,11 @@ __shared__ float sya[WPB][NV];
 __shared__ __align__(16) float sbxa[WPB][2 * (HS + 32)];
 __shared__ __align__(16) float sva[WPB][NV];
 __shared__ __align__(16) float sJa[WPB][2 * NV];
+#define JS (NV + 1)
+#if JSH
+__shared__ float sJca[WPB][JC * JS];
+float* const sJc = sJca[threadIdx.x >> 5];
+#endif
 float* const sJ = sJa[threadIdx.x >> 5];
 __shared__ float sHa[WPB][NTRI];
 __shared__ float sMa[WPB][NTRI];
@@ -105,6 +113,14 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   const float* J = (const float*)((char*)efc_J.data + (size_t)w * efc_J.strides[0]) + jadr;
   // (rows of 16-byte aligned starts: float4 loads; the row stride is a multiple of 4)
   const bool al16 = (((size_t)J) & 15) == 0;
+#if JSH  // (the group's first JC rows in shared memory: every pass reads them there)
+  for (int r = 0; r < min(nrow, JC); r++)
+    if (lane < NV) sJc[r * JS + lane] = lane < n ? J[r * stride + lane] : 0.f;
+  __syncwarp();
+#define JV(r, c) ((r) < JC ? sJc[(r) * JS + (c)] : J[(r) * stride + (c)])
+#else
+#define JV(r, c) J[(r) * stride + (c)]
+#endif
   const float scale = AT1(float, scale_in, u);
   const float tol = AT1(float, opt_tolerance, w % opt_tolerance.shape[0]);
   const float ls_tol = AT1(float, opt_ls_tolerance, w % opt_ls_tolerance.shape[0]);
@@ -165,7 +181,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
         if (32 * t >= nrow) continue;  // (uniform)
         float p[32];
 #pragma unroll
-        for (int r = 0; r < 32; r++) p[r] = dl && 32 * t + r < nrow ? J[(32 * t + r) * stride + lane] * v : 0.f;
+        for (int r = 0; r < 32; r++) p[r] = dl && 32 * t + r < nrow ? JV(32 * t + r, lane) * v : 0.f;
 #pragma unroll
         for (int o = 16; o >= 1; o >>= 1) {{
           const bool up = lane & o;
@@ -187,7 +203,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 #pragma unroll
         for (int t = 0; t < RT; t++) {{
           const int r = lane + 32 * t;
-          if (r < nrow) out[t] += J[r * stride + c] * vc;
+          if (r < nrow) out[t] += JV(r, c) * vc;
         }}
       }}
       return;
@@ -254,7 +270,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
       const int nr = min(32, nrow - 32 * t);
       for (int rr = 0; rr < nr; rr++) {{
         const float f = __shfl_sync(FULL, frc_r[t], rr);
-        if (dl) frc += J[(32 * t + rr) * stride + lane] * f;
+        if (dl) frc += JV(32 * t + rr, lane) * f;
       }}
     }}
     grad = dl ? Ma - qs - frc : 0.f;
@@ -277,10 +293,10 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
         if (d == 0.f) continue;  // (uniform)
         flips++;
         const float* Jr = J + (32 * t + rr) * stride;
-        const float ad = dl ? Jr[lane] * d : 0.f;
+        const float ad = dl ? JV(32 * t + rr, lane) * d : 0.f;
         if (HSJ) {{  // (the row through shared memory, two buffers: broadcast vector loads, not a shuffle per entry)
           float* const b = sJ + (flips & 1) * NV;
-          if (lane < NV) b[lane] = dl ? Jr[lane] : 0.f;
+          if (lane < NV) b[lane] = dl ? JV(32 * t + rr, lane) : 0.f;
           __syncwarp();
 #pragma unroll
           for (int q = 0; q < NV / 4; q++) {{
@@ -301,7 +317,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
             H[4 * q + 3] += ad * v.w;
           }}
         }} else {{
-          const float a = dl ? Jr[lane] : 0.f;
+          const float a = dl ? JV(32 * t + rr, lane) : 0.f;
 #pragma unroll
           for (int j = 0; j < NV; j++) H[j] += ad * __shfl_sync(FULL, a, j);
         }}
@@ -449,6 +465,8 @@ def _group_newton(nv: int, rt: int, wpb: int):
     RT=rt,
     WPB=wpb,
     INCH=int(_INCH),
+    JSH=int(_JC > 0),
+    JC=max(_JC, 1),
     HSJ=int(os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"),
     JRS=int(os.environ.get("MJW_ISL_CN_JRS", "0") == "1"),
     MSH=int(os.environ.get("MJW_ISL_CN_MSH", "1") == "1"),
