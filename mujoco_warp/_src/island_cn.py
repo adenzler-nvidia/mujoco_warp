@@ -71,6 +71,7 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define JR8 {JR8}
 #define JSH {JSH}
 #define JC {JC}
 #define HSJ {HSJ}
@@ -196,6 +197,40 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   }}
   // the lane's rows' J v, v on the lanes (through shared memory: broadcast vector loads)
   auto rows_dot = [&](float v, float* out) {{
+    if (JR8) {{  // (coalesced: 8 rows at a time, lane c's entries; their sums by a reduce-scatter onto 4 lanes each)
+#pragma unroll
+      for (int t = 0; t < RT; t++) out[t] = 0.f;
+      for (int r0 = 0; r0 < nrow; r0 += 8) {{  // (uniform)
+        float p[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) p[j] = dl && r0 + j < nrow ? JV(r0 + j, lane) * v : 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {{  // (lanes with bit 16 keep rows 4-7)
+          const bool up = lane & 16;
+          const float send = up ? p[j] : p[j + 4];
+          p[j] = (up ? p[j + 4] : p[j]) + __shfl_xor_sync(FULL, send, 16);
+        }}
+#pragma unroll
+        for (int j = 0; j < 2; j++) {{
+          const bool up = lane & 8;
+          const float send = up ? p[j] : p[j + 2];
+          p[j] = (up ? p[j + 2] : p[j]) + __shfl_xor_sync(FULL, send, 8);
+        }}
+        {{
+          const bool up = lane & 4;
+          const float send = up ? p[0] : p[1];
+          p[0] = (up ? p[1] : p[0]) + __shfl_xor_sync(FULL, send, 4);
+        }}
+        p[0] += __shfl_xor_sync(FULL, p[0], 2);
+        p[0] += __shfl_xor_sync(FULL, p[0], 1);
+        // (row r0 + j's sum on the lanes whose bits 16, 8, 4 are j's bits 4, 2, 1)
+        const int o0 = r0 & 31, jl = lane - o0;
+        const int src = ((jl >> 2) & 1) * 16 + ((jl >> 1) & 1) * 8 + (jl & 1) * 4;
+        const float x = __shfl_sync(FULL, p[0], src & 31);
+        if (jl >= 0 && jl < 8 && r0 + jl < nrow) out[r0 >> 5] = x;
+      }}
+      return;
+    }}
     if (JRS) {{  // (coalesced: lane c's column of 32 rows, the row sums by a reduce-scatter: lane r row r)
 #pragma unroll
       for (int t = 0; t < RT; t++) {{
@@ -552,6 +587,7 @@ def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False, arch: int = 
     DALIGN=island.DENSE_ALIGN,
     WPB=wpb,
     INCH=int(_INCH),
+    JR8=int(os.environ.get("MJW_ISL_CN_JR8", "1") == "1"),
     JSH=int(_JC > 0),
     JC=max(_JC, 1),
     HSJ=int(os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"),
