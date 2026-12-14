@@ -1795,8 +1795,8 @@ MERGE_NV = 32
 MIN_NV = MERGE_NV
 
 
-# dense rows padded to whole 32-byte sectors (8): row stores of a block then write no partial sectors
-DENSE_ALIGN = int(__import__("os").environ.get("MJW_DENSE_ALIGN", "8"))
+# dense rows padded to 4 (vector loads); 8 (whole 32-byte sectors) was 1-2% slower
+DENSE_ALIGN = int(__import__("os").environ.get("MJW_DENSE_ALIGN", "4"))
 
 
 @wp.func
