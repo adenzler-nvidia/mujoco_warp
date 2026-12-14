@@ -33,6 +33,7 @@ _ON = os.environ.get("MJW_ISL_CN", "1") == "1"
 _RT = int(os.environ.get("MJW_ISL_CN_RT", "2"))  # (rows per lane: groups with more rows stay with the megakernel)
 _WPB = int(os.environ.get("MJW_ISL_CN_WPB", "2"))
 _BLOCKS_PER_SM = int(os.environ.get("MJW_ISL_CN_BPS", "16"))
+_MAXREG = int(os.environ.get("MJW_ISL_CN_MAXREG", "0"))
 _INCH = os.environ.get("MJW_ISL_CN_INCH", "1") == "1"  # (H by the rows that changed after the first assembly)
 
 _SRC = r"""
@@ -55,6 +56,7 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define MSH {MSH}
 #define HV4 {HV4}
 #define JV4 {JV4}
 #define RSQ_(x) (1.f / sqrtf(x))
@@ -79,6 +81,8 @@ __shared__ float sya[WPB][NV];
 __shared__ __align__(16) float sbxa[WPB][2 * (HS + 32)];
 __shared__ __align__(16) float sva[WPB][NV];
 __shared__ float sHa[WPB][NTRI];
+__shared__ float sMa[WPB][NTRI];
+float* const sM = sMa[threadIdx.x >> 5];  // (M's block)
 float* const sv = sva[threadIdx.x >> 5];
 float* const sH = sHa[threadIdx.x >> 5];  // (H's last assembly: the next one adds the rows that changed)
 float* const sL = sLa[threadIdx.x >> 5];
@@ -103,7 +107,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   const int lsmax = min(LS_MAX, max(1, opt_ls_iterations));
 
   // M's block (the group's trees' CSR entries, contiguous per tree), identity on padding
-  for (int e = lane; e < NTRI; e += 32) sL[e] = 0.f;
+  for (int e = lane; e < NTRI; e += 32) sM[e] = 0.f;
   __syncwarp();
   for (int c = 0; c < n;) {{
     const int tree = AT1(int, dof_treeid, AT(int, row2dof, w, vbase + c));
@@ -114,16 +118,23 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     for (int ent = lane; ent < nent; ent += 32) {{
       const int ec = beg + ent;
       const int a = AT1(int, M_colind, ec) + base, b = AT1(int, M_hinit_i, ec) + base;
-      sL[a > b ? TRI(a, b) : TRI(b, a)] = AT(float, M_in, w, ec);
+      sM[a > b ? TRI(a, b) : TRI(b, a)] = AT(float, M_in, w, ec);
     }}
     c += nd;
   }}
   __syncwarp();
-  if (lane >= n && lane < NV) sL[TRI(lane, lane)] = 1.f;
+  if (lane >= n && lane < NV) sM[TRI(lane, lane)] = 1.f;
   __syncwarp();
+  // the lane's row of M (in registers unless MSH)
+#define MROW(j) (lane < NV ? sM[lane >= (j) ? TRI(lane, (j)) : TRI((j), lane)] : 0.f)
+#if !MSH
   float Mr[NV];
 #pragma unroll
-  for (int j = 0; j < NV; j++) Mr[j] = lane < NV ? sL[lane >= j ? TRI(lane, j) : TRI(j, lane)] : 0.f;
+  for (int j = 0; j < NV; j++) Mr[j] = MROW(j);
+#define MR(j) Mr[j]
+#else
+#define MR(j) MROW(j)
+#endif
 
   const bool dl = lane < n;
   float qacc = dl ? AT(float, qacc_io, w, vbase + lane) : 0.f;
@@ -227,7 +238,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     float H[NV];
     int flips = 0;
 #pragma unroll
-    for (int j = 0; j < NV; j++) H[j] = INCH && niter > 0 ? (j <= lane && lane < NV ? sH[TRI(lane, j)] : 0.f) : Mr[j];
+    for (int j = 0; j < NV; j++) H[j] = INCH && niter > 0 ? (j <= lane && lane < NV ? sH[TRI(lane, j)] : 0.f) : MR(j);
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
       if (32 * t >= nrow) break;
@@ -300,7 +311,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     // the line search along the search direction: 1-D Newton with bisection on the bracket (solver_cn's)
     float Mv = 0.f;
 #pragma unroll
-    for (int j = 0; j < NV; j++) Mv += Mr[j] * __shfl_sync(FULL, search, j);
+    for (int j = 0; j < NV; j++) Mv += MR(j) * __shfl_sync(FULL, search, j);
     float jv[RT];
     rows_dot(search, jv);
     const float qa1 = wsum(search * (Ma - qs)), qa2 = wsum(0.5f * search * Mv);
@@ -401,6 +412,7 @@ def _group_newton(nv: int, rt: int, wpb: int):
     RT=rt,
     WPB=wpb,
     INCH=int(_INCH),
+    MSH=int(os.environ.get("MJW_ISL_CN_MSH", "0") == "1"),
     HV4=int(os.environ.get("MJW_ISL_CN_HV4", "0") == "1"),
     JV4=int(os.environ.get("MJW_ISL_CN_JV4", "0") == "1"),
     MINVAL=repr(float(types.MJ_MINVAL)),
@@ -460,7 +472,7 @@ def _group_newton(nv: int, rt: int, wpb: int):
     overflow_io: wp.array[int],
   ): ...
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=_MAXREG or None)
   def kernel(
     ntree: int,
     opt_tolerance: wp.array[float],
