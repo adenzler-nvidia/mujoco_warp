@@ -1084,6 +1084,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.callback = types.Callback()
 
   m.island_tree_nv = _island_tree_nv(mjm.tree_dofnum)
+  m._max_tree_nv = int(max(mjm.tree_dofnum)) if mjm.ntree else 0  # (constraint._island_nv)
   m.nv_pad = _get_padded_sizes(mjm, 0)[1]
   m.nacttrnbody = (mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY).sum()
   m.nsensortaxel = mjm.mesh_vertnum[mjm.sensor_objid[mjm.sensor_type == mujoco.mjtSensor.mjSENS_TACTILE]].sum()
