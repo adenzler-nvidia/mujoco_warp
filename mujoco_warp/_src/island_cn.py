@@ -38,8 +38,10 @@ _MSH = os.environ.get("MJW_ISL_CN_MSH")
 
 
 def _msh_regs(arch: int) -> tuple[bool, int]:
-  """M's rows in shared memory (else registers) and the register cap: RTX PRO 6000 (sm_120) shared and 128 (h16
-  -13%, registers +6%); L40S (sm_89) registers and 168 (h16 -8%)."""
+  """M's rows in shared memory (else registers) and the register cap.
+
+  RTX PRO 6000 (sm_120): shared, 128 (h16 -13%; registers +6%); L40S: registers, 168 (h16 -8%).
+  """
   msh = arch >= 100 if _MSH is None else _MSH == "1"
   regs = (128 if msh else 168) if _MAXREG is None else int(_MAXREG)
   return msh, regs
@@ -782,7 +784,7 @@ def direct_cap(m: types.Model, d: types.Data) -> int:
 
 
 def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
-  """Solves the awake dense groups of up to direct_cap rows from island_layout's buffers, into Data."""
+  """Solves the awake dense groups of up to direct_cap rows from island_layout's buffers."""
   flat = d.nworld * m.ntree
   nblock = max(1, min((flat + _WPB - 1) // _WPB, d.qacc.device.sm_count * _BLOCKS_PER_SM))
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
@@ -1523,7 +1525,7 @@ def _contact_jac_group(elliptic: bool, nmaxcondim: int, rowsf: bool = False, lea
 
 
 def rows_fused(m: types.Model) -> bool:
-  """Whether contact_jac_group also writes the dense groups' rows' impedance (_efc_contact_update skips them)."""
+  """Whether contact_jac_group writes the contact rows' impedance (no _efc_contact_update)."""
   return _ROWSF and m.opt.cone == types.ConeType.PYRAMIDAL and not m.flg_adhesion
 
 

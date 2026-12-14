@@ -14,8 +14,9 @@
 # ==============================================================================
 """kin_cn's tree mode: the model's kinematic trees as classes of equal structure (kin_cn._tm_src).
 
-A class holds its trees' local structural tables (body 0 the world) and per tree the offsets of its entities in the
-model; put_model builds them (m._kin_tm) for models whose every moving body is in a tree with contiguous entities.
+A class holds its trees' local structural tables (body 0 the world) and per tree the offsets of
+its entities; put_model builds them (m._kin_tm) where every moving body's tree has contiguous
+entities.
 """
 
 import os
@@ -31,7 +32,7 @@ _ON = os.environ.get("MJW_KIN_TM", "1") == "1"
 
 
 def _ranges(ids: np.ndarray, n: int, owner: np.ndarray, ntree: int):
-  """Per tree the [start, end) of the entities whose owner tree is t, or None if any tree's are not contiguous."""
+  """Per tree the [start, end) of the entities it owns, None if any tree's are not contiguous."""
   out = []
   for t in range(ntree):
     idx = np.nonzero(owner == t)[0]
@@ -175,7 +176,7 @@ def _world(
   site_xpos_out: wp.array2d[wp.vec3],
   site_xquat_out: wp.array2d[wp.quat],
 ):
-  """The world body's aggregates over the trees, and the frames of its geoms and sites (tree mode skips them)."""
+  """The world body's aggregates over the trees, and its geoms' and sites' frames (tree mode's)."""
   worldid = wp.tid()
   mid = worldid % body_mass.shape[0]
   smid = worldid % body_subtreemass.shape[0]
@@ -227,7 +228,7 @@ def world(m: types.Model, d: types.Data, cfrc: bool):
 
 
 def _namespace(mjm, cl):
-  """A class as the namespace smooth._launch_kinematics_fused reads in place of the model's structure."""
+  """A class as the namespace smooth._launch_kinematics_fused reads for the model's structure."""
   loc = cl["loc"]
   ns = pytypes.SimpleNamespace()
   ns.nt = len(cl["trees"])
@@ -248,7 +249,7 @@ def _namespace(mjm, cl):
     depth[b] = depth[par[b]] + 1
   ns.body_depth = wp.array(depth.astype(np.int32), dtype=int)
   ns.nlevel = int(depth.max()) + 1
-  # io's kin_cn tables (m._kin_aux: BPK records and VPJ ancestors; m._kin_pack) on the local structure
+  # io's kin_cn tables (m._kin_aux: BPK, VPJ ancestors; m._kin_pack) on the local structure
   anc = np.full(ns.nbody, -1, dtype=np.int64)
   ns.vpj = 0
   if 1 < ns.nbody <= 32:
