@@ -2477,6 +2477,7 @@ def _sapw_pack(pairs: wp.array[wp.vec2i], pairids: wp.array[wp.vec2i], packed: w
 
 
 _BP_TCULL = os.environ.get("MJW_BP_TCULL", "1") == "1"
+_BP_TCULL_MINSEG = int(os.environ.get("MJW_BP_TCULL_MINSEG", "256"))  # (pairs per pair of trees, mean)
 _SAPW_TC = {}  # id(m.nxn_pairid_filtered) -> (key, pairs, pairids, packed, table, ntree)
 
 
@@ -2517,7 +2518,8 @@ def _sapw_tree_cull(m: Model):
           j += 1
         segs.append((int(ks[i] // m.ntree), int(ks[i] % m.ntree), i, j))
         i = j
-      if segs:
+      # (pays only with large groups mostly apart: h16 -1..-2%; many small groups, aloha_clutter, s1: +3-4%)
+      if segs and (len(order) - na) >= 0.8 * len(order) and (len(order) - na) >= _BP_TCULL_MINSEG * len(segs):
         tab = [na, len(segs)] + [v for sg in segs for v in sg] + [v for r in ranges for v in r]
         dev = m.nxn_pairid_filtered.device
         pr = wp.array(pairs[order], dtype=wp.vec2i, device=dev)

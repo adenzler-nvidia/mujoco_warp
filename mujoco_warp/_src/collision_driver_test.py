@@ -4088,7 +4088,11 @@ class TreeCullTest(absltest.TestCase):
     xml = f'<mujoco><worldbody><geom type="plane" size="5 5 .1"/>{bodies}</worldbody></mujoco>'
     out = []
     for cull in (True, False):
-      with mock.patch.object(collision_driver, "_BP_TCULL", cull), mock.patch.object(collision_driver, "_SAPW_TC", {}):
+      with (
+        mock.patch.object(collision_driver, "_BP_TCULL", cull),
+        mock.patch.object(collision_driver, "_BP_TCULL_MINSEG", 1),
+        mock.patch.object(collision_driver, "_SAPW_TC", {}),
+      ):
         _, _, m, d = test_data.fixture(xml=xml, nworld=2)
         self.assertGreaterEqual(m.nxn_geom_pair_filtered.shape[0], collision_driver._BP_SAPW_MINPAIR)
         self.assertEqual(collision_driver._sapw_tree_cull(m)[0] is not None, cull)
