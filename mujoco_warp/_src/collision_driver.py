@@ -2281,14 +2281,24 @@ for (int e0 = tid; e0 < np; e0 += UNR * NT) {
  }
 }
 #if TCULL
-for (int sg = 0; sg < nseg; sg++) {  // (WPB 1: the block's world)
-  const int t1 = A1(int, tcull, 2 + 4 * sg), t2 = A1(int, tcull, 3 + 4 * sg);
-  bool ov = true;
-  for (int k2 = 0; k2 < 3; k2++)
-    ov = ov && sTb[6 * t1 + k2] <= sTb[6 * t2 + 3 + k2] && sTb[6 * t2 + k2] <= sTb[6 * t1 + 3 + k2];
-  if (!ov) continue;
-  const int ea = A1(int, tcull, 4 + 4 * sg), eb = A1(int, tcull, 5 + 4 * sg);
-  for (int e = ea + tid; e < eb; e += NT) pairtest(e, A1(int, packed, e));
+{  // (WPB 1: the block's world) the tree pairs whose boxes overlap, a thread each, then their pairs
+  __shared__ int sOv[NSEG], sNov;
+  if (tid == 0) sNov = 0;
+  __syncthreads();
+  for (int sg = tid; sg < nseg; sg += NT) {
+    const int t1 = A1(int, tcull, 2 + 4 * sg), t2 = A1(int, tcull, 3 + 4 * sg);
+    bool ov = true;
+    for (int k2 = 0; k2 < 3; k2++)
+      ov = ov && sTb[6 * t1 + k2] <= sTb[6 * t2 + 3 + k2] && sTb[6 * t2 + k2] <= sTb[6 * t1 + 3 + k2];
+    if (ov) sOv[atomicAdd(&sNov, 1)] = sg;
+  }
+  __syncthreads();
+  const int nov = sNov;
+  for (int i = 0; i < nov; i++) {
+    const int sg = sOv[i];
+    const int ea = A1(int, tcull, 4 + 4 * sg), eb = A1(int, tcull, 5 + 4 * sg);
+    for (int e = ea + tid; e < eb; e += NT) pairtest(e, A1(int, packed, e));
+  }
 }
 #endif
 __syncthreads();
@@ -2302,10 +2312,10 @@ def _sapw_wpb(ngeom: int) -> int:
 
 
 @cache_kernel
-def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False, ntr: int = 0):
+def _sapw_candidates(ngeom: int, bp_filter: int, sleep: bool = False, ntr: int = 0, nseg: int = 0):
   box = bool(bp_filter & (BroadphaseFilter.AABB | BroadphaseFilter.OBB))
   src = (
-    f"#define TCULL {int(ntr > 0)}\n#define NTR {max(ntr, 1)}\n#define SLEEP {int(sleep)}\n#define AWAKE {int(SleepState.AWAKE)}\n#define UNR {_BP_SAPW_UNR}\n"
+    f"#define TCULL {int(ntr > 0)}\n#define NTR {max(ntr, 1)}\n#define NSEG {max(nseg, 1)}\n#define SLEEP {int(sleep)}\n#define AWAKE {int(SleepState.AWAKE)}\n#define UNR {_BP_SAPW_UNR}\n"
     f"#define NG {ngeom}\n#define NT {_BP_SAPW_TPB}\n#define WPB {_sapw_wpb(ngeom)}\n#define SPH {int(bool(bp_filter & BroadphaseFilter.SPHERE))}\n"
     f"#define PLANE {int(bool(bp_filter & BroadphaseFilter.PLANE))}\n#define BOX {int(box)}\n"
   ) + _SAPW_SRC
@@ -2519,7 +2529,12 @@ def _sapw_tree_cull(m: Model):
         segs.append((int(ks[i] // m.ntree), int(ks[i] % m.ntree), i, j))
         i = j
       # (pays only with large groups mostly apart: h16 -1..-2%; many small groups, aloha_clutter, s1: +3-4%)
-      if segs and (len(order) - na) >= 0.8 * len(order) and (len(order) - na) >= _BP_TCULL_MINSEG * len(segs):
+      if (
+        segs
+        and len(segs) <= 4096
+        and (len(order) - na) >= 0.8 * len(order)
+        and (len(order) - na) >= _BP_TCULL_MINSEG * len(segs)
+      ):
         tab = [na, len(segs)] + [v for sg in segs for v in sg] + [v for r in ranges for v in r]
         dev = m.nxn_pairid_filtered.device
         pr = wp.array(pairs[order], dtype=wp.vec2i, device=dev)
@@ -2562,10 +2577,12 @@ def _launch_sap_world(m: Model, d: Data, ctx, enable_sleep: bool, incremental: b
   packed = _SAPW_PACK[pkey][1]
   pairs, pairids, tcull, ntr = m.nxn_geom_pair_filtered, m.nxn_pairid_filtered, None, 0
   tc = _sapw_tree_cull(m)[0] if m.ntree <= 256 else None
+  nseg = 0
   if tc is not None:  # (tree culling: the pairs in the culled order, for both kernels)
     pairs, pairids, packed, tcull, ntr = tc
+    nseg = int(tcull.shape[0] - 2 - 2 * ntr) // 4
   wp.launch_tiled(
-    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter), bool(enable_sleep and _BP_SAPW_SLEEP), ntr),
+    _sapw_candidates(m.ngeom, int(m.opt.broadphase_filter), bool(enable_sleep and _BP_SAPW_SLEEP), ntr, nseg),
     dim=(d.nworld + _sapw_wpb(m.ngeom) - 1) // _sapw_wpb(m.ngeom),
     inputs=[
       packed,
