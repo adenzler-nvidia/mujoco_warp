@@ -633,96 +633,115 @@ auto wsum = [](float v) {{
   return v;
 }};
 const int lane = threadIdx.x & 31;
-const int total = nworld * ntree;
-for (int u = gwarp; u < total; u += nwarp) {{
-  const int w = u / ntree, g = u % ntree;
-  const int* gd = PTR2(int, group_dense, w, g);
+const int ncon = min(AT1(int, nacon, 0), naconmax);
+// a warp per contact: its group's DOFs on the lanes, its rows in the group's dense block
+for (int conid = gwarp; conid < ncon; conid += nwarp) {{
+  const int efcid0 = AT(int, contact_efc_address, conid, 0);
+  if (efcid0 < 0 || efcid0 >= njmax) continue;
+  const int w = AT1(int, contact_worldid, conid);
+  const int grp = AT(int, efc_group, w, efcid0);
+  if (grp < 0) continue;
+  const int* gd = PTR2(int, group_dense, w, grp);
   const int dn = gd[0];
-  if (dn == 0) continue;
+  if (dn == 0) continue;  // (sparse rows: _efc_contact_jac_sparse's)
   const int stride = (dn + 3) / 4 * 4, adr0 = gd[1], rowadr = gd[3];
-  const int nv = AT(int, group_nv, w, g), idofadr = AT(int, group_idofadr, w, g);
-  const int island0 = AT(int, group_island0, w, g), nisl = AT(int, group_nisland, w, g);
+  const int nv = AT(int, group_nv, w, grp), idofadr = AT(int, group_idofadr, w, grp);
   const int dof = lane < nv ? AT(int, map_idof2dof, w, idofadr + lane) : -1;
+  const int condim = AT1(int, contact_dim, conid);
+  const int* geom = PTR1(int, contact_geom, conid);
+  const int b1 = AT1(int, geom_bodyid, geom[0]), b2 = AT1(int, geom_bodyid, geom[1]);
+  const float* pos = PTR1(float, contact_pos, conid);
+  const float* c1 = PTR2(float, subtree_com, w, AT1(int, body_rootid, b1));
+  const float* c2 = PTR2(float, subtree_com, w, AT1(int, body_rootid, b2));
   float cd[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}}, qv = 0.f;
+  int a1 = 0, a2 = 0;
   if (dof >= 0) {{
     const float* c = PTR2(float, cdof, w, dof);
 #pragma unroll
     for (int i = 0; i < 6; i++) cd[i] = c[i];
     qv = AT(float, qvel, w, dof);
+    a1 = AT(int, body_isdofancestor, b1, dof);
+    a2 = AT(int, body_isdofancestor, b2, dof);
+  }}
+  float jp[3], jr[3], f[9], mu[5];
+  {{
+    float p1[3] = {{0.f, 0.f, 0.f}}, p2[3] = {{0.f, 0.f, 0.f}};
+    const float o1[3] = {{pos[0] - c1[0], pos[1] - c1[1], pos[2] - c1[2]}};
+    const float o2[3] = {{pos[0] - c2[0], pos[1] - c2[1], pos[2] - c2[2]}};
+    // (cdof: angular, then linear; jacp = linear + angular x offset)
+    if (a1) {{
+      p1[0] = cd[3] + cd[1] * o1[2] - cd[2] * o1[1];
+      p1[1] = cd[4] + cd[2] * o1[0] - cd[0] * o1[2];
+      p1[2] = cd[5] + cd[0] * o1[1] - cd[1] * o1[0];
+    }}
+    if (a2) {{
+      p2[0] = cd[3] + cd[1] * o2[2] - cd[2] * o2[1];
+      p2[1] = cd[4] + cd[2] * o2[0] - cd[0] * o2[2];
+      p2[2] = cd[5] + cd[0] * o2[1] - cd[1] * o2[0];
+    }}
+#pragma unroll
+    for (int i = 0; i < 3; i++) {{
+      jp[i] = p2[i] - p1[i];
+      jr[i] = (a2 ? cd[i] : 0.f) - (a1 ? cd[i] : 0.f);
+    }}
+    const float* fr = PTR1(float, contact_frame, conid);
+#pragma unroll
+    for (int i = 0; i < 9; i++) f[i] = fr[i];
+    const float* fm = PTR1(float, contact_friction, conid);
+#pragma unroll
+    for (int i = 0; i < 5; i++) mu[i] = fm[i];
   }}
   float* const Jw = (float*)((char*)efc_J.data + (size_t)w * efc_J.strides[0]) + adr0;
-  int prev = -1, condim = 0, first = 0;
-  float jp[3], jr[3], f[9], mu[5];
-  for (int k = 0; k < nisl; k++) {{
-    const int isl = island0 + k;
-    const int start = AT(int, island_rowadr, w, isl * ROW_CLASSES + ROW_CONTACT);
-    const int end = min(AT(int, island_iefcadr, w, isl) + AT(int, island_nefc, w, isl), njmax);
-    for (int efcid = start; efcid < end; efcid++) {{
-      const int conid = AT(int, efc_id, w, efcid);
-      float* const row = Jw + (size_t)(efcid - rowadr) * stride;
-      if (conid < 0) {{
-        if (lane < stride) row[lane] = 0.f;
-        continue;
-      }}
-      if (conid != prev) {{
-        prev = conid;
-        condim = AT1(int, contact_dim, conid);
-        first = AT(int, contact_efc_address, conid, 0);
-        const int* geom = PTR1(int, contact_geom, conid);
-        const int b1 = AT1(int, geom_bodyid, geom[0]), b2 = AT1(int, geom_bodyid, geom[1]);
-        const float* pos = PTR1(float, contact_pos, conid);
-        const float* c1 = PTR2(float, subtree_com, w, AT1(int, body_rootid, b1));
-        const float* c2 = PTR2(float, subtree_com, w, AT1(int, body_rootid, b2));
-        const int a1 = dof >= 0 ? AT(int, body_isdofancestor, b1, dof) : 0;
-        const int a2 = dof >= 0 ? AT(int, body_isdofancestor, b2, dof) : 0;
-        float p1[3] = {{0.f, 0.f, 0.f}}, p2[3] = {{0.f, 0.f, 0.f}};
-        const float o1[3] = {{pos[0] - c1[0], pos[1] - c1[1], pos[2] - c1[2]}};
-        const float o2[3] = {{pos[0] - c2[0], pos[1] - c2[1], pos[2] - c2[2]}};
-        // (cdof: angular, then linear; jacp = linear + angular x offset)
-        if (a1) {{
-          p1[0] = cd[3] + cd[1] * o1[2] - cd[2] * o1[1];
-          p1[1] = cd[4] + cd[2] * o1[0] - cd[0] * o1[2];
-          p1[2] = cd[5] + cd[0] * o1[1] - cd[1] * o1[0];
-        }}
-        if (a2) {{
-          p2[0] = cd[3] + cd[1] * o2[2] - cd[2] * o2[1];
-          p2[1] = cd[4] + cd[2] * o2[0] - cd[0] * o2[2];
-          p2[2] = cd[5] + cd[0] * o2[1] - cd[1] * o2[0];
-        }}
-#pragma unroll
-        for (int i = 0; i < 3; i++) {{
-          jp[i] = p2[i] - p1[i];
-          jr[i] = (a2 ? cd[i] : 0.f) - (a1 ? cd[i] : 0.f);
-        }}
-        const float* fr = PTR1(float, contact_frame, conid);
-#pragma unroll
-        for (int i = 0; i < 9; i++) f[i] = fr[i];
-        const float* fm = PTR1(float, contact_friction, conid);
-#pragma unroll
-        for (int i = 0; i < 5; i++) mu[i] = fm[i];
-      }}
-      const int dimid = efcid - first;
-      float J;
+  const int nrow = ELLIPTIC ? condim : (condim == 1 ? 1 : 2 * (condim - 1));
+  for (int dimid = 0; dimid < nrow; dimid++) {{
+    const int efcid = AT(int, contact_efc_address, conid, dimid);
+    if (efcid < 0 || efcid >= njmax) continue;
+    float J;
 #if ELLIPTIC
-      if (NMAXCONDIM <= 3 || dimid < 3) J = jp[0] * f[3 * dimid] + jp[1] * f[3 * dimid + 1] + jp[2] * f[3 * dimid + 2];
-      else J = jr[0] * f[3 * (dimid - 3)] + jr[1] * f[3 * (dimid - 3) + 1] + jr[2] * f[3 * (dimid - 3) + 2];
+    if (NMAXCONDIM <= 3 || dimid < 3) J = jp[0] * f[3 * dimid] + jp[1] * f[3 * dimid + 1] + jp[2] * f[3 * dimid + 2];
+    else J = jr[0] * f[3 * (dimid - 3)] + jr[1] * f[3 * (dimid - 3) + 1] + jr[2] * f[3 * (dimid - 3) + 2];
 #else
-      J = jp[0] * f[0] + jp[1] * f[1] + jp[2] * f[2];
-      if (NMAXCONDIM > 1 && condim > 1) {{
-        const int d2 = dimid / 2 + 1;
-        const float s = mu[d2 - 1] * (1.f - 2.f * (float)(dimid & 1));
-        const float* v = d2 <= 2 ? jp : jr;
-        const int fi = d2 <= 2 ? 3 * d2 : 3 * (d2 - 3);
-        J += s * (v[0] * f[fi] + v[1] * f[fi + 1] + v[2] * f[fi + 2]);
-      }}
-#endif
-      if (lane < stride) row[lane] = J;
-      const float jq = wsum(J * qv);
-      if (lane == 0) AT(float, efc_Jqvel, w, efcid) = jq;
+    J = jp[0] * f[0] + jp[1] * f[1] + jp[2] * f[2];
+    if (NMAXCONDIM > 1 && condim > 1) {{
+      const int d2 = dimid / 2 + 1;
+      const float s = mu[d2 - 1] * (1.f - 2.f * (float)(dimid & 1));
+      const float* v = d2 <= 2 ? jp : jr;
+      const int fi = d2 <= 2 ? 3 * d2 : 3 * (d2 - 3);
+      J += s * (v[0] * f[fi] + v[1] * f[fi + 1] + v[2] * f[fi + 2]);
     }}
+#endif
+    if (lane < stride) Jw[(size_t)(efcid - rowadr) * stride + lane] = J;
+    const float jq = wsum(J * qv);
+    if (lane == 0) AT(float, efc_Jqvel, w, efcid) = jq;
   }}
 }}
 """
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _zero_rejected_rows(
+  # Data in:
+  nefc_in: wp.array[int],
+  efc_id_in: wp.array2d[int],
+  efc_type_in: wp.array2d[int],
+  # In:
+  efc_group_in: wp.array2d[int],
+  group_dense_in: wp.array2d[wp.vec4i],
+  # Data out:
+  efc_J_out: wp.array3d[float],
+):
+  worldid, efcid = wp.tid()
+  if efcid >= nefc_in[worldid] or efc_id_in[worldid, efcid] >= 0 or efc_type_in[worldid, efcid] != -1:
+    return
+  g = efc_group_in[worldid, efcid]
+  if g < 0:
+    return
+  dense = group_dense_in[worldid, g]
+  if dense[0] == 0:
+    return
+  stride = island.dense_stride(dense[0])
+  for c in range(stride):
+    efc_J_out[worldid, 0, dense[1] + (efcid - dense[3]) * stride + c] = 0.0
 
 
 def jac_supported(m: types.Model) -> bool:
@@ -748,23 +767,21 @@ def _contact_jac(elliptic: bool, nmaxcondim: int):
     qvel: wp.array2d[float],
     subtree_com: wp.array2d[wp.vec3],
     cdof: wp.array2d[wp.spatial_vector],
-    efc_id: wp.array2d[int],
-    island_nefc: wp.array2d[int],
-    island_iefcadr: wp.array2d[int],
+    efc_group: wp.array2d[int],
     map_idof2dof: wp.array2d[int],
     njmax: int,
+    nacon: wp.array[int],
+    naconmax: int,
+    contact_worldid: wp.array[int],
     contact_dim: wp.array[int],
     contact_geom: wp.array[wp.vec2i],
     contact_pos: wp.array[wp.vec3],
     contact_frame: wp.array[wp.mat33],
     contact_friction: wp.array[types.vec5],
     contact_efc_address: wp.array2d[int],
-    island_rowadr: wp.array2d[int],
     group_dense: wp.array2d[wp.vec4i],
     group_idofadr: wp.array2d[int],
     group_nv: wp.array2d[int],
-    group_island0: wp.array2d[int],
-    group_nisland: wp.array2d[int],
     efc_J: wp.array3d[float],
     efc_Jqvel: wp.array2d[float],
   ): ...
@@ -780,23 +797,21 @@ def _contact_jac(elliptic: bool, nmaxcondim: int):
     qvel: wp.array2d[float],
     subtree_com: wp.array2d[wp.vec3],
     cdof: wp.array2d[wp.spatial_vector],
-    efc_id: wp.array2d[int],
-    island_nefc: wp.array2d[int],
-    island_iefcadr: wp.array2d[int],
+    efc_group: wp.array2d[int],
     map_idof2dof: wp.array2d[int],
     njmax: int,
+    nacon: wp.array[int],
+    naconmax: int,
+    contact_worldid: wp.array[int],
     contact_dim: wp.array[int],
     contact_geom: wp.array[wp.vec2i],
     contact_pos: wp.array[wp.vec3],
     contact_frame: wp.array[wp.mat33],
     contact_friction: wp.array[types.vec5],
     contact_efc_address: wp.array2d[int],
-    island_rowadr: wp.array2d[int],
     group_dense: wp.array2d[wp.vec4i],
     group_idofadr: wp.array2d[int],
     group_nv: wp.array2d[int],
-    group_island0: wp.array2d[int],
-    group_nisland: wp.array2d[int],
     efc_J: wp.array3d[float],
     efc_Jqvel: wp.array2d[float],
   ):
@@ -812,23 +827,21 @@ def _contact_jac(elliptic: bool, nmaxcondim: int):
       qvel,
       subtree_com,
       cdof,
-      efc_id,
-      island_nefc,
-      island_iefcadr,
+      efc_group,
       map_idof2dof,
       njmax,
+      nacon,
+      naconmax,
+      contact_worldid,
       contact_dim,
       contact_geom,
       contact_pos,
       contact_frame,
       contact_friction,
       contact_efc_address,
-      island_rowadr,
       group_dense,
       group_idofadr,
       group_nv,
-      group_island0,
-      group_nisland,
       efc_J,
       efc_Jqvel,
     )
@@ -838,8 +851,7 @@ def _contact_jac(elliptic: bool, nmaxcondim: int):
 
 def contact_jac(m: types.Model, d: types.Data, g: types.IslandGroups, island_rowadr: wp.array):
   """The dense groups' contact rows and J qvel (island order), a warp per group."""
-  flat = d.nworld * m.ntree
-  nblock = max(1, min((flat + 3) // 4, d.qacc.device.sm_count * 16))
+  nblock = max(1, min((d.naconmax + 3) // 4, d.qacc.device.sm_count * 16))
   wp.launch_tiled(
     _contact_jac(m.opt.cone == types.ConeType.ELLIPTIC, int(m.nmaxcondim)),
     dim=nblock,
@@ -853,24 +865,29 @@ def contact_jac(m: types.Model, d: types.Data, g: types.IslandGroups, island_row
       d.qvel,
       d.subtree_com,
       d.cdof,
-      d.efc.id,
-      d.island_nefc,
-      d.island_iefcadr,
+      g.efc_group,
       d.map_idof2dof,
       d.njmax,
+      d.nacon,
+      d.naconmax,
+      d.contact.worldid,
       d.contact.dim,
       d.contact.geom,
       d.contact.pos,
       d.contact.frame,
       d.contact.friction,
       d.contact.efc_address,
-      island_rowadr,
       g.group_dense,
       g.group_idofadr,
       g.group_nv,
-      g.group_island0,
-      g.group_nisland,
     ],
     outputs=[d.efc.J, d.efc.Jqvel],
     block_dim=128,
+  )
+  # rejected contacts' rows (no contact): zero in the dense blocks, as _efc_contact_jac_dense
+  wp.launch(
+    _zero_rejected_rows,
+    dim=(d.nworld, d.njmax),
+    inputs=[d.nefc, d.efc.id, d.efc.type, g.efc_group, g.group_dense],
+    outputs=[d.efc.J],
   )
