@@ -198,6 +198,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 
   int niter = 0;
   bool converged = false;
+  float id0 = 1.f, id1 = 1.f;  // (the factor's inverse diagonal: kept for solves with the same factor)
   float improvement = 0.f, alpha = 1.f, frc = 0.f, grad = 0.f;
   while (true) {{
     // the rows' forces and states, J' f, the gradient
@@ -224,6 +225,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     // H = M + J' D J over the quadratic rows (after the first: sH and the rows that changed); the
     // factor and H^-1 grad
     float H[NV];
+    int flips = 0;
 #pragma unroll
     for (int j = 0; j < NV; j++) H[j] = INCH && niter > 0 ? (j <= lane && lane < NV ? sH[TRI(lane, j)] : 0.f) : Mr[j];
 #pragma unroll
@@ -237,6 +239,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
       for (int rr = 0; rr < nr; rr++) {{
         const float d = __shfl_sync(FULL, dq, rr);
         if (d == 0.f) continue;  // (uniform)
+        flips++;
         const float* Jr = J + (32 * t + rr) * stride;
         const float ad = dl ? Jr[lane] * d : 0.f;
         if (HV4 && al16) {{  // (the row by uniform vector loads, not a shuffle per entry)
@@ -256,17 +259,33 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
         }}
       }}
     }}
-#pragma unroll
-    for (int j = 0; j < NV; j++)
-      if (j <= lane && lane < NV) {{
-        sL[TRI(lane, j)] = H[j];
-        if (INCH) sH[TRI(lane, j)] = H[j];
+    float x0, x1;
+    if (INCH && niter > 0 && flips == 0) {{  // (H as last time: its factor's solves alone)
+      float y = lane < NV ? grad : 0.f;
+      for (int k = 0; k < NV; k++) {{
+        const float yk = __shfl_sync(FULL, y * id0, k);
+        if (lane == k) y = yk;
+        else if (lane > k && lane < NV) y -= sL[TRI(lane, k)] * yk;
       }}
-    if (lane < NV) sy[lane] = grad;
-    __syncwarp();
-    float id0 = 1.f, id1 = 1.f, x0, x1;
-    {{
+      for (int kb = NV - 1; kb >= 0; kb--) {{
+        const float xk = __shfl_sync(FULL, y * id0, kb);
+        if (lane == kb) y = xk;
+        else if (lane < kb) y -= sL[TRI(kb, lane)] * xk;
+      }}
+      x0 = lane < NV ? y : 0.f;
+    }} else {{
+#pragma unroll
+      for (int j = 0; j < NV; j++)
+        if (j <= lane && lane < NV) {{
+          sL[TRI(lane, j)] = H[j];
+          if (INCH) sH[TRI(lane, j)] = H[j];
+        }}
+      if (lane < NV) sy[lane] = grad;
+      __syncwarp();
+      id0 = 1.f;
+      {{
 {FACTOR}
+      }}
     }}
     const float search = dl ? -x0 : 0.f;
     const float decrement = wsum(dl ? grad * x0 : 0.f);
@@ -382,8 +401,8 @@ def _group_newton(nv: int, rt: int, wpb: int):
     RT=rt,
     WPB=wpb,
     INCH=int(_INCH),
-    HV4=int(os.environ.get("MJW_ISL_CN_HV4", "1") == "1"),
-    JV4=int(os.environ.get("MJW_ISL_CN_JV4", "1") == "1"),
+    HV4=int(os.environ.get("MJW_ISL_CN_HV4", "0") == "1"),
+    JV4=int(os.environ.get("MJW_ISL_CN_JV4", "0") == "1"),
     MINVAL=repr(float(types.MJ_MINVAL)),
     S_QUAD=int(types.ConstraintState.QUADRATIC),
     S_SAT=int(types.ConstraintState.SATISFIED),
