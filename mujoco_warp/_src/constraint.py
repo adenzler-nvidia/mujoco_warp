@@ -8732,14 +8732,25 @@ def island_order_wanted(m: types.Model, d: types.Data) -> bool:
   model, unless the fused paths (MJW_FUSED) take it in world order; sleeping models always."""
   if d.njmax == 0 or not island.island_rows(m):
     return False
-  if m.opt.enableflags & EnableBit.SLEEP or _ISLANDS or m.nv > _ISLAND_NV:
+  if m.opt.enableflags & EnableBit.SLEEP or _ISLANDS or m.nv > _island_nv(m, d):
     return True
   return not (_FUSED_ENV and not fastpath.generic_only(m))
 
 
-# past this many dofs the island solver ahead of the fused world solves (RTX PRO 6000: h8c 2625 -> 2411, h12 1042 ->
-# 930, h16 1508 -> 1369 ns per world-step; h8 at 216 a tie; three_humanoids, s1-s3 below: world 10-20% faster)
-_ISLAND_NV = int(__import__("os").environ.get("MJW_ISLAND_NV", "200"))
+_ISLAND_NV = __import__("os").environ.get("MJW_ISLAND_NV")
+
+
+def _island_nv(m: types.Model, d: types.Data) -> int:
+  """Past this many dofs the island solver ahead of the fused world solves.
+
+  RTX PRO 6000, with island_cn taking trees of up to 32 dofs: three_humanoids (81) 195 -> 179, h4 258 -> 245,
+  h16 1473 -> 1098 ns per world-step; L40S: the world solves win below h8 (216).
+  """
+  if _ISLAND_NV is not None:
+    return int(_ISLAND_NV)
+  if d.qacc.device.is_cuda and d.qacc.device.arch >= 120 and island_cn.supported(m, d):
+    return 64
+  return 200
 
 
 _FUSED_ENV = __import__("os").environ.get("MJW_FUSED") == "1"
