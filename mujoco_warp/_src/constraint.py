@@ -8067,7 +8067,10 @@ def _make_rows(
               ],
             )
             if island_cursor is not None and island_cn.jac_supported(m) and d.qacc.device.is_cuda:
-              island_cn.contact_jac(m, d, island.group_buffers(m, d), island_rowadr)
+              if island_cn._JACG and getattr(m, "_body_subtree_last", None) is not None:
+                island_cn.contact_jac_group(m, d, island.group_buffers(m, d), island_rowadr)
+              else:
+                island_cn.contact_jac(m, d, island.group_buffers(m, d), island_rowadr)
             elif island_cursor is not None:
               g = island.group_buffers(m, d)
               wp.launch_tiled(

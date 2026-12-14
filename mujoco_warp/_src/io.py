@@ -1085,6 +1085,16 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   m.island_tree_nv = _island_tree_nv(mjm.tree_dofnum)
   m._max_tree_nv = int(max(mjm.tree_dofnum)) if mjm.ntree else 0  # (constraint._island_nv)
+  # last body of each body's subtree, if bodies are in depth-first order (island_cn: ancestry as a range); else None
+  last = np.arange(mjm.nbody)
+  for b in range(mjm.nbody - 1, 0, -1):
+    p = mjm.body_parentid[b]
+    last[p] = max(last[p], last[b])
+  size = np.zeros(mjm.nbody, dtype=int)
+  for b in range(mjm.nbody - 1, 0, -1):
+    size[mjm.body_parentid[b]] += size[b] + 1
+  dfs = bool(np.all(last - np.arange(mjm.nbody) == size))
+  m._body_subtree_last = wp.array(last.astype(np.int32), dtype=int) if dfs else None
   m.nv_pad = _get_padded_sizes(mjm, 0)[1]
   m.nacttrnbody = (mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY).sum()
   m.nsensortaxel = mjm.mesh_vertnum[mjm.sensor_objid[mjm.sensor_type == mujoco.mjtSensor.mjSENS_TACTILE]].sum()

@@ -948,3 +948,292 @@ def contact_jac(m: types.Model, d: types.Data, g: types.IslandGroups, island_row
     inputs=[d.nefc, d.efc.id, d.efc.type, g.efc_group, g.group_dense],
     outputs=[d.efc.J],
   )
+
+
+_JACG = os.environ.get("MJW_ISL_CN_JACG", "1") == "1"  # (contact rows a warp per group, contacts prefetched by lane)
+
+_JACG_SRC = r"""
+#define FULL 0xffffffffu
+#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
+#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+#define PTR1(T, a, i) ((const T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+#define PTR2(T, a, i, j) ((const T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
+auto wsum = [](float v) {{
+  v += __shfl_xor_sync(FULL, v, 16);
+  v += __shfl_xor_sync(FULL, v, 8);
+  v += __shfl_xor_sync(FULL, v, 4);
+  v += __shfl_xor_sync(FULL, v, 2);
+  v += __shfl_xor_sync(FULL, v, 1);
+  return v;
+}};
+const int lane = threadIdx.x & 31;
+const int total = nworld * ntree;
+for (int u = gwarp; u < total; u += nwarp) {{
+  const int w = u / ntree, g = u - (u / ntree) * ntree;
+  const int* gd = PTR2(int, group_dense, w, g);
+  const int dn = gd[0];
+  if (dn == 0) continue;
+  const int stride = (dn + 3) / 4 * 4, adr0 = gd[1], rowadr = gd[3];
+  const int nv = AT(int, group_nv, w, g), idofadr = AT(int, group_idofadr, w, g);
+  const int island0 = AT(int, group_island0, w, g), nisl = AT(int, group_nisland, w, g);
+  // the lane's DOF: its cdof and qvel, and its body's subtree (bodies in depth-first order: a range)
+  const int dof = lane < nv ? AT(int, map_idof2dof, w, idofadr + lane) : -1;
+  float cd[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}}, qv = 0.f;
+  int sb0 = 1 << 30, sb1 = -1;
+  if (dof >= 0) {{
+    const float* c = PTR2(float, cdof, w, dof);
+#pragma unroll
+    for (int i = 0; i < 6; i++) cd[i] = c[i];
+    qv = AT(float, qvel, w, dof);
+    sb0 = AT1(int, dof_bodyid, dof);
+    sb1 = AT1(int, body_subtree_last, sb0);
+  }}
+  float* const Jw = (float*)((char*)efc_J.data + (size_t)w * efc_J.strides[0]) + adr0;
+  for (int k = 0; k < nisl; k++) {{
+    const int isl = island0 + k;
+    const int start = AT(int, island_rowadr, w, isl * ROW_CLASSES + ROW_CONTACT);
+    const int end = min(AT(int, island_iefcadr, w, isl) + AT(int, island_nefc, w, isl), njmax);
+    for (int c0 = start; c0 < end; c0 += 32) {{
+      // the chunk's rows: a contact's first row starts it (its rows are contiguous)
+      const int r = c0 + lane;
+      const int id = r < end ? AT(int, efc_id, w, r) : -2;
+      const int idp = r - 1 >= start && r < end ? AT(int, efc_id, w, r - 1) : -3;
+      const bool first = id >= 0 && id != idp;
+      const unsigned zmask = __ballot_sync(FULL, r < end && id < 0);
+      unsigned fmask = __ballot_sync(FULL, first);
+      // the lane's contact (if it starts one): loaded by all such lanes at once
+      float pos[3], fr[9], mu[5], o1[3], o2[3];
+      int condim = 0, b1 = 0, b2 = 0;
+      if (first) {{
+        condim = AT1(int, contact_dim, id);
+        const int* geom = PTR1(int, contact_geom, id);
+        b1 = AT1(int, geom_bodyid, geom[0]);
+        b2 = AT1(int, geom_bodyid, geom[1]);
+        const float* p = PTR1(float, contact_pos, id);
+        const float* f = PTR1(float, contact_frame, id);
+        const float* fm = PTR1(float, contact_friction, id);
+#pragma unroll
+        for (int i = 0; i < 3; i++) pos[i] = p[i];
+#pragma unroll
+        for (int i = 0; i < 9; i++) fr[i] = f[i];
+#pragma unroll
+        for (int i = 0; i < 5; i++) mu[i] = fm[i];
+        const float* c1 = PTR2(float, subtree_com, w, AT1(int, body_rootid, b1));
+        const float* c2 = PTR2(float, subtree_com, w, AT1(int, body_rootid, b2));
+#pragma unroll
+        for (int i = 0; i < 3; i++) {{
+          o1[i] = pos[i] - c1[i];
+          o2[i] = pos[i] - c2[i];
+        }}
+      }}
+      while (fmask) {{
+        const int s = __ffs(fmask) - 1;
+        fmask &= fmask - 1;
+        const int cdim = __shfl_sync(FULL, condim, s);
+        const int B1 = __shfl_sync(FULL, b1, s), B2 = __shfl_sync(FULL, b2, s);
+        float O1[3], O2[3], F[9], MU[5];
+#pragma unroll
+        for (int i = 0; i < 3; i++) {{
+          O1[i] = __shfl_sync(FULL, o1[i], s);
+          O2[i] = __shfl_sync(FULL, o2[i], s);
+        }}
+#pragma unroll
+        for (int i = 0; i < 9; i++) F[i] = __shfl_sync(FULL, fr[i], s);
+#pragma unroll
+        for (int i = 0; i < 5; i++) MU[i] = __shfl_sync(FULL, mu[i], s);
+        const bool a1 = sb0 <= B1 && B1 <= sb1, a2 = sb0 <= B2 && B2 <= sb1;
+        float jp[3], jr[3];
+        {{
+          // (cdof: angular, then linear; jacp = linear + angular x offset)
+          const float p1x = cd[3] + cd[1] * O1[2] - cd[2] * O1[1], p1y = cd[4] + cd[2] * O1[0] - cd[0] * O1[2];
+          const float p1z = cd[5] + cd[0] * O1[1] - cd[1] * O1[0];
+          const float p2x = cd[3] + cd[1] * O2[2] - cd[2] * O2[1], p2y = cd[4] + cd[2] * O2[0] - cd[0] * O2[2];
+          const float p2z = cd[5] + cd[0] * O2[1] - cd[1] * O2[0];
+          jp[0] = (a2 ? p2x : 0.f) - (a1 ? p1x : 0.f);
+          jp[1] = (a2 ? p2y : 0.f) - (a1 ? p1y : 0.f);
+          jp[2] = (a2 ? p2z : 0.f) - (a1 ? p1z : 0.f);
+#pragma unroll
+          for (int i = 0; i < 3; i++) jr[i] = (a2 ? cd[i] : 0.f) - (a1 ? cd[i] : 0.f);
+        }}
+        const int efc0 = c0 + s;
+        const int nrow = ELLIPTIC ? cdim : (cdim == 1 ? 1 : 2 * (cdim - 1));
+        for (int dimid = 0; dimid < nrow; dimid++) {{
+          const int efcid = efc0 + dimid;
+          if (efcid >= end) break;
+          float J;
+#if ELLIPTIC
+          if (NMAXCONDIM <= 3 || dimid < 3) J = jp[0] * F[3 * dimid] + jp[1] * F[3 * dimid + 1] + jp[2] * F[3 * dimid + 2];
+          else J = jr[0] * F[3 * (dimid - 3)] + jr[1] * F[3 * (dimid - 3) + 1] + jr[2] * F[3 * (dimid - 3) + 2];
+#else
+          J = jp[0] * F[0] + jp[1] * F[1] + jp[2] * F[2];
+          if (NMAXCONDIM > 1 && cdim > 1) {{
+            const int d2 = dimid / 2 + 1;
+            const float sg = MU[d2 - 1] * (1.f - 2.f * (float)(dimid & 1));
+            const float* v = d2 <= 2 ? jp : jr;
+            const int fi = d2 <= 2 ? 3 * d2 : 3 * (d2 - 3);
+            J += sg * (v[0] * F[fi] + v[1] * F[fi + 1] + v[2] * F[fi + 2]);
+          }}
+#endif
+          if (lane < stride) Jw[(size_t)(efcid - rowadr) * stride + lane] = J;
+          const float jq = wsum(J * qv);
+          if (lane == 0) AT(float, efc_Jqvel, w, efcid) = jq;
+        }}
+      }}
+      // rows of contacts rejected at njmax: zero
+      unsigned zm = zmask;
+      while (zm) {{
+        const int s = __ffs(zm) - 1;
+        zm &= zm - 1;
+        if (lane < stride) Jw[(size_t)(c0 + s - rowadr) * stride + lane] = 0.f;
+      }}
+    }}
+  }}
+}}
+"""
+
+
+@cache_kernel
+def _contact_jac_group(elliptic: bool, nmaxcondim: int):
+  src = (
+    f"#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n"
+    f"#define ROW_CLASSES {island.ROW_CLASSES}\n#define ROW_CONTACT {island.ROW_CONTACT}\n" + _JACG_SRC.format()
+  )
+
+  @wp.func_native(src)
+  def jac(
+    gwarp: int,
+    nwarp: int,
+    nworld: int,
+    ntree: int,
+    body_rootid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    dof_bodyid: wp.array[int],
+    body_subtree_last: wp.array[int],
+    qvel: wp.array2d[float],
+    subtree_com: wp.array2d[wp.vec3],
+    cdof: wp.array2d[wp.spatial_vector],
+    efc_id: wp.array2d[int],
+    island_nefc: wp.array2d[int],
+    island_iefcadr: wp.array2d[int],
+    map_idof2dof: wp.array2d[int],
+    njmax: int,
+    contact_dim: wp.array[int],
+    contact_geom: wp.array[wp.vec2i],
+    contact_pos: wp.array[wp.vec3],
+    contact_frame: wp.array[wp.mat33],
+    contact_friction: wp.array[types.vec5],
+    island_rowadr: wp.array2d[int],
+    group_dense: wp.array2d[wp.vec4i],
+    group_idofadr: wp.array2d[int],
+    group_nv: wp.array2d[int],
+    group_island0: wp.array2d[int],
+    group_nisland: wp.array2d[int],
+    efc_J: wp.array3d[float],
+    efc_Jqvel: wp.array2d[float],
+  ): ...
+
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  def kernel(
+    nworld: int,
+    ntree: int,
+    nblock: int,
+    body_rootid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    dof_bodyid: wp.array[int],
+    body_subtree_last: wp.array[int],
+    qvel: wp.array2d[float],
+    subtree_com: wp.array2d[wp.vec3],
+    cdof: wp.array2d[wp.spatial_vector],
+    efc_id: wp.array2d[int],
+    island_nefc: wp.array2d[int],
+    island_iefcadr: wp.array2d[int],
+    map_idof2dof: wp.array2d[int],
+    njmax: int,
+    contact_dim: wp.array[int],
+    contact_geom: wp.array[wp.vec2i],
+    contact_pos: wp.array[wp.vec3],
+    contact_frame: wp.array[wp.mat33],
+    contact_friction: wp.array[types.vec5],
+    island_rowadr: wp.array2d[int],
+    group_dense: wp.array2d[wp.vec4i],
+    group_idofadr: wp.array2d[int],
+    group_nv: wp.array2d[int],
+    group_island0: wp.array2d[int],
+    group_nisland: wp.array2d[int],
+    efc_J: wp.array3d[float],
+    efc_Jqvel: wp.array2d[float],
+  ):
+    blk, lane = wp.tid()
+    jac(
+      blk * 4 + lane // 32,
+      nblock * 4,
+      nworld,
+      ntree,
+      body_rootid,
+      geom_bodyid,
+      dof_bodyid,
+      body_subtree_last,
+      qvel,
+      subtree_com,
+      cdof,
+      efc_id,
+      island_nefc,
+      island_iefcadr,
+      map_idof2dof,
+      njmax,
+      contact_dim,
+      contact_geom,
+      contact_pos,
+      contact_frame,
+      contact_friction,
+      island_rowadr,
+      group_dense,
+      group_idofadr,
+      group_nv,
+      group_island0,
+      group_nisland,
+      efc_J,
+      efc_Jqvel,
+    )
+
+  return kernel
+
+
+def contact_jac_group(m: types.Model, d: types.Data, g: types.IslandGroups, island_rowadr: wp.array):
+  """contact_jac a warp per group: its contacts loaded by its lanes at once, rows by contact."""
+  flat = d.nworld * m.ntree
+  nblock = max(1, min((flat + 3) // 4, d.qacc.device.sm_count * 16))
+  wp.launch_tiled(
+    _contact_jac_group(m.opt.cone == types.ConeType.ELLIPTIC, int(m.nmaxcondim)),
+    dim=nblock,
+    inputs=[
+      d.nworld,
+      m.ntree,
+      nblock,
+      m.body_rootid,
+      m.geom_bodyid,
+      m.dof_bodyid,
+      m._body_subtree_last,
+      d.qvel,
+      d.subtree_com,
+      d.cdof,
+      d.efc.id,
+      d.island_nefc,
+      d.island_iefcadr,
+      d.map_idof2dof,
+      d.njmax,
+      d.contact.dim,
+      d.contact.geom,
+      d.contact.pos,
+      d.contact.frame,
+      d.contact.friction,
+      island_rowadr,
+      g.group_dense,
+      g.group_idofadr,
+      g.group_nv,
+      g.group_island0,
+      g.group_nisland,
+    ],
+    outputs=[d.efc.J, d.efc.Jqvel],
+    block_dim=128,
+  )
