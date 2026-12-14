@@ -71,6 +71,7 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define PF8 {PF8}
 #define JR8 {JR8}
 #define JSH {JSH}
 #define JC {JC}
@@ -325,10 +326,20 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     for (int t = 0; t < RT; t++) {{
       if (32 * t >= nrow) break;
       const int nr = min(32, nrow - 32 * t);
+#if PF8  // (8 rows' loads issued together)
+      for (int rr0 = 0; rr0 < nr; rr0 += 8) {{
+        float jj[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) jj[j] = dl && rr0 + j < nr ? JV(32 * t + rr0 + j, lane) : 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; j++) frc += jj[j] * __shfl_sync(FULL, frc_r[t], (rr0 + j) & 31);
+      }}
+#else
       for (int rr = 0; rr < nr; rr++) {{
         const float f = __shfl_sync(FULL, frc_r[t], rr);
         if (dl) frc += JV(32 * t + rr, lane) * f;
       }}
+#endif
     }}
     grad = dl ? Ma - qs - frc : 0.f;
     // H = M + J' D J over the quadratic rows (after the first: sH and the rows that changed); the
@@ -345,6 +356,35 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
       float dq = q ? rD[t] : 0.f;
       if (INCH && niter > 0) dq = q == ((inh >> t) & 1u) ? 0.f : (q ? rD[t] : -rD[t]);
       inh = q ? inh | (1u << t) : inh & ~(1u << t);
+#if PF8 && HSJ  // (8 rows at a time: the loads of the rows that enter issued together)
+      for (int rr0 = 0; rr0 < nr; rr0 += 8) {{
+        float jj[8], dd[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {{
+          dd[j] = __shfl_sync(FULL, dq, (rr0 + j) & 31);
+          if (rr0 + j >= nr) dd[j] = 0.f;
+          jj[j] = dl && dd[j] != 0.f ? JV(32 * t + rr0 + j, lane) : 0.f;
+        }}
+#pragma unroll
+        for (int j = 0; j < 8; j++) {{
+          if (dd[j] == 0.f) continue;  // (uniform)
+          flips++;
+          const float ad = jj[j] * dd[j];
+          float* const b = sJ + (flips & 1) * NV;
+          if (lane < NV) b[lane] = jj[j];
+          __syncwarp();
+#pragma unroll
+          for (int q = 0; q < NV / 4; q++) {{
+            const float4 v = *reinterpret_cast<const float4*>(b + 4 * q);
+            H[4 * q] += ad * v.x;
+            H[4 * q + 1] += ad * v.y;
+            H[4 * q + 2] += ad * v.z;
+            H[4 * q + 3] += ad * v.w;
+          }}
+        }}
+      }}
+      if (0)
+#endif
       for (int rr = 0; rr < nr; rr++) {{
         const float d = __shfl_sync(FULL, dq, rr);
         if (d == 0.f) continue;  // (uniform)
@@ -587,6 +627,7 @@ def _group_newton(nv: int, rt: int, wpb: int, direct: bool = False, arch: int = 
     DALIGN=island.DENSE_ALIGN,
     WPB=wpb,
     INCH=int(_INCH),
+    PF8=int(os.environ.get("MJW_ISL_CN_PF8", "1") == "1"),
     JR8=int(os.environ.get("MJW_ISL_CN_JR8", "1" if arch >= 100 else "0") == "1"),  # (sm_120 -2..-4%, L40S +2%)
     JSH=int(_JC > 0),
     JC=max(_JC, 1),
