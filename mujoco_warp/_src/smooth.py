@@ -1345,7 +1345,7 @@ _TM_STRUCT = (
   "jnt_qposadr jnt_dofadr jnt_bodyid jnt_actuatorid dof_bodyid dof_jntid dof_parentid geom_bodyid site_bodyid "
   "actuator_trntype actuator_trnid actuator_ctrladr M_rownnz M_rowadr M_colind M_hinit_i"
 ).split() + ["_jnt_act"]
-_TM_ALWAYS = __import__("os").environ.get("MJW_KIN_TM_ALWAYS", "0") == "1"  # (experiment: also worlds the kernel fits)
+_TM_ALWAYS = __import__("os").environ.get("MJW_KIN_TM_ALWAYS", "1") == "1"  # (also worlds the kernel fits: h6 -13%)
 
 
 def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
