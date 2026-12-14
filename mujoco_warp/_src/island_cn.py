@@ -844,7 +844,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
 
 _JAC_ON = os.environ.get("MJW_ISL_CN_JAC", "1") == "1"
 _SPCOND = os.environ.get("MJW_ISL_CN_SPCOND", "1") == "1"  # (any_sparse: the sparse jac conditional)
-_JQV = os.environ.get("MJW_ISL_CN_JQV", "1") == "1"  # (contact J qvel from cvel: kinematics writes it)
+_JQV = os.environ.get("MJW_ISL_CN_JQV", "0") == "1"  # (contact J qvel from cvel: the cvel writes cost more, +1%)
 _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
 
 _JAC_SRC = r"""
