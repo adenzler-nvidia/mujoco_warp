@@ -119,6 +119,12 @@ class NativeTest(parameterized.TestCase):
     tune = solver._TUNE
     solver._TUNE = True
     self.addCleanup(setattr, solver, "_TUNE", tune)
+    # (the world solvers: sm_120 takes the island solver past 64 dofs, constraint._island_nv)
+    from mujoco_warp._src import constraint  # noqa: PLC0415
+
+    patcher = mock.patch.object(constraint, "_ISLAND_NV", "100000")
+    patcher.start()
+    self.addCleanup(patcher.stop)
     self.assertGreater(m.nv, solver._TUNE_NV)
     for _ in range(10):  # (the stack settles: contacts)
       mjw.step(m, d)

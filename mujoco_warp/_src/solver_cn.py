@@ -4436,6 +4436,7 @@ def _implicitfast_native(
 
 
 _BLK_SRC = r"""
+#define GPF {GPF}
 #define NV {NV}
 #define WPB {WPB}
 #define NTRI {NTRI}
@@ -4470,6 +4471,33 @@ const int lane = threadIdx.x & 31;
 const int start = AT1(int, block_dof, blk), nc = M_in.shape[1];
 const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
 const int* eid = &AT1(int, block_elemid, blk * NV * NV);
+#if GPF  // (every entry's index, then every value: the gathers' loads in flight together)
+#define GK ((NTRI + 31) / 32)
+{{
+  int gi[GK], gj[GK], gx[GK];
+  float gv[GK];
+#pragma unroll
+  for (int k = 0; k < GK; k++) {{
+    const int e = lane + 32 * k;
+    int i = (int)((sqrtf((float)(8 * e + 1)) - 1.f) * 0.5f);
+    while (TRI(i, 0) > e) i--;
+    while (TRI(i + 1, 0) <= e) i++;
+    gi[k] = i;
+    gj[k] = e - TRI(i, 0);
+    gx[k] = e < NTRI ? eid[i * NV + gj[k]] : nc;
+  }}
+#pragma unroll
+  for (int k = 0; k < GK; k++) gv[k] = gx[k] < nc ? AT(float, M_in, w, gx[k]) : 0.f;
+#pragma unroll
+  for (int k = 0; k < GK; k++) {{
+    const int e = lane + 32 * k;
+    if (e >= NTRI) break;
+    float v = gv[k];
+    if (diag_in.data && gi[k] == gj[k]) v += dt * AT(float, diag_in, w, start + gi[k]);
+    sL[e] = v;
+  }}
+}}
+#else
 for (int e = lane; e < NTRI; e += 32) {{
   int i = (int)((sqrtf((float)(8 * e + 1)) - 1.f) * 0.5f);
   while (TRI(i, 0) > e) i--;
@@ -4479,6 +4507,7 @@ for (int e = lane; e < NTRI; e += 32) {{
   if (diag_in.data && i == j) v += dt * AT(float, diag_in, w, start + i);
   sL[e] = v;
 }}
+#endif
 for (int i = lane; i < NV; i += 32) sy[i] = AT(float, y_in, w, start + i);
 __syncwarp();
 float id0 = 1.f, id1 = 1.f, x0, x1;
@@ -4513,6 +4542,7 @@ def chol_block_native(n: int, wpb: int = 1):
     FSHRINK=int(os.environ.get("MJW_BLK_FSHRINK", str(int(_FSHRINK_IMPL and n <= 56)))),  # (s3's 59: -5..-14% off)
     FSHFL=int(os.environ.get("MJW_BLK_FSHFL", "0")),
     WPB=wpb,
+    GPF=int(os.environ.get("MJW_BLK_GPF", "1") == "1"),
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
   )
 
