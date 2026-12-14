@@ -32,6 +32,7 @@ from mujoco_warp import SolverType
 from mujoco_warp import test_data
 from mujoco_warp._src import io
 from mujoco_warp._src import island
+from mujoco_warp._src import island_cn
 from mujoco_warp._src import island_solver
 from mujoco_warp._src import solver
 
@@ -376,6 +377,22 @@ class IslandSolverTest(parameterized.TestCase):
         island_solver.solve(m, d)
         np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=2e-3)
 
+  def test_island_cn(self):
+    """The dense groups solved a warp each match the island solver's kernels."""
+    out = []
+    for on in (True, False):
+      _, _, m, d = _fixture(True, True, ConeType.PYRAMIDAL)
+      self.assertTrue(island_cn.supported(m, d))
+      with mock.patch.object(island_cn, "_ON", on):
+        island_solver.solve(m, d)
+      nefc = d.nefc.numpy()[0]
+      out.append(
+        (d.qacc.numpy()[0], d.qfrc_constraint.numpy()[0], d.efc.force.numpy()[0, :nefc], d.efc.state.numpy()[0, :nefc])
+      )
+    for a, b in zip(out[0][:3], out[1][:3]):
+      np.testing.assert_allclose(a, b, rtol=1e-3, atol=1e-3 * np.abs(b).max())
+    np.testing.assert_array_equal(out[0][3], out[1][3])
+
   def test_hessian(self):
     """Each island's H block is M + J'DJ over its quadratic rows, after incremental updates.
 
@@ -390,7 +407,8 @@ class IslandSolverTest(parameterized.TestCase):
       (True, False, ConeType.ELLIPTIC),
       (False, True, ConeType.ELLIPTIC),
     ):
-      with self.subTest(dense=dense, merge=merge, cone=cone.name):
+      # (island_cn's groups keep H in registers)
+      with self.subTest(dense=dense, merge=merge, cone=cone.name), mock.patch.object(island_cn, "_ON", False):
         niter = max(niter, self._check_hessian(dense, merge, cone))
     # incremental updates (niter is unwritten for dense groups)
     self.assertGreater(niter, 1)

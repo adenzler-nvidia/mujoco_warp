@@ -28,6 +28,7 @@ from typing import Any
 import warp as wp
 
 from mujoco_warp._src import island
+from mujoco_warp._src import island_cn
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import types
@@ -694,6 +695,7 @@ def _dense_rows_h(width: int):
     vbase_in: wp.array2d[int],
     row2dof_in: wp.array2d[int],
     iJ_in: wp.array3d[float],
+    done_in: wp.array2d[bool],
     # Out:
     H_out: wp.array3d[float],
   ):
@@ -703,7 +705,7 @@ def _dense_rows_h(width: int):
       worldid = group_list_in[0, e] // ntree
       g = group_list_in[0, e] % ntree
       block = group_dense_in[worldid, g]
-      if block[0] == 0:
+      if block[0] == 0 or done_in[worldid, g]:  # (done: island_cn solved it)
         continue
       rowadr = block[3]
       nrow = block[2]
@@ -1391,6 +1393,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
         ctx.vbase,
         ctx.row2dof,
         d.efc.J,
+        ctx.done,
       ],
       outputs=[ctx.H],
       block_dim=_GROUP_BLOCK_DIM,
@@ -2206,6 +2209,8 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   quadratic rows, and the contacts in the cone's middle zone are added to what is factored.
   """
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  if island_cn.supported(m, d):  # (the dense one-tile groups, done before the kernels below skip them)
+    island_cn.solve(m, d, ctx, g)
   init_kernel = _init_rows(island.dense_width(m), not elliptic)
   init_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, init_kernel)
   wp.launch(

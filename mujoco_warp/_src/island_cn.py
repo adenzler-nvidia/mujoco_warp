@@ -1,0 +1,529 @@
+# Copyright 2026 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""The island solver's dense one-tile groups solved by one warp each, start to end (native CUDA).
+
+island_solver solves a group in kernels that meet in global memory (_init_rows, _dense_rows_h, the
+megakernel, _scatter_back); here a warp holds the group's M and H rows, vectors and row states in
+registers and runs the whole Newton iteration, as solver_cn does for a world. Groups it takes are
+marked done, so the other kernels skip them; _scatter_back writes their results as the others'.
+"""
+
+import os
+
+import warp as wp
+
+from mujoco_warp._src import island
+from mujoco_warp._src import solver_cn
+from mujoco_warp._src import types
+from mujoco_warp._src.warp_util import cache_kernel
+
+_ON = os.environ.get("MJW_ISL_CN", "1") == "1"
+_RT = int(os.environ.get("MJW_ISL_CN_RT", "2"))  # (rows per lane: groups with more rows stay with the megakernel)
+_WPB = int(os.environ.get("MJW_ISL_CN_WPB", "2"))
+_BLOCKS_PER_SM = int(os.environ.get("MJW_ISL_CN_BPS", "16"))
+
+_SRC = r"""
+#define NV {NV}
+#define NTRI {NTRI}
+#define NH {NV}
+#define NT 0
+#define NT1 1
+#define NTB1 1
+#define TROW 0
+#define HV 1
+#define HS 4
+#define FSHFL 0
+#define FSHRINK 0
+#define FSEG 0
+#define TBLK 0
+#define BROLL 0
+#define BPF 0
+#define FPAIR 0
+#define RT {RT}
+#define WPB {WPB}
+#define RSQ_(x) (1.f / sqrtf(x))
+#define FDIV_(a, b) ((a) / (b))
+#define MINVAL {MINVAL}f
+#define NOISE_EPS 9.5367432e-7f
+#define FULL 0xffffffffu
+#define UNI(c) __all_sync(FULL, (c))
+#define S_QUAD {S_QUAD}
+#define S_SAT {S_SAT}
+#define S_LNEG {S_LNEG}
+#define S_LPOS {S_LPOS}
+#define OVF_IT {OVF_IT}
+#define OVF_LS {OVF_LS}
+#define LS_MAX 40
+#define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))
+#define AT(T, a, i, j) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))
+#define AT1(T, a, i) (*(T*)((char*)(a).data + (size_t)(i) * (a).strides[0]))
+{HELPERS}
+__shared__ __align__(16) float sLa[WPB][(NTRI + 3) / 4 * 4];
+__shared__ float sya[WPB][NV];
+__shared__ __align__(16) float sbxa[WPB][2 * (HS + 32)];
+float* const sL = sLa[threadIdx.x >> 5];
+float* const sy = sya[threadIdx.x >> 5];
+float* const sbx = sbxa[threadIdx.x >> 5];
+const int lane = threadIdx.x & 31;
+const int ngroup = AT1(int, group_count, 1);
+for (int p = gwarp; p < ngroup; p += nwarp) {{
+  const int u = AT(int, group_list, 1, p);
+  const int w = u / ntree;
+  const int* gd = (const int*)((char*)group_dense.data + (size_t)u * group_dense.strides[0]);
+  const int n = gd[0], jadr = gd[1], nrow = gd[2], row0 = gd[3];
+  if (n == 0 || n > NV || nrow > 32 * RT) continue;  // (sparse rows, or too many: the megakernel's)
+  const int stride = (n + 3) / 4 * 4;
+  const int vbase = AT1(int, vbase_in, u);
+  const float* J = (const float*)((char*)efc_J.data + (size_t)w * efc_J.strides[0]) + jadr;
+  const float scale = AT1(float, scale_in, u);
+  const float tol = AT1(float, opt_tolerance, w % opt_tolerance.shape[0]);
+  const float ls_tol = AT1(float, opt_ls_tolerance, w % opt_ls_tolerance.shape[0]);
+  const int lsmax = min(LS_MAX, max(1, opt_ls_iterations));
+
+  // M's block (the group's trees' CSR entries, contiguous per tree), identity on padding
+  for (int e = lane; e < NTRI; e += 32) sL[e] = 0.f;
+  __syncwarp();
+  for (int c = 0; c < n;) {{
+    const int tree = AT1(int, dof_treeid, AT(int, row2dof, w, vbase + c));
+    const int dofadr = AT1(int, tree_dofadr, tree), nd = AT1(int, tree_dofnum, tree);
+    const int beg = AT1(int, M_rowadr, dofadr);
+    const int nent = AT1(int, M_rowadr, dofadr + nd - 1) + AT1(int, M_rownnz, dofadr + nd - 1) - beg;
+    const int base = c - dofadr;
+    for (int ent = lane; ent < nent; ent += 32) {{
+      const int ec = beg + ent;
+      const int a = AT1(int, M_colind, ec) + base, b = AT1(int, M_hinit_i, ec) + base;
+      sL[a > b ? TRI(a, b) : TRI(b, a)] = AT(float, M_in, w, ec);
+    }}
+    c += nd;
+  }}
+  __syncwarp();
+  if (lane >= n && lane < NV) sL[TRI(lane, lane)] = 1.f;
+  __syncwarp();
+  float Mr[NV];
+#pragma unroll
+  for (int j = 0; j < NV; j++) Mr[j] = lane < NV ? sL[lane >= j ? TRI(lane, j) : TRI(j, lane)] : 0.f;
+
+  const bool dl = lane < n;
+  float qacc = dl ? AT(float, qacc_io, w, vbase + lane) : 0.f;
+  float Ma = dl ? AT(float, Ma_io, w, vbase + lane) : 0.f;
+  const float qs = dl ? AT(float, qfrc_smooth_in, w, vbase + lane) : 0.f;
+
+  // the rows: lane r % 32, slot r / 32
+  float jar[RT], rD[RT], rF[RT], frc_r[RT];
+  int kr[RT], st[RT];
+#pragma unroll
+  for (int t = 0; t < RT; t++) {{
+    const int r = lane + 32 * t;
+    jar[t] = rD[t] = rF[t] = frc_r[t] = 0.f;
+    kr[t] = 2;
+    st[t] = S_SAT;
+  }}
+  // a row's J v, v on the lanes; the lane's rows (r < nrow), every lane in every step
+  auto rows_dot = [&](float v, float* out) {{
+#pragma unroll
+    for (int t = 0; t < RT; t++) out[t] = 0.f;
+    for (int c = 0; c < n; c++) {{
+      const float vc = __shfl_sync(FULL, v, c);
+#pragma unroll
+      for (int t = 0; t < RT; t++) {{
+        const int r = lane + 32 * t;
+        if (r < nrow) out[t] += J[r * stride + c] * vc;
+      }}
+    }}
+  }};
+#pragma unroll
+  for (int t = 0; t < RT; t++) {{
+    const int r = lane + 32 * t;
+    if (r < nrow) {{
+      const int ty = AT(int, efc_type, w, row0 + r);
+      kr[t] = ty == CT_EQUALITY ? 0 : ((ty == CT_FRICTION_DOF || ty == CT_FRICTION_TENDON) ? 1 : 2);
+      rD[t] = AT(float, efc_D, w, row0 + r);
+      rF[t] = kr[t] == 1 ? AT(float, efc_frictionloss, w, row0 + r) : 0.f;
+    }}
+  }}
+  {{
+    float jv[RT];
+    rows_dot(qacc, jv);
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      const int r = lane + 32 * t;
+      if (r < nrow) jar[t] = jv[t] - AT(float, efc_aref, w, row0 + r);
+    }}
+  }}
+
+  int niter = 0;
+  bool converged = false;
+  float improvement = 0.f, alpha = 1.f, frc = 0.f, grad = 0.f;
+  while (true) {{
+    // the rows' forces and states, J' f, the gradient
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      const int r = lane + 32 * t;
+      if (r < nrow) {{
+        float ds, dd;
+        st[t] = piece(jar[t], rD[t], rF[t], kr[t], ds, dd);
+        frc_r[t] = -ds;
+      }}
+    }}
+    frc = 0.f;
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      if (32 * t >= nrow) break;
+      const int nr = min(32, nrow - 32 * t);
+      for (int rr = 0; rr < nr; rr++) {{
+        const float f = __shfl_sync(FULL, frc_r[t], rr);
+        if (dl) frc += J[(32 * t + rr) * stride + lane] * f;
+      }}
+    }}
+    grad = dl ? Ma - qs - frc : 0.f;
+    // H = M + J' D J over the quadratic rows; the factor and H^-1 grad
+    float H[NV];
+#pragma unroll
+    for (int j = 0; j < NV; j++) H[j] = Mr[j];
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      if (32 * t >= nrow) break;
+      const int nr = min(32, nrow - 32 * t);
+      const float dq = st[t] == S_QUAD ? rD[t] : 0.f;
+      for (int rr = 0; rr < nr; rr++) {{
+        const float d = __shfl_sync(FULL, dq, rr);
+        if (d == 0.f) continue;  // (uniform)
+        const float a = dl ? J[(32 * t + rr) * stride + lane] : 0.f;
+        const float ad = a * d;
+#pragma unroll
+        for (int j = 0; j < NV; j++) H[j] += ad * __shfl_sync(FULL, a, j);
+      }}
+    }}
+#pragma unroll
+    for (int j = 0; j < NV; j++)
+      if (j <= lane && lane < NV) sL[TRI(lane, j)] = H[j];
+    if (lane < NV) sy[lane] = grad;
+    __syncwarp();
+    float id0 = 1.f, id1 = 1.f, x0, x1;
+    {{
+{FACTOR}
+    }}
+    const float search = dl ? -x0 : 0.f;
+    const float decrement = wsum(dl ? grad * x0 : 0.f);
+    if (niter > 0) {{
+      const float grad_dot = wsum(grad * grad);
+      converged = alpha == 0.f || (improvement > 0.f && scale * improvement < tol) ||
+                  scale * sqrtf(grad_dot) < tol || scale * 0.5f * decrement < tol;
+      if (converged) break;
+    }}
+    if (niter >= opt_iterations) break;
+
+    // the line search along the search direction: 1-D Newton with bisection on the bracket (solver_cn's)
+    float Mv = 0.f;
+#pragma unroll
+    for (int j = 0; j < NV; j++) Mv += Mr[j] * __shfl_sync(FULL, search, j);
+    float jv[RT];
+    rows_dot(search, jv);
+    const float qa1 = wsum(search * (Ma - qs)), qa2 = wsum(0.5f * search * Mv);
+    const float snorm = sqrtf(wsum(search * search));
+    const float gtol = tol * ls_tol * snorm / scale;
+    float gtol_acc = gtol;
+    float alpha_ls = 0.f, a_lo = 0.f, a_hi = 1.0e30f;
+    unsigned zprev = 0u;
+    int newton = 0, nev = 0;
+    for (int k = 0; k <= LS_MAX; k++) {{
+      float fd = 0.f, fdd = 0.f, fa = 0.f;
+      unsigned z = 0u;
+#pragma unroll
+      for (int t = 0; t < RT; t++) {{
+        const int r = lane + 32 * t;
+        if (r < nrow) {{
+          float ds, dd;
+          const int s = piece(jar[t] + alpha_ls * jv[t], rD[t], rF[t], kr[t], ds, dd);
+          z |= (unsigned)s << (3 * t);
+          fd += ds * jv[t];
+          fa += fabsf(ds * jv[t]);
+          fdd += dd * jv[t] * jv[t];
+        }}
+      }}
+      if (__all_sync(FULL, newton && z == zprev)) break;
+      if (++nev > lsmax) {{
+        if (OVF_LS && lane == 0) atomicOr(&AT1(int, overflow_io, w), OVF_LS);
+        break;
+      }}
+      fd = wsum(fd) + qa1 + 2.f * qa2 * alpha_ls;
+      fdd = wsum(fdd) + 2.f * qa2;
+      if (nev == 1) gtol_acc = fmaxf(gtol, NOISE_EPS * (wsum(fa) + fabsf(qa1) + fabsf(2.f * qa2 * alpha_ls)));
+      if (k == 0 && fd >= 0.f) break;
+      if (fabsf(fd) < gtol_acc) break;
+      if (fd < 0.f) a_lo = alpha_ls;
+      else a_hi = alpha_ls;
+      float nx = alpha_ls - FDIV_(fd, fmaxf(fdd, MINVAL));
+      newton = nx > a_lo && nx < a_hi;
+      if (!newton) nx = a_hi < 1.0e29f ? 0.5f * (a_lo + a_hi) : 2.f * fmaxf(alpha_ls, 1.0e-6f);
+      zprev = z;
+      alpha_ls = nx;
+    }}
+    alpha = alpha_ls;
+    // the cost change, and the step
+    float dc = alpha * qa1 + alpha * alpha * qa2;
+    float dcr = 0.f;
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      const int r = lane + 32 * t;
+      if (r < nrow) {{
+        dcr += dcost(jar[t], alpha * jv[t], rD[t], rF[t], kr[t]);
+        jar[t] += alpha * jv[t];
+      }}
+    }}
+    improvement = -(dc + wsum(dcr));
+    qacc += alpha * search;
+    Ma += alpha * Mv;
+    niter++;
+  }}
+
+  // the results: rows, J' f, the group's state for _scatter_back (as unstable: it takes frc)
+#pragma unroll
+  for (int t = 0; t < RT; t++) {{
+    const int r = lane + 32 * t;
+    if (r < nrow) {{
+      AT(float, efc_force_out, w, row0 + r) = frc_r[t];
+      AT(int, efc_state_out, w, row0 + r) = st[t];
+    }}
+  }}
+  if (dl) {{
+    AT(float, qacc_io, w, vbase + lane) = qacc;
+    AT(float, Ma_io, w, vbase + lane) = Ma;
+    AT(float, frc_out, w, vbase + lane) = frc;
+  }}
+  if (lane == 0) {{
+    AT1(int, niter_out, u) = niter;
+    AT1(bool, state_changed_out, u) = true;
+    AT1(bool, done_out, u) = true;
+    atomicMax(&AT1(int, solver_niter_out, w), niter);
+    if (!converged && opt_iterations > 0) atomicOr(&AT1(int, overflow_io, w), OVF_IT);
+  }}
+  __syncwarp();
+}}
+"""
+
+
+def _helpers() -> str:
+  a = solver_cn._SRC.index("auto wsum = [](float v) {{")
+  b = solver_cn._SRC.index("#if CPAIR == 1", a)
+  return solver_cn._SRC[a:b]
+
+
+@cache_kernel
+def _group_newton(nv: int, rt: int, wpb: int):
+  src = _SRC.format(
+    NV=nv,
+    NTRI=nv * (nv + 1) // 2,
+    RT=rt,
+    WPB=wpb,
+    MINVAL=repr(float(types.MJ_MINVAL)),
+    S_QUAD=int(types.ConstraintState.QUADRATIC),
+    S_SAT=int(types.ConstraintState.SATISFIED),
+    S_LNEG=int(types.ConstraintState.LINEARNEG),
+    S_LPOS=int(types.ConstraintState.LINEARPOS),
+    OVF_IT=int(types.OverflowType.ITERATIONS),
+    OVF_LS=int(types.OverflowType.LS_ITERATIONS),
+    HELPERS=_helpers(),
+    FACTOR=solver_cn._factor_src().replace("{{", "{").replace("}}", "}"),
+  )
+  src = (
+    f"#define CT_EQUALITY {int(types.ConstraintType.EQUALITY)}\n"
+    f"#define CT_FRICTION_DOF {int(types.ConstraintType.FRICTION_DOF)}\n"
+    f"#define CT_FRICTION_TENDON {int(types.ConstraintType.FRICTION_TENDON)}\n" + src
+  )
+
+  @wp.func_native(src)
+  def group_newton(
+    gwarp: int,
+    nwarp: int,
+    ntree: int,
+    opt_tolerance: wp.array[float],
+    opt_ls_tolerance: wp.array[float],
+    opt_iterations: int,
+    opt_ls_iterations: int,
+    dof_treeid: wp.array[int],
+    tree_dofadr: wp.array[int],
+    tree_dofnum: wp.array[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
+    M_hinit_i: wp.array[int],
+    M_in: wp.array2d[float],
+    efc_type: wp.array2d[int],
+    efc_J: wp.array3d[float],
+    efc_D: wp.array2d[float],
+    efc_aref: wp.array2d[float],
+    efc_frictionloss: wp.array2d[float],
+    group_count: wp.array[int],
+    group_list: wp.array2d[int],
+    group_dense: wp.array[wp.vec4i],
+    vbase_in: wp.array[int],
+    row2dof: wp.array2d[int],
+    scale_in: wp.array[float],
+    qfrc_smooth_in: wp.array2d[float],
+    qacc_io: wp.array2d[float],
+    Ma_io: wp.array2d[float],
+    frc_out: wp.array2d[float],
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    niter_out: wp.array[int],
+    state_changed_out: wp.array[bool],
+    done_out: wp.array[bool],
+    solver_niter_out: wp.array[int],
+    overflow_io: wp.array[int],
+  ): ...
+
+  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  def kernel(
+    ntree: int,
+    opt_tolerance: wp.array[float],
+    opt_ls_tolerance: wp.array[float],
+    opt_iterations: int,
+    opt_ls_iterations: int,
+    dof_treeid: wp.array[int],
+    tree_dofadr: wp.array[int],
+    tree_dofnum: wp.array[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
+    M_hinit_i: wp.array[int],
+    M_in: wp.array2d[float],
+    efc_type: wp.array2d[int],
+    efc_J: wp.array3d[float],
+    efc_D: wp.array2d[float],
+    efc_aref: wp.array2d[float],
+    efc_frictionloss: wp.array2d[float],
+    group_count: wp.array[int],
+    group_list: wp.array2d[int],
+    group_dense: wp.array[wp.vec4i],
+    vbase_in: wp.array[int],
+    row2dof: wp.array2d[int],
+    scale_in: wp.array[float],
+    qfrc_smooth_in: wp.array2d[float],
+    nblock: int,
+    qacc_io: wp.array2d[float],
+    Ma_io: wp.array2d[float],
+    frc_out: wp.array2d[float],
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    niter_out: wp.array[int],
+    state_changed_out: wp.array[bool],
+    done_out: wp.array[bool],
+    solver_niter_out: wp.array[int],
+    overflow_io: wp.array[int],
+  ):
+    blk, lane = wp.tid()
+    group_newton(
+      blk * wp.static(wpb) + lane // 32,
+      nblock * wp.static(wpb),
+      ntree,
+      opt_tolerance,
+      opt_ls_tolerance,
+      opt_iterations,
+      opt_ls_iterations,
+      dof_treeid,
+      tree_dofadr,
+      tree_dofnum,
+      M_rownnz,
+      M_rowadr,
+      M_colind,
+      M_hinit_i,
+      M_in,
+      efc_type,
+      efc_J,
+      efc_D,
+      efc_aref,
+      efc_frictionloss,
+      group_count,
+      group_list,
+      group_dense,
+      vbase_in,
+      row2dof,
+      scale_in,
+      qfrc_smooth_in,
+      qacc_io,
+      Ma_io,
+      frc_out,
+      efc_force_out,
+      efc_state_out,
+      niter_out,
+      state_changed_out,
+      done_out,
+      solver_niter_out,
+      overflow_io,
+    )
+
+  return kernel
+
+
+def supported(m: types.Model, d: types.Data) -> bool:
+  return (
+    _ON
+    and d.qacc.device.is_cuda
+    and m.opt.cone == types.ConeType.PYRAMIDAL
+    and m.opt.iterations > 0
+    and 0 < island.dense_width(m) <= 32
+  )
+
+
+def solve(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+  """Solves the listed one-tile groups with dense rows (marks them done)."""
+  flat = d.nworld * m.ntree
+  nblock = max(1, min((flat + _WPB - 1) // _WPB, d.qacc.device.sm_count * _BLOCKS_PER_SM))
+  wp.launch_tiled(
+    _group_newton(island.dense_width(m), _RT, _WPB),
+    dim=nblock,
+    inputs=[
+      m.ntree,
+      m.opt.tolerance,
+      m.opt.ls_tolerance,
+      m.opt.iterations,
+      m.opt.ls_iterations,
+      m.dof_treeid,
+      m.tree_dofadr,
+      m.tree_dofnum,
+      m.M_rownnz,
+      m.M_rowadr,
+      m.M_colind,
+      m.M_hinit_i,
+      d.M,
+      d.efc.type,
+      d.efc.J,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.frictionloss,
+      ctx.group_count,
+      ctx.group_list,
+      g.group_dense.reshape(flat),
+      ctx.vbase.reshape(flat),
+      ctx.row2dof,
+      ctx.scale.reshape(flat),
+      ctx.qfrc_smooth,
+      nblock,
+    ],
+    outputs=[
+      ctx.qacc,
+      ctx.Ma,
+      ctx.frc,
+      d.efc.force,
+      d.efc.state,
+      ctx.niter.reshape(flat),
+      ctx.state_changed.reshape(flat),
+      ctx.done.reshape(flat),
+      d.solver_niter,
+      d.overflow,
+    ],
+    block_dim=32 * _WPB,
+  )
