@@ -450,7 +450,7 @@ def _group_newton(nv: int, rt: int, wpb: int):
     WPB=wpb,
     INCH=int(_INCH),
     HSJ=int(os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"),
-    JRS=int(os.environ.get("MJW_ISL_CN_JRS", "1") == "1"),
+    JRS=int(os.environ.get("MJW_ISL_CN_JRS", "0") == "1"),
     MSH=int(os.environ.get("MJW_ISL_CN_MSH", "1") == "1"),
     HV4=int(os.environ.get("MJW_ISL_CN_HV4", "0") == "1"),
     JV4=int(os.environ.get("MJW_ISL_CN_JV4", "0") == "1"),
