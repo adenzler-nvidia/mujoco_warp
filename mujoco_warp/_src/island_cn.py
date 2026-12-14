@@ -56,6 +56,8 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define HSJ {HSJ}
+#define JRS {JRS}
 #define MSH {MSH}
 #define HV4 {HV4}
 #define JV4 {JV4}
@@ -80,6 +82,8 @@ __shared__ __align__(16) float sLa[WPB][(NTRI + 3) / 4 * 4];
 __shared__ float sya[WPB][NV];
 __shared__ __align__(16) float sbxa[WPB][2 * (HS + 32)];
 __shared__ __align__(16) float sva[WPB][NV];
+__shared__ __align__(16) float sJa[WPB][2 * NV];
+float* const sJ = sJa[threadIdx.x >> 5];
 __shared__ float sHa[WPB][NTRI];
 __shared__ float sMa[WPB][NTRI];
 float* const sM = sMa[threadIdx.x >> 5];  // (M's block)
@@ -154,6 +158,27 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   }}
   // the lane's rows' J v, v on the lanes (through shared memory: broadcast vector loads)
   auto rows_dot = [&](float v, float* out) {{
+    if (JRS) {{  // (coalesced: lane c's column of 32 rows, the row sums by a reduce-scatter: lane r row r)
+#pragma unroll
+      for (int t = 0; t < RT; t++) {{
+        out[t] = 0.f;
+        if (32 * t >= nrow) continue;  // (uniform)
+        float p[32];
+#pragma unroll
+        for (int r = 0; r < 32; r++) p[r] = dl && 32 * t + r < nrow ? J[(32 * t + r) * stride + lane] * v : 0.f;
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {{
+          const bool up = lane & o;
+#pragma unroll
+          for (int i = 0; i < o; i++) {{
+            const float send = up ? p[i] : p[i + o];
+            p[i] = (up ? p[i + o] : p[i]) + __shfl_xor_sync(FULL, send, o);
+          }}
+        }}
+        out[t] = p[0];
+      }}
+      return;
+    }}
     if (!(JV4 && al16)) {{  // (a shuffle per column, every lane's rows)
 #pragma unroll
       for (int t = 0; t < RT; t++) out[t] = 0.f;
@@ -253,7 +278,19 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
         flips++;
         const float* Jr = J + (32 * t + rr) * stride;
         const float ad = dl ? Jr[lane] * d : 0.f;
-        if (HV4 && al16) {{  // (the row by uniform vector loads, not a shuffle per entry)
+        if (HSJ) {{  // (the row through shared memory, two buffers: broadcast vector loads, not a shuffle per entry)
+          float* const b = sJ + (flips & 1) * NV;
+          if (lane < NV) b[lane] = dl ? Jr[lane] : 0.f;
+          __syncwarp();
+#pragma unroll
+          for (int q = 0; q < NV / 4; q++) {{
+            const float4 v = *reinterpret_cast<const float4*>(b + 4 * q);
+            H[4 * q] += ad * v.x;
+            H[4 * q + 1] += ad * v.y;
+            H[4 * q + 2] += ad * v.z;
+            H[4 * q + 3] += ad * v.w;
+          }}
+        }} else if (HV4 && al16) {{  // (the row by uniform vector loads, not a shuffle per entry)
 #pragma unroll
           for (int q = 0; q < NV / 4; q++) {{
             if (4 * q >= stride) break;
@@ -412,6 +449,8 @@ def _group_newton(nv: int, rt: int, wpb: int):
     RT=rt,
     WPB=wpb,
     INCH=int(_INCH),
+    HSJ=int(os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"),
+    JRS=int(os.environ.get("MJW_ISL_CN_JRS", "1") == "1"),
     MSH=int(os.environ.get("MJW_ISL_CN_MSH", "1") == "1"),
     HV4=int(os.environ.get("MJW_ISL_CN_HV4", "0") == "1"),
     JV4=int(os.environ.get("MJW_ISL_CN_JV4", "0") == "1"),
