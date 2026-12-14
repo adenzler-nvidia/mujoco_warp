@@ -1327,61 +1327,110 @@ def launch_geoms_only(m: Model, d: Data):
     d._kin_geom_mode = 0
 
 
+def tm_classes(m: Model, d: Data):
+  """kin_cn's tree-mode classes for this step's fused kinematics (None: the world kernels)."""
+  from mujoco_warp._src import kin_cn  # noqa: PLC0415
+
+  cls = getattr(m, "_kin_tm", None)
+  if not cls or not _KIN_FUSED or not _M_ELEM or not d.qpos.device.is_cuda or taped() or m.nflex:
+    return None
+  if m.opt.enableflags & EnableBit.SLEEP or (kin_cn.native_ok(m) and not _TM_ALWAYS):
+    return None
+  return cls
+
+
+# (kin_cn tree mode: the structural tables a class replaces)
+_TM_STRUCT = (
+  "body_parentid body_rootid body_weldid body_mocapid body_jntnum body_jntadr body_dofadr body_subtreenum jnt_type "
+  "jnt_qposadr jnt_dofadr jnt_bodyid jnt_actuatorid dof_bodyid dof_jntid dof_parentid geom_bodyid site_bodyid "
+  "actuator_trntype actuator_trnid actuator_ctrladr M_rownnz M_rowadr M_colind M_hinit_i"
+).split() + ["_jnt_act"]
+_TM_ALWAYS = __import__("os").environ.get("MJW_KIN_TM_ALWAYS", "0") == "1"  # (experiment: also worlds the kernel fits)
+
+
 def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
+  tm = tm_classes(m, d) if with_com and getattr(d, "_kin_geom_mode", 0) == 0 else None
+  if tm:
+    from mujoco_warp._src import kin_tm  # noqa: PLC0415
+
+    for i, cls in enumerate(tm):
+      _launch_kinematics_fused_one(m, d, with_com, cls, first=i == 0)
+    kin_tm.world(m, d, bool(getattr(d, "_kin_vel_done", False)) and (not lean_of(m) or m.neq > 0 or bool(m.has_fluid)))
+    return
+  _launch_kinematics_fused_one(m, d, with_com, None)
+
+
+def _launch_kinematics_fused_one(m: Model, d: Data, with_com: bool, cls, first: bool = True):
   d._kin_ftf = False
   _, _, nlevel, body_depth = _kin_levels(m)
+  if cls is not None:
+    nlevel, body_depth = cls.nlevel, cls.body_depth
+  nb, nj, nv, nu = (cls.nbody, cls.njnt, cls.nv, cls.nactuator) if cls is not None else (m.nbody, m.njnt, m.nv, m.nactuator)
   # (standalone kinematics: a separate com_pos reads the frames lean skips)
   lean = lean_of(m) and (with_com or getattr(d, "_kin_geom_mode", 0) == 1)
   sites = not lean or _lean_needs(m)[1]
-  kernel = _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, lean, sites)
+  kernel = (
+    None
+    if cls is not None
+    else _kinematics_fused(m.nbody, m.njnt if with_com else 0, m.nv if with_com else 0, with_com, lean, sites)
+  )
   from mujoco_warp._src import kin_cn  # noqa: PLC0415
 
   vel = False
   frc = False
   rows = 0
-  if kin_cn.native_ok(m) and _M_ELEM:
+  tm = None
+  if cls is not None:
+    tm = (cls.nt, tuple((k, tuple(int(x) for x in cls.offs[k])) for k in kin_cn.TM_KINDS))
+  if (kin_cn.native_ok(m) or cls is not None) and _M_ELEM:
     # com_vel and rne in the same kernel (qvel does not change before fwd_velocity); com_vel_rne skips once
-    vel = with_com and kin_cn._KIN_VEL and velocity_fused_supported(m, d) and not (m.opt.enableflags & EnableBit.SLEEP)
+    vel = (
+      with_com
+      and kin_cn._KIN_VEL
+      and (cls is not None or velocity_fused_supported(m, d))
+      and not (m.opt.enableflags & EnableBit.SLEEP)
+    )
     frc = vel and getattr(d, "_in_forward", False) and kin_cn.frc_supported(m, d)
-    rows = kin_cn.rows_supported(m, d) if frc else 0
+    rows = kin_cn.rows_supported(m, d) if frc and cls is None else 0
+    packl = (2 if cls.pack[3] is not None else 1) if (cls is not None and cls.pack and kin_cn._PACK) else 0
     kin_fac = (
-      m.nbody,
-      m.njnt if with_com else 0,
-      m.nv if with_com else 0,
+      nb,
+      nj if with_com else 0,
+      nv if with_com else 0,
       with_com,
       lean,
       vel,
       not (m.opt.disableflags & DisableBit.GRAVITY),
       not lean or m.neq > 0 or bool(m.has_fluid),
       frc,
-      m.nactuator,
+      nu,
       not (m.opt.disableflags & DisableBit.ACTUATION),
       not (m.opt.disableflags & DisableBit.CLAMPCTRL),
       not (m.opt.disableflags & DisableBit.SPRING),
       not (m.opt.disableflags & DisableBit.DAMPER),
       rows,
       getattr(d, "_kin_geom_mode", 0),
-      kin_cn.kw2_on(d, frc),
-      bool(kin_cn.persist_grid(d)),
-      kin_cn.pack_level(m),
+      kin_cn.kw2_on(d, frc) and cls is None,
+      bool(kin_cn.persist_grid(d)) and cls is None,
+      kin_cn.pack_level(m) if cls is None else packl,
       kin_cn.l2hint(m, d),
-      kin_cn.ssk_of(m) if with_com else 0,
-      kin_cn.vpj_of(m) if with_com else 0,
-      kin_cn.ppj_of(m),
-      kin_cn.bpk_of(m),
-      kin_cn.ftf_of(m, d, frc, vel) and lean,
+      (kin_cn.ssk_of(m) if with_com else 0) if cls is None else 0,
+      (kin_cn.vpj_of(m) if with_com else 0) if cls is None else (cls.vpj if (with_com and kin_cn._VPJ) else 0),
+      kin_cn.ppj_of(m) if cls is None else (cls.vpj if (kin_cn._PPJ and cls.ppj_ok) else 0),
+      kin_cn.bpk_of(m) if cls is None else __import__("os").environ.get("MJW_KIN_BPK", "1") == "1",
+      kin_cn.ftf_of(m, d, frc, vel) and lean and cls is None,
     )
     d._kin_ftf = kin_fac[-1]
     skip64 = kin_cn.skip64_ok(m, d)  # (bit 64 only if this step's implicitfast reads none of its outputs)
     kwpb = kin_cn.wpb_of(d, frc)
-    kernel = kin_cn._kinematics_native(*kin_fac, (), sites, skip64, kwpb)
+    kernel = kin_cn._kinematics_native(*kin_fac, (), sites, skip64, kwpb, tm)
   d._kin_vel_done = vel
   d._kin_frc = frc
   d._kin_velderiv = (
     _velderiv_buffer(m, d) if (frc and not (lean and kin_cn._KIN_SKIP & 64 and kin_cn.skip64_ok(m, d))) else None
   )
   d._kin_idiag = _idiag_buffer(m, d) if frc else None
-  native = kin_cn.native_ok(m) and _M_ELEM
+  native = (kin_cn.native_ok(m) or cls is not None) and _M_ELEM
   extra = [
     m.opt.gravity,
     m.body_dofadr,
@@ -1461,7 +1510,9 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     _fb_flag(m, d, frc),
     *_col_counters(m, d),
     getattr(d, "_kprof_g" if getattr(d, "_kin_geom_mode", 0) == 1 else "_kprof", None),  # (MJW_KIN_PROF)
-    m._kin_aux if ((with_com and (kin_cn.ssk_of(m) or kin_cn.vpj_of(m))) or kin_cn.ppj_of(m) or kin_cn.bpk_of(m)) else None,
+    (cls.aux if cls is not None else m._kin_aux)
+    if ((with_com and (kin_cn.ssk_of(m) or kin_cn.vpj_of(m))) or kin_cn.ppj_of(m) or kin_cn.bpk_of(m) or cls is not None)
+    else None,
     d.xfrc_applied if getattr(d, "_kin_ftf", False) else None,
   ]
   d._kin_rows = rows
@@ -1470,6 +1521,8 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     d._col_zeroed = d._fb_zeroed = False
   com_outputs = [d.subtree_com, d.cinert, d.cdof, d.crb, d.M] if with_com else [None, None, None, None, None]
   pk = m._kin_pack if native and kin_cn.pack_level(m) else None  # (kin_cn PACK: the packed tables in their places)
+  if cls is not None:
+    pk = cls.pack if packl else None
   kin_args = [
     m.ngeom,
     m.nsite,
@@ -1532,13 +1585,17 @@ def _launch_kinematics_fused(m: Model, d: Data, with_com: bool):
     *com_outputs,
     *extra,
   ]
+  if cls is not None:  # (the class's structural tables and counts in the model's places)
+    sub = {id(getattr(m, k)): getattr(cls, k.lstrip("_")) for k in _TM_STRUCT}
+    kin_args = [cls.ngeom, cls.nsite] + [sub.get(id(a), a) if isinstance(a, wp.array) else a for a in kin_args[2:]]
   if native and kin_cn._BAKE:  # (array layouts as compile-time constants: kin_cn.layout_of)
-    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites, skip64, kwpb)
-  kw2 = native and kin_cn.kw2_on(d, frc) and getattr(d, "_kin_geom_mode", 0) != 1
-  wpb = kwpb if native and not kw2 and not kin_cn.persist_grid(d) else 1
+    kernel = kin_cn._kinematics_native(*kin_fac, kin_cn.layout_of(kernel, kin_args), sites, skip64, kwpb, tm)
+  kw2 = native and kin_cn.kw2_on(d, frc) and getattr(d, "_kin_geom_mode", 0) != 1 and cls is None
+  wpb = kwpb if native and not kw2 and not (kin_cn.persist_grid(d) and cls is None) else 1
+  nvw = d.nworld * (cls.nt if cls is not None else 1)  # (tree mode: a virtual world per tree)
   wp.launch_tiled(
     kernel,
-    dim=(kin_cn.persist_grid(d) or (d.nworld + wpb - 1) // wpb) if native else d.nworld,
+    dim=(kin_cn.persist_grid(d) or (nvw + wpb - 1) // wpb) if native else d.nworld,
     inputs=kin_args,
     block_dim=64 if kw2 else 32 * wpb,
   )
@@ -1551,6 +1608,8 @@ _SIDE_QSM = __import__("os").environ.get("MJW_SIDE_QSM", "1") == "1"  # (qacc_sm
 
 def position_fused_supported(m: Model, d: Data) -> bool:
   """Whether fwd_kinematics computes kinematics, com_pos and crb in one fused kernel."""
+  if tm_classes(m, d):
+    return True
   if not _KIN_FUSED or not _kin_fits(m) or m.nflex or taped():
     return False
   if not d.qpos.device.is_cuda or (m.opt.enableflags & EnableBit.SLEEP):
@@ -1927,6 +1986,10 @@ def com_vel_rne(m: Model, d: Data):
   """com_vel and rne (flg_acc=False) in one kernel: velocities and forces stay in shared memory."""
   if getattr(d, "_kin_vel_done", False):  # (computed by the native kinematics kernel of this step)
     d._kin_vel_done = False
+    return
+  if not velocity_fused_supported(m, d):  # (tree mode's flag consumed elsewhere: the plain kernels)
+    com_vel(m, d)
+    rne(m, d)
     return
   _, _, nlevel, body_depth = _kin_levels(m)
   gravity = not (m.opt.disableflags & DisableBit.GRAVITY)

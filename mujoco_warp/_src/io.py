@@ -2836,6 +2836,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       wp.array(mpair.astype(np.int32), dtype=int),
       armtot,
     )
+  from mujoco_warp._src import kin_tm  # noqa: PLC0415
+
+  m._kin_tm = kin_tm.build(mjm, m)  # (kin_cn's tree mode: classes of equal trees)
   _pad_vec3_fields(m, "MJW_PADM")
   warp_util.mark_batched(m)
   types._MODEL_EXT[id(m.body_tree)] = m.__dict__

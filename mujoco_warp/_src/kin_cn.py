@@ -1791,7 +1791,9 @@ def _kinematics_native(
   sites: bool = True,
   skip64: bool = True,
   wpb: int = 1,
+  tm: tuple | None = None,
 ):
+  """tm: tree mode (kin_tm), (trees, ((kind, per-tree offsets), ...))."""
   kw2 = kw2 and frc and vel and with_com and geom_mode != 1
   if kw2 or persist:
     wpb = 1
@@ -1889,6 +1891,11 @@ def _kinematics_native(
     "MINVAL": repr(float(types.MJ_MINVAL)),
   }
   src = _kw2_src(_SRC) if kw2 else (_compact_src(_SRC) if compact else _SRC)
+  nt = 1
+  if tm:
+    assert not kw2 and not persist and not rows
+    nt = tm[0]
+    src = _tm_src(src, nt, dict(tm[1]))
   if layout:
     src = _bake(src, layout)
   src = src.replace("NJNT_REAL", str(njnt)).replace("NV_REAL", str(nv))
@@ -2204,7 +2211,7 @@ def _kinematics_native(
     wid, lane = wp.tid()
     if wp.static(wpb > 1):
       wid = wid * wp.static(wpb) + lane // 32
-      if wid >= qpos_in.shape[0]:
+      if wid >= qpos_in.shape[0] * wp.static(nt):
         return
     kin_world(
       wid,
@@ -2406,3 +2413,105 @@ def ftf_of(m, d, frc: bool, vel: bool) -> bool:
     and skip64_ok(m, d)
     and getattr(d, "_kin_geom_mode", 0) != 1
   )
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Tree mode (TM): the kernel per kinematic tree rather than per world. A class of trees with the same structure runs
+# as one launch of nworld x ntree warps; the structural tables (parents, addresses, M's sparsity) are the class's own,
+# local to its tree (body 0 the world), and the per-entity parameters and data are the model's and Data's arrays at
+# the tree's offsets (kinds below). Multi-robot scenes then run their trees side by side, as many small worlds.
+
+# entity kind of every array the kernel indexes by entity (offset by the tree's first entity of that kind); arrays
+# not listed are structural (the class's local tables) or global
+_TM_KIND = {}
+for _k, _names in {
+  "B": "xpos_out xquat_out xipos_out xiquat_out subtree_com_out cinert_out crb_out cvel_out cacc_out cfrc_int_out "
+  "xfrc_applied_in body_mass body_subtreemass body_pos body_quat body_ipos body_iquat body_inertia",
+  "J": "xanchor_out xaxis_out jnt_axis jnt_pos jnt_range jnt_margin jnt_solref jnt_solimp jnt_stiffness "
+  "jnt_stiffnesspoly jnt_actfrcrange jnt_actfrclimited",
+  "D": "qvel_in cdof_out cdof_dot_out qfrc_bias_out qfrc_actuator_out qfrc_damper_out qfrc_spring_out qfrc_gravcomp_out "
+  "qfrc_passive_out qfrc_applied_in qfrc_smooth_out idiag_out dof_armature dof_damping dof_dampingpoly "
+  "dof_frictionloss dof_invweight0 dof_solref dof_solimp",
+  "Q": "qpos_in qpos0 qpos_spring",
+  "G": "geom_xpos_out geom_xquat_out geom_pos geom_quat",
+  "S": "site_xpos_out site_xquat_out site_pos site_quat",
+  "A": "actuator_length_out actuator_velocity_out actuator_force_out vel_deriv_out moment_rownnz_out moment_rowadr_out "
+  "moment_colind_out actuator_moment_out actuator_gear actuator_armature actuator_biasprm actuator_gainprm "
+  "actuator_forcerange actuator_damping actuator_dampingpoly actuator_biastype actuator_forcelimited",
+  "C": "ctrl_in actuator_ctrllimited actuator_ctrlrange",
+  "M": "M_out",
+}.items():
+  for _n in _names.split():
+    _TM_KIND[_n] = _k
+TM_KINDS = "BJDQGSACM"
+
+
+def _tm_calls(src: str, macro: str):
+  """(start, end, args) of every call of the macro (a whole word), args split at top-level commas."""
+  out = []
+  for mt in re.finditer(r"(?<![A-Za-z0-9_])" + macro + r"\(", src):
+    i, depth, args, a0 = mt.end(), 1, [], mt.end()
+    while depth:
+      c = src[i]
+      if c == "(":
+        depth += 1
+      elif c == ")":
+        depth -= 1
+        if depth == 0:
+          args.append(src[a0:i])
+      elif c == "," and depth == 1:
+        args.append(src[a0:i])
+        a0 = i + 1
+      i += 1
+    out.append((mt.start(), i, args))
+  return out
+
+
+def _tm_src(src: str, nt: int, offs) -> str:
+  """The kernel source in tree mode: entity indices offset by the tree's (offs: kind -> per-tree offsets)."""
+  # (hand-made changes first: the world counters on the first virtual world, global values of the moment rows,
+  # no world-body aggregates, flat copies of body rows without the world body)
+  rep = [
+    ("const int w = wid;", "const int VW = wid, w = VW / NT_, TT = VW - w * NT_;\nTM_OFFSETS"),
+    ("if (w == 0 && lane == 0 && any_fallback_out.data)", "if (VW == 0 && lane == 0 && any_fallback_out.data)"),
+    ("if (w == 0 && lane == 0 && ncollision_out.data)", "if (VW == 0 && lane == 0 && ncollision_out.data)"),
+    ("AT(int, moment_rowadr_out, w, a) = a;", "AT(int, moment_rowadr_out, w, a) = OA_ + a;"),
+    ("AT(int, moment_colind_out, w, a) = dof;", "AT(int, moment_colind_out, w, a) = OD_ + dof;"),
+    ("if (!FLATW) st3(&AT(float, subtree_com_out, w, 0), com);", ""),
+    ("for (int k = 0; k < 6; k++) (&AT(float, cfrc_int_out, w, 0))[k] = t6[k];", ""),
+    (
+      "(&AT(float, xipos_out, w, 0))[e] = sh[O_XIPOS + e];",
+      "{ if (e >= 3) (&AT(float, xipos_out, w, OB_ + e / 3))[e % 3] = sh[O_XIPOS + e]; }",
+    ),
+    (
+      "STK(1, &(&AT(float, subtree_com_out, w, 0))[e], sh[O_SCOM + e]);",
+      "{ if (e >= 3) STK(1, &(&AT(float, subtree_com_out, w, OB_ + e / 3))[e % 3], sh[O_SCOM + e]); }",
+    ),
+    (
+      "(&AT(float, crb_out, w, 0))[e] = sh[O_CRB + e];",
+      "{ if (e >= 10) (&AT(float, crb_out, w, OB_ + e / 10))[e % 10] = sh[O_CRB + e]; }",
+    ),
+  ]
+  for a, b in rep:
+    assert src.count(a) >= 1, a
+    src = src.replace(a, b)
+  # entity indices: BAT(T, a, i) and AT1(T, a, i) on the index, AT(T, a, w, i) on the second
+  for macro, pos in (("AT", 3), ("AT1", 2), ("BAT", 2)):
+    calls = _tm_calls(src, macro)
+    for s, e, args in reversed(calls):
+      if len(args) <= pos:
+        continue
+      kind = _TM_KIND.get(args[1].strip())
+      if kind is None or "OB_ + e /" in args[pos]:
+        continue
+      idx = args[pos].strip()
+      new = f"TMB_({idx})" if kind == "B" else f"(({idx}) + O{kind}_)"
+      args = args[:pos] + [" " + new] + args[pos + 1 :]
+      src = src[:s] + macro + "(" + ",".join(args) + ")" + src[e:]
+  tabs = []
+  loads = []
+  for k in TM_KINDS:
+    tabs.append(f"static __device__ const int cO{k}_[{nt}] = {{{', '.join(str(int(x)) for x in offs[k])}}};")
+    loads.append(f"const int O{k}_ = cO{k}_[TT];")
+  head = f"#define NT_ {nt}\n#define TMB_(l) ((l) ? (l) + OB_ : 0)  // (local body 0: the world)\n" + "\n".join(tabs) + "\n"
+  return head + src.replace("TM_OFFSETS", " ".join(loads))

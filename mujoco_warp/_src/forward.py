@@ -4693,8 +4693,8 @@ def fwd_velocity(
     outputs=[d.ten_velocity],
   )
 
-  fused = smooth.velocity_fused_supported(m, d) and cfrc_int_in is None
-  if fused:  # com_vel and rne: passive reads neither rne's inputs nor its outputs
+  fused = (smooth.velocity_fused_supported(m, d) or getattr(d, "_kin_vel_done", False)) and cfrc_int_in is None
+  if fused:  # com_vel and rne: passive reads neither rne's inputs nor its outputs (or the native kinematics did)
     smooth.com_vel_rne(m, d)
   elif not skip_com_vel:
     smooth.com_vel(m, d)
