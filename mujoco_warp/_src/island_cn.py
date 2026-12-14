@@ -1176,7 +1176,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
 _JAC_ON = os.environ.get("MJW_ISL_CN_JAC", "1") == "1"
 _SPCOND = os.environ.get("MJW_ISL_CN_SPCOND", "1") == "1"  # (any_sparse: the sparse jac conditional)
 _JQV = os.environ.get("MJW_ISL_CN_JQV", "0") == "1"  # (contact J qvel from cvel: the cvel writes cost more, +1%)
-_EUL = os.environ.get("MJW_ISL_CN_EUL", "1") == "1"  # (forward.euler's damping solve of the groups' trees)
+_EUL = os.environ.get("MJW_ISL_CN_EUL", "0") == "1"  # (forward.euler's damping solve here: +0.5..1%, the solve's warps are scarce)
 _DJAC = os.environ.get("MJW_ISL_CN_DJAC", "1") == "1"  # (solve_direct computes its contact rows)
 _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
 
