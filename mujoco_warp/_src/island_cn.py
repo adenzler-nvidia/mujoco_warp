@@ -33,6 +33,7 @@ _ON = os.environ.get("MJW_ISL_CN", "1") == "1"
 _RT = int(os.environ.get("MJW_ISL_CN_RT", "2"))  # (rows per lane: groups with more rows stay with the megakernel)
 _WPB = int(os.environ.get("MJW_ISL_CN_WPB", "2"))
 _BLOCKS_PER_SM = int(os.environ.get("MJW_ISL_CN_BPS", "16"))
+_INCH = os.environ.get("MJW_ISL_CN_INCH", "1") == "1"  # (H by the rows that changed after the first assembly)
 
 _SRC = r"""
 #define NV {NV}
@@ -53,6 +54,7 @@ _SRC = r"""
 #define FPAIR 0
 #define RT {RT}
 #define WPB {WPB}
+#define INCH {INCH}
 #define RSQ_(x) (1.f / sqrtf(x))
 #define FDIV_(a, b) ((a) / (b))
 #define MINVAL {MINVAL}f
@@ -73,6 +75,10 @@ _SRC = r"""
 __shared__ __align__(16) float sLa[WPB][(NTRI + 3) / 4 * 4];
 __shared__ float sya[WPB][NV];
 __shared__ __align__(16) float sbxa[WPB][2 * (HS + 32)];
+__shared__ __align__(16) float sva[WPB][NV];
+__shared__ float sHa[WPB][NTRI];
+float* const sv = sva[threadIdx.x >> 5];
+float* const sH = sHa[threadIdx.x >> 5];  // (H's last assembly: the next one adds the rows that changed)
 float* const sL = sLa[threadIdx.x >> 5];
 float* const sy = sya[threadIdx.x >> 5];
 float* const sbx = sbxa[threadIdx.x >> 5];
@@ -87,6 +93,8 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   const int stride = (n + 3) / 4 * 4;
   const int vbase = AT1(int, vbase_in, u);
   const float* J = (const float*)((char*)efc_J.data + (size_t)w * efc_J.strides[0]) + jadr;
+  // (rows of 16-byte aligned starts: float4 loads; the row stride is a multiple of 4)
+  const bool al16 = (((size_t)J) & 15) == 0;
   const float scale = AT1(float, scale_in, u);
   const float tol = AT1(float, opt_tolerance, w % opt_tolerance.shape[0]);
   const float ls_tol = AT1(float, opt_ls_tolerance, w % opt_ls_tolerance.shape[0]);
@@ -123,6 +131,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   // the rows: lane r % 32, slot r / 32
   float jar[RT], rD[RT], rF[RT], frc_r[RT];
   int kr[RT], st[RT];
+  unsigned inh = 0u;  // (the lane's rows in sH, bit t)
 #pragma unroll
   for (int t = 0; t < RT; t++) {{
     const int r = lane + 32 * t;
@@ -130,18 +139,31 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     kr[t] = 2;
     st[t] = S_SAT;
   }}
-  // a row's J v, v on the lanes; the lane's rows (r < nrow), every lane in every step
+  // the lane's rows' J v, v on the lanes (through shared memory: broadcast vector loads)
   auto rows_dot = [&](float v, float* out) {{
+    if (lane < NV) sv[lane] = lane < n ? v : 0.f;
+    __syncwarp();
 #pragma unroll
-    for (int t = 0; t < RT; t++) out[t] = 0.f;
-    for (int c = 0; c < n; c++) {{
-      const float vc = __shfl_sync(FULL, v, c);
+    for (int t = 0; t < RT; t++) {{
+      const int r = lane + 32 * t;
+      float acc = 0.f;
+      if (r < nrow) {{
+        const float* Jr = J + r * stride;
+        if (al16) {{
 #pragma unroll
-      for (int t = 0; t < RT; t++) {{
-        const int r = lane + 32 * t;
-        if (r < nrow) out[t] += J[r * stride + c] * vc;
+          for (int q = 0; q < NV / 4; q++) {{
+            if (4 * q >= stride) break;
+            const float4 a = *reinterpret_cast<const float4*>(Jr + 4 * q);
+            const float4 b = *reinterpret_cast<const float4*>(sv + 4 * q);
+            acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+          }}
+        }} else {{
+          for (int c = 0; c < n; c++) acc += Jr[c] * sv[c];
+        }}
       }}
+      out[t] = acc;
     }}
+    __syncwarp();
   }};
 #pragma unroll
   for (int t = 0; t < RT; t++) {{
@@ -188,27 +210,47 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
       }}
     }}
     grad = dl ? Ma - qs - frc : 0.f;
-    // H = M + J' D J over the quadratic rows; the factor and H^-1 grad
+    // H = M + J' D J over the quadratic rows (after the first: sH and the rows that changed); the
+    // factor and H^-1 grad
     float H[NV];
 #pragma unroll
-    for (int j = 0; j < NV; j++) H[j] = Mr[j];
+    for (int j = 0; j < NV; j++) H[j] = INCH && niter > 0 ? (j <= lane && lane < NV ? sH[TRI(lane, j)] : 0.f) : Mr[j];
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
       if (32 * t >= nrow) break;
       const int nr = min(32, nrow - 32 * t);
-      const float dq = st[t] == S_QUAD ? rD[t] : 0.f;
+      const bool q = st[t] == S_QUAD;
+      float dq = q ? rD[t] : 0.f;
+      if (INCH && niter > 0) dq = q == ((inh >> t) & 1u) ? 0.f : (q ? rD[t] : -rD[t]);
+      inh = q ? inh | (1u << t) : inh & ~(1u << t);
       for (int rr = 0; rr < nr; rr++) {{
         const float d = __shfl_sync(FULL, dq, rr);
         if (d == 0.f) continue;  // (uniform)
-        const float a = dl ? J[(32 * t + rr) * stride + lane] : 0.f;
-        const float ad = a * d;
+        const float* Jr = J + (32 * t + rr) * stride;
+        const float ad = dl ? Jr[lane] * d : 0.f;
+        if (al16) {{  // (the row by uniform vector loads, not a shuffle per entry)
 #pragma unroll
-        for (int j = 0; j < NV; j++) H[j] += ad * __shfl_sync(FULL, a, j);
+          for (int q = 0; q < NV / 4; q++) {{
+            if (4 * q >= stride) break;
+            const float4 v = *reinterpret_cast<const float4*>(Jr + 4 * q);
+            H[4 * q] += ad * v.x;
+            H[4 * q + 1] += ad * v.y;
+            H[4 * q + 2] += ad * v.z;
+            H[4 * q + 3] += ad * v.w;
+          }}
+        }} else {{
+#pragma unroll
+          for (int j = 0; j < NV; j++)
+            if (j < n) H[j] += ad * Jr[j];
+        }}
       }}
     }}
 #pragma unroll
     for (int j = 0; j < NV; j++)
-      if (j <= lane && lane < NV) sL[TRI(lane, j)] = H[j];
+      if (j <= lane && lane < NV) {{
+        sL[TRI(lane, j)] = H[j];
+        if (INCH) sH[TRI(lane, j)] = H[j];
+      }}
     if (lane < NV) sy[lane] = grad;
     __syncwarp();
     float id0 = 1.f, id1 = 1.f, x0, x1;
@@ -328,6 +370,7 @@ def _group_newton(nv: int, rt: int, wpb: int):
     NTRI=nv * (nv + 1) // 2,
     RT=rt,
     WPB=wpb,
+    INCH=int(_INCH),
     MINVAL=repr(float(types.MJ_MINVAL)),
     S_QUAD=int(types.ConstraintState.QUADRATIC),
     S_SAT=int(types.ConstraintState.SATISFIED),

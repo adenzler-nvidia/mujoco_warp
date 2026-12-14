@@ -380,18 +380,23 @@ class IslandSolverTest(parameterized.TestCase):
   def test_island_cn(self):
     """The dense groups solved a warp each match the island solver's kernels."""
     out = []
+    niter = []
     for on in (True, False):
       _, _, m, d = _fixture(True, True, ConeType.PYRAMIDAL)
       self.assertTrue(island_cn.supported(m, d))
       with mock.patch.object(island_cn, "_ON", on):
         island_solver.solve(m, d)
       nefc = d.nefc.numpy()[0]
-      out.append(
-        (d.qacc.numpy()[0], d.qfrc_constraint.numpy()[0], d.efc.force.numpy()[0, :nefc], d.efc.state.numpy()[0, :nefc])
-      )
+      # (the rows' order within an island varies from run to run: forces sorted, states counted)
+      force = np.sort(d.efc.force.numpy()[0, :nefc])
+      out.append((d.qacc.numpy()[0], d.qfrc_constraint.numpy()[0], force, np.bincount(d.efc.state.numpy()[0, :nefc])))
+      niter.append(d.solver_niter.numpy()[0])
     for a, b in zip(out[0][:3], out[1][:3]):
       np.testing.assert_allclose(a, b, rtol=1e-3, atol=1e-3 * np.abs(b).max())
     np.testing.assert_array_equal(out[0][3], out[1][3])
+    # the same Newton steps: the same H
+    self.assertGreater(niter[1], 1)
+    self.assertEqual(niter[0], niter[1])
 
   def test_hessian(self):
     """Each island's H block is M + J'DJ over its quadratic rows, after incremental updates.
