@@ -2065,10 +2065,18 @@ def hand_supported(m: types.Model, d: types.Data) -> bool:
   from mujoco_warp._src import solver_c  # noqa: PLC0415
   from mujoco_warp._src import solver_cb  # noqa: PLC0415
 
-  return _HAND_WIDE and solver_c._NATIVE and supported(m, d, HAND_NV_MAX) and solver_cb.supported(m, d, min_nv=1, dense=True)
+  return (
+    _HAND_WIDE
+    and solver_c._NATIVE
+    # (njmax well past the native solve's rows: most worlds may fall back, where solver_cb alone is 3x faster)
+    and d.njmax <= _HAND_WIDE_NJ
+    and supported(m, d, HAND_NV_MAX)
+    and solver_cb.supported(m, d, min_nv=1, dense=True)
+  )
 
 
 _HAND_WIDE = __import__("os").environ.get("MJW_HAND_WIDE", "1") == "1"
+_HAND_WIDE_NJ = int(__import__("os").environ.get("MJW_HAND_WIDE_NJ", "256"))
 _NBUCKET = 16
 
 
