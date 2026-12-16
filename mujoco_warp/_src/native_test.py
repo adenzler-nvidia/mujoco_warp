@@ -441,21 +441,24 @@ class NativeTest(parameterized.TestCase):
     )
     self.assertEqual(mjw.put_model(mjm)._cb_env_ok, ok)
 
-  @parameterized.parameters((25, 232), (36, 330))
-  def test_rows_past_native(self, n, njmax):
+  @parameterized.parameters(
+    (25, 232, 'type="capsule" fromto="0 0 0 .1 0 0"'),
+    (36, 232, 'type="sphere" pos=".05 0 0"'),  # (one contact a link)
+  )
+  def test_rows_past_native(self, n, njmax, geom):
     """A step with more rows than the native solve holds (its fallback: solve_fused, njmax off a multiple of 32;
     past 40 dofs solver_cb, reading the record contacts' efc.J): MuJoCo's."""
     body, close = "", ""
     for i in range(n):
       j = "<freejoint/>" if i == 0 else f'<joint type="hinge" axis="{"0 0 1" if i % 2 else "0 1 0"}"/>'
-      body += f'<body pos="{"0 0 .019" if i == 0 else ".1 0 0"}">{j}<geom type="capsule" fromto="0 0 0 .1 0 0" size=".02"/>'
+      body += f'<body pos="{"0 0 .019" if i == 0 else ".1 0 0"}">{j}<geom {geom} size=".02"/>'
       close += "</body>"
     mjm = mujoco.MjModel.from_xml_string(
       f'<mujoco><option timestep="0.002"/><worldbody><geom type="plane" size="5 5 .1"/>{body}{close}</worldbody></mujoco>'
     )
     mjd = mujoco.MjData(mjm)
     mujoco.mj_forward(mjm, mjd)
-    self.assertGreater(mjd.nefc, 160)
+    self.assertGreater(mjd.nefc, 128)
     m = mjw.put_model(mjm)
     d = mjw.put_data(mjm, mjd, nworld=2, nconmax=2 * n + 8, njmax=njmax)
     mjw.step(m, d)
