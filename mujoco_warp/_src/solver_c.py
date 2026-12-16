@@ -167,7 +167,7 @@ def pre_order_end(m: types.Model, d: types.Data):
 _FBSIDE = os.environ.get("MJW_C_FBSIDE", "1") == "1"
 _FB_MB = os.environ.get("MJW_C_FB_MB", "1") == "1"
 _FB_LIST = os.environ.get("MJW_C_FB_LIST", "1") == "1"  # (persistent fallback kernels over a compact list)
-_FB_NB = int(os.environ.get("MJW_C_FB_NB", "32"))  # (their blocks)
+_FB_NB = int(os.environ.get("MJW_C_FB_NB", "1024"))  # (their blocks: 32 took 10x on models whose worlds mostly fall back)
 _FB_FIRST = os.environ.get("MJW_C_FB_FIRST", "1") == "1"  # (the native solve waits until the fallback is launched)
 _FB_MID = os.environ.get("MJW_C_FB_MID", "1") == "1"  # (experiment: the fallback chain between the order kernels)
 
@@ -1470,7 +1470,7 @@ def solve_c(m: types.Model, d: types.Data, prof: wp.array | None = None):
           _FALLBACK[key4] = (d.qacc, wp.empty(d.nworld, dtype=int, device=d.qacc.device))
         lst = _FALLBACK[key4][1]
         cnt = any_fallback[1:2]  # (the list count next to the flag: zeroed with it)
-        nb = _FB_NB if _FB_NB > 0 else 2 * d.qacc.device.sm_count
+        nb = min(_FB_NB, d.nworld) if _FB_NB > 0 else 2 * d.qacc.device.sm_count
 
         def _fallback_chain():  # (on the side stream from here; the marks are done)
           side.wait_stream(main)
