@@ -8829,12 +8829,12 @@ def _island_nv(m: types.Model, d: types.Data) -> int:
   """Past this many dofs the island solver ahead of the fused world solves.
 
   RTX PRO 6000, with island_cn taking trees of up to 32 dofs: three_humanoids (81) 195 -> 179, h4 258 -> 245,
-  h16 1473 -> 1098 ns per world-step; L40S: the world solves win below h8 (216).
+  h16 1473 -> 1098 ns per world-step; L40S the same (3-5 humanoids -7..-18%, two +17%).
   """
   if _ISLAND_NV is not None:
     return int(_ISLAND_NV)
   # (every tree in island_cn's dense groups)
-  if d.qacc.device.is_cuda and d.qacc.device.arch >= 120 and island_cn.supported(m, d) and getattr(m, "_max_tree_nv", 99) <= 32:
+  if d.qacc.device.is_cuda and d.qacc.device.arch >= 89 and island_cn.supported(m, d) and getattr(m, "_max_tree_nv", 99) <= 32:
     return 64
   return 200
 
