@@ -431,6 +431,16 @@ class NativeTest(parameterized.TestCase):
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(out[1][1], out[0][1])
 
+  @parameterized.parameters((4, True), (40, False))
+  def test_cb_envelope_gate(self, nlimb, ok):
+    """solver_cb's envelope factor only where M's envelope stays near its tree sparsity (a torso with many limbs
+    fills it)."""
+    limb = '<body><joint axis="1 0 0"/><geom size=".05"/><body><joint axis="1 0 0"/><geom size=".05"/></body></body>'
+    mjm = mujoco.MjModel.from_xml_string(
+      f"<mujoco><worldbody><body><freejoint/><geom size='.1'/>{limb * nlimb}</body></worldbody></mujoco>"
+    )
+    self.assertEqual(mjw.put_model(mjm)._cb_env_ok, ok)
+
   @parameterized.parameters((25, 232), (36, 330))
   def test_rows_past_native(self, n, njmax):
     """A step with more rows than the native solve holds (its fallback: solve_fused, njmax off a multiple of 32;

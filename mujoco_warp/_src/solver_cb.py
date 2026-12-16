@@ -1404,20 +1404,9 @@ if (tid == 0) A1(int, solver_niter_out, w) = niter;
 """
 
 
-_ENV_RATIO = float(os.environ.get("MJW_CB_ENV_RATIO", "6"))
-_ENV_OK = {}
-
-
 def _env_ok(m: types.Model) -> bool:
-  """Whether M's envelope is within _ENV_RATIO of its tree sparsity: the dense-envelope factor fills a wide tree
-  (a torso and many limbs: legs:40 (126 dofs, 8x) 1.6x the generic solve's time, legs:66 (13x) 7x)."""
-  key = id(m.M_rownnz)
-  e = _ENV_OK.get(key)
-  if e is None or e[0] is not m.M_rownnz:
-    colind, rowadr, rownnz = m.M_colind.numpy(), m.M_rowadr.numpy(), m.M_rownnz.numpy()
-    menv = sum(i - int(colind[rowadr[i]]) + 1 for i in range(m.nv)) if m.nv else 0
-    e = _ENV_OK[key] = (m.M_rownnz, menv <= _ENV_RATIO * max(1, int(rownnz.sum())))
-  return e[1]
+  """Whether M's envelope is within a few times its tree sparsity (io.put_model's m._cb_env_ok)."""
+  return bool(getattr(m, "_cb_env_ok", True))
 
 
 def supported(m: types.Model, d: types.Data, min_nv: int = _MIN_NV, dense: bool = False) -> bool:

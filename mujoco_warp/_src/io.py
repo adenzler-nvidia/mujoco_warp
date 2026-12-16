@@ -2608,6 +2608,15 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m._madr_tri_d = wp.array(madr_tri_d, dtype=int)
   # solver_cn SPARSEM: M kept in its own sparse order when every row is the dof's ancestor chain (ascending) and
   # subtrees are contiguous; per dof rowadr | rownnz << 12 | subtree dofs << 19, then M_colind (None: unsupported)
+  # solver_cb: its factor packed by M's envelope fills a wide tree (a torso and many limbs) to nearly dense; past
+  # MJW_CB_ENV_RATIO times M's tree nonzeros the generic solve is faster (126 dofs at 8x: 1.6x, 204 at 13x: 7x)
+  first, depth = np.arange(mjm.nv), np.ones(mjm.nv, np.int64)
+  for i in range(mjm.nv):
+    p = mjm.dof_parentid[i]
+    if p >= 0:
+      first[i], depth[i] = first[p], depth[p] + 1
+  menv = int((np.arange(mjm.nv) - first + 1).sum())
+  m._cb_env_ok = menv <= float(os.environ.get("MJW_CB_ENV_RATIO", "6")) * max(1, int(depth.sum()))
   m._msp = None
   if 0 < mjm.nv <= 64:
     par = mjm.dof_parentid
