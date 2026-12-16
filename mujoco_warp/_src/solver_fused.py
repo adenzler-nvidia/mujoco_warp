@@ -484,10 +484,13 @@ def _solve_fused(
     else:
       sC(1, e, v)
 
-  @wp.func_native(f"__shared__ float buf[{NJ if _ROWSH else 1}]; if (op == 1) buf[i] = v; return buf[i];")
+  # (32 RT: rows lane + 32 t past njmax are written too)
+  @wp.func_native(f"__shared__ float buf[{32 * RT if _ROWSH else 1}]; if (op == 1) buf[i] = v; return buf[i];")
   def sX(op: int, i: int, v: float) -> float: ...
 
-  @wp.func_native(f"__shared__ signed char buf[{NJ if _ROWSH else 1}]; if (op == 1) buf[i] = (signed char)v; return buf[i];")
+  @wp.func_native(
+    f"__shared__ signed char buf[{32 * RT if _ROWSH else 1}]; if (op == 1) buf[i] = (signed char)v; return buf[i];"
+  )
   def sS(op: int, i: int, v: int) -> int: ...
 
   @wp.func
@@ -523,7 +526,9 @@ def _solve_fused(
   @wp.func_native(f"return ((const float*)a.data)[(long long)w * {NCS * 3 * HK} + i];")
   def ldhj(a: wp.array2d[float], w: int, i: int) -> float: ...
 
-  @wp.func_native(f"__shared__ signed char buf[{NJ if HLEAN else 1}]; if (op == 1) buf[i] = (signed char)v; return buf[i];")
+  @wp.func_native(
+    f"__shared__ signed char buf[{32 * RT if HLEAN else 1}]; if (op == 1) buf[i] = (signed char)v; return buf[i];"
+  )
   def sMap(op: int, i: int, v: int) -> int: ...  # row -> its contact's slot (-1: the row path)
 
   @wp.func

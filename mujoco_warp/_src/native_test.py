@@ -431,6 +431,27 @@ class NativeTest(parameterized.TestCase):
     np.testing.assert_allclose(out[1][0], out[0][0], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(out[1][1], out[0][1])
 
+  def test_rows_past_njmax_multiple(self):
+    """A step with more rows than the native solve holds and njmax off a multiple of 32 (solve_fused's row
+    slots past njmax): MuJoCo's."""
+    n = 25
+    body, close = "", ""
+    for i in range(n):
+      j = "<freejoint/>" if i == 0 else f'<joint type="hinge" axis="{"0 0 1" if i % 2 else "0 1 0"}"/>'
+      body += f'<body pos="{"0 0 .019" if i == 0 else ".1 0 0"}">{j}<geom type="capsule" fromto="0 0 0 .1 0 0" size=".02"/>'
+      close += "</body>"
+    mjm = mujoco.MjModel.from_xml_string(
+      f'<mujoco><option timestep="0.002"/><worldbody><geom type="plane" size="5 5 .1"/>{body}{close}</worldbody></mujoco>'
+    )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    self.assertGreater(mjd.nefc, 160)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=2, nconmax=64, njmax=232)
+    mjw.step(m, d)
+    mujoco.mj_step(mjm, mjd)
+    np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=1e-3)
+
   @parameterized.parameters(("pyramidal", 6), ("elliptic", 6), ("pyramidal", 8))
   def test_native_solve_steps(self, cone, nbox):
     """Steps through the native solve (records written by the contact rows, counts zeroed each step): the
