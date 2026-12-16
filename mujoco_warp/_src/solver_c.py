@@ -1387,7 +1387,7 @@ def _fb_solve(m: types.Model, d: types.Data, worlds: wp.array, persist: tuple | 
   if m.nv <= solver_fused.NV_MAX:
     solver_fused.solve_fused(m, d, worlds=None if persist else worlds, order=False, max_blocks=max_blocks, persist=persist)
     return
-  if persist is None and constraint.hand_mode(m, d)[1] and _fb_static_safe(m):
+  if constraint.hand_mode(m, d)[1] and _fb_static_safe(m):  # (solver_cb reads the record contacts' efc.J)
     solver_ce.fill_contact_jac(m, d, worlds)
   if persist is not None:
     solver_cb.solve(m, d, wlist=persist)
