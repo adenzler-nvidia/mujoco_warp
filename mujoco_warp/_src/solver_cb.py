@@ -1404,6 +1404,22 @@ if (tid == 0) A1(int, solver_niter_out, w) = niter;
 """
 
 
+_ENV_RATIO = float(os.environ.get("MJW_CB_ENV_RATIO", "6"))
+_ENV_OK = {}
+
+
+def _env_ok(m: types.Model) -> bool:
+  """Whether M's envelope is within _ENV_RATIO of its tree sparsity: the dense-envelope factor fills a wide tree
+  (a torso and many limbs: legs:40 (126 dofs, 8x) 1.6x the generic solve's time, legs:66 (13x) 7x)."""
+  key = id(m.M_rownnz)
+  e = _ENV_OK.get(key)
+  if e is None or e[0] is not m.M_rownnz:
+    colind, rowadr, rownnz = m.M_colind.numpy(), m.M_rowadr.numpy(), m.M_rownnz.numpy()
+    menv = sum(i - int(colind[rowadr[i]]) + 1 for i in range(m.nv)) if m.nv else 0
+    e = _ENV_OK[key] = (m.M_rownnz, menv <= _ENV_RATIO * max(1, int(rownnz.sum())))
+  return e[1]
+
+
 def supported(m: types.Model, d: types.Data, min_nv: int = _MIN_NV, dense: bool = False) -> bool:
   """dense: also dense pyramidal models (its rows take dense Jacobians; the generic solver is faster there)."""
   if fastpath.generic_only(m):
@@ -1414,6 +1430,7 @@ def supported(m: types.Model, d: types.Data, min_nv: int = _MIN_NV, dense: bool 
     # and aloha_pot (23) 2.59M -> 2.44M here on RTX PRO 4500)
     and min_nv <= m.nv <= NV_MAX
     and d.njmax <= NJ_MAX
+    and _env_ok(m)
     and _vec_bytes(m.nv, d.njmax, m.opt.cone == types.ConeType.ELLIPTIC) <= 47 * 1024
     and (m.is_sparse or m.opt.cone == types.ConeType.ELLIPTIC or dense)
     and d.qacc.device.is_cuda
