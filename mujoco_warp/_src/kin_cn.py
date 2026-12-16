@@ -1665,6 +1665,7 @@ _KW2_MINB = int(os.environ.get("MJW_KIN_KW2_MINB", "14"))  # experiment: __launc
 
 
 _WPB_ENV = os.environ.get("MJW_KIN_WPB")
+_MINB = int(os.environ.get("MJW_KIN_MINB", "0"))  # experiment: __launch_bounds__ resident warps per SM
 
 
 def wpb_of(d, frc: bool) -> int:
@@ -2068,6 +2069,8 @@ def _kinematics_native(
   # registers on sm_89 with the force stage)
   # (two warps: a register cap, else the concurrent geoms-only kernel's blocks find no room; smooth.split_collision)
   lb = (64, _KW2_MINB) if kw2 and _KW2_MINB else None
+  if not kw2 and _MINB:  # (experiment: a register cap for more resident warps)
+    lb = (32 * wpb, max(1, _MINB // wpb))
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=lb)
   def kernel(
