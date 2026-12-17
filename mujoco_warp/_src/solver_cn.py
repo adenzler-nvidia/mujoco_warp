@@ -4624,8 +4624,8 @@ def chol_block_native(n: int, wpb: int = 1, arch: int = 0, eadv: bool = False):
     module="unique",
     enable_backward=False,
     module_options={"fast_math": True},
-    # (blocks of at most 32: 80 registers, twice the warps per SM: h16 -0.8%; larger blocks spill)
-    cuda_max_registers=int(os.environ.get("MJW_BLK_MAXREG", "80" if n <= 32 else "0")) or None,
+    # (80 for blocks of at most 32: h16 -0.6%, legs -3%, but h1 +1.6%, G1 +0.5%)
+    cuda_max_registers=int(os.environ.get("MJW_BLK_MAXREG", "0")) or None,
   )
   def kernel(
     opt_timestep: wp.array[float],
