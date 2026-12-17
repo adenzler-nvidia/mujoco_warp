@@ -71,6 +71,7 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define JHF {JHF}
 #define DJACI {DJACI}
 #define EUL {EUL}
 #define PF8 {PF8}
@@ -353,6 +354,52 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
         frc_r[t] = -ds;
       }}
     }}
+#if JHF && PF8 && HSJ  // (J' f and H's rows in one pass over the rows: each row loaded once, rows without force or change not)
+    frc = 0.f;
+    float H[NV];
+    int flips = 0;
+#pragma unroll
+    for (int j = 0; j < NV; j++) H[j] = INCH && niter > 0 ? (j <= lane && lane < NV ? sH[TRI(lane, j)] : 0.f) : MR(j);
+#pragma unroll
+    for (int t = 0; t < RT; t++) {{
+      if (32 * t >= nrow) break;
+      const int nr = min(32, nrow - 32 * t);
+      const bool q = st[t] == S_QUAD;
+      float dq = q ? rD[t] : 0.f;
+      if (INCH && niter > 0) dq = q == ((inh >> t) & 1u) ? 0.f : (q ? rD[t] : -rD[t]);
+      inh = q ? inh | (1u << t) : inh & ~(1u << t);
+      for (int rr0 = 0; rr0 < nr; rr0 += 8) {{
+        float jj[8], dd[8], ff[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {{
+          dd[j] = __shfl_sync(FULL, dq, (rr0 + j) & 31);
+          ff[j] = __shfl_sync(FULL, frc_r[t], (rr0 + j) & 31);
+          if (rr0 + j >= nr) dd[j] = ff[j] = 0.f;
+          jj[j] = dl && (dd[j] != 0.f || ff[j] != 0.f) ? JV(32 * t + rr0 + j, lane) : 0.f;
+        }}
+#pragma unroll
+        for (int j = 0; j < 8; j++) frc += jj[j] * ff[j];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {{
+          if (dd[j] == 0.f) continue;  // (uniform)
+          flips++;
+          const float ad = jj[j] * dd[j];
+          float* const b = sJ + (flips & 1) * NV;
+          if (lane < NV) b[lane] = jj[j];
+          __syncwarp();
+#pragma unroll
+          for (int q = 0; q < NV / 4; q++) {{
+            const float4 v = *reinterpret_cast<const float4*>(b + 4 * q);
+            H[4 * q] += ad * v.x;
+            H[4 * q + 1] += ad * v.y;
+            H[4 * q + 2] += ad * v.z;
+            H[4 * q + 3] += ad * v.w;
+          }}
+        }}
+      }}
+    }}
+    grad = dl ? Ma - qs - frc : 0.f;
+#else
     frc = 0.f;
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
@@ -452,6 +499,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
         }}
       }}
     }}
+#endif
     float x0, x1;
     if (INCH && niter > 0 && flips == 0) {{  // (H as last time: its factor's solves alone)
       float y = lane < NV ? grad : 0.f;
@@ -702,6 +750,7 @@ def _group_newton(
       DALIGN=island.DENSE_ALIGN,
       WPB=wpb,
       INCH=int(_INCH),
+      JHF=int(os.environ.get("MJW_ISL_CN_JHF", "1") == "1"),
       DJACI=int(direct and djac and _DJACI and _FRM and rowsf),
       EUL=int(eul and direct),
       PF8=int(os.environ.get("MJW_ISL_CN_PF8", "1") == "1"),
