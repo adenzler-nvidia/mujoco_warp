@@ -756,7 +756,7 @@ def _group_newton(
       DALIGN=island.DENSE_ALIGN,
       WPB=wpb,
       INCH=int(_INCH),
-      DSTG=int(direct and djac and os.environ.get("MJW_ISL_CN_DSTG", "1") == "1"),
+      DSTG=int(direct and djac and os.environ.get("MJW_ISL_CN_DSTG", "0") == "1"),  # (+0.6..1.1%: shuffles were cheaper)
       FSHRINK=int(os.environ.get("MJW_ISL_CN_FSHRINK", "0") == "1"),
       FSEG=_isl_fseg(nv),
       FPAIR=int(
