@@ -71,6 +71,7 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define DJACI {DJACI}
 #define EUL {EUL}
 #define PF8 {PF8}
 #define JR8 {JR8}
@@ -104,6 +105,13 @@ __shared__ __align__(16) float sbxa[WPB][2 * (HS + 32)];
 __shared__ __align__(16) float sva[WPB][NV];
 __shared__ __align__(16) float sJa[WPB][2 * NV];
 #define JS (NV + 1)
+#if DJACI
+__shared__ float sRja[WPB][32 * RT], sRda[WPB][32 * RT];
+__shared__ unsigned char sRfa[WPB][32 * RT];
+float* const sRj = sRja[threadIdx.x >> 5];
+float* const sRd = sRda[threadIdx.x >> 5];
+unsigned char* const sRf = sRfa[threadIdx.x >> 5];
+#endif
 #if JSH
 __shared__ float sJca[WPB][JC * JS];
 float* const sJc = sJca[threadIdx.x >> 5];
@@ -198,11 +206,18 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     st[t] = S_SAT;
   }}
   // the lane's rows' J v, v on the lanes (through shared memory: broadcast vector loads)
+  const unsigned char* rskip = nullptr;  // (rows whose J v is not wanted: chunks of them skipped)
   auto rows_dot = [&](float v, float* out) {{
     if (JR8) {{  // (coalesced: 8 rows at a time, lane c's entries; their sums by a reduce-scatter onto 4 lanes each)
 #pragma unroll
       for (int t = 0; t < RT; t++) out[t] = 0.f;
       for (int r0 = 0; r0 < nrow; r0 += 8) {{  // (uniform)
+        if (rskip) {{
+          bool all = true;
+#pragma unroll
+          for (int j = 0; j < 8; j++) all = all && (r0 + j >= nrow || rskip[r0 + j]);
+          if (all) continue;  // (uniform: shared memory)
+        }}
         float p[8];
 #pragma unroll
         for (int j = 0; j < 8; j++) p[j] = dl && r0 + j < nrow ? JV(r0 + j, lane) * v : 0.f;
@@ -262,7 +277,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 #pragma unroll
         for (int t = 0; t < RT; t++) {{
           const int r = lane + 32 * t;
-          if (r < nrow) out[t] += JV(r, c) * vc;
+          if (r < nrow && !(rskip && rskip[r])) out[t] += JV(r, c) * vc;
         }}
       }}
       return;
@@ -291,6 +306,13 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   for (int t = 0; t < RT; t++) {{
     const int r = lane + 32 * t;
     if (r < nrow) {{
+#if DJACI
+      if (sRf[r]) {{  // (a contact row of this warp's: its J qacc - aref, D)
+        kr[t] = 2;
+        rD[t] = sRd[r];
+        continue;
+      }}
+#endif
       const int ty = AT(int, efc_type, w, row0 + r);
       kr[t] = ty == CT_EQUALITY ? 0 : ((ty == CT_FRICTION_DOF || ty == CT_FRICTION_TENDON) ? 1 : 2);
       rD[t] = AT(float, efc_D, w, row0 + r);
@@ -299,10 +321,20 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   }}
   {{
     float jv[RT];
+#if DJACI
+    rskip = sRf;
+#endif
     rows_dot(qacc, jv);
+    rskip = nullptr;
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
       const int r = lane + 32 * t;
+#if DJACI
+      if (r < nrow && sRf[r]) {{
+        jar[t] = sRj[r];
+        continue;
+      }}
+#endif
       if (r < nrow) jar[t] = jv[t] - AT(float, efc_aref, w, row0 + r);
     }}
   }}
@@ -671,6 +703,7 @@ def _group_newton(
       DALIGN=island.DENSE_ALIGN,
       WPB=wpb,
       INCH=int(_INCH),
+      DJACI=int(direct and djac and _DJACI and _FRM and rowsf),
       EUL=int(eul and direct),
       PF8=int(os.environ.get("MJW_ISL_CN_PF8", "1") == "1"),
       JR8=int(os.environ.get("MJW_ISL_CN_JR8", "1" if arch >= 100 else "0") == "1"),  # (sm_120 -2..-4%, L40S +2%)
@@ -1180,6 +1213,7 @@ _EUL = (
   os.environ.get("MJW_ISL_CN_EUL", "0") == "1"
 )  # (forward.euler's damping solve here: +0.5..1%, the solve's warps are scarce)
 _FRM = os.environ.get("MJW_ISL_CN_FRM", "1") == "1"  # (contact rows from the frame rows, computed once)
+_DJACI = os.environ.get("MJW_ISL_CN_DJACI", "1") == "1"  # (DJAC rows' J qacc - aref and D for the first pass)
 _DJAC = os.environ.get("MJW_ISL_CN_DJAC", "1") == "1"  # (solve_direct computes its contact rows)
 _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
 
@@ -1533,13 +1567,19 @@ for (int u = gwarp; u < total; u += nwarp) {{
   const int island0 = AT(int, group_island0, w, g), nisl = AT(int, group_nisland, w, g);
   // the lane's DOF: its cdof and qvel, and its body's subtree (bodies in depth-first order: a range)
   const int dof = dj && lane < nv ? AT(int, map_idof2dof, w, idofadr + lane) : -1;
-  float cd[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}}, qv = 0.f;
+  float cd[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}}, qv = 0.f, qa = 0.f;
   int sb0 = 1 << 30, sb1 = -1;
+#if DJACI  // (the rows' J qacc - aref and D here, for the solve's first pass: sRf marks them)
+  for (int r = lane; r < 32 * RT; r += 32) sRf[r] = 0;
+#endif
   if (dof >= 0) {{
     const float* c = PTR2(float, cdof, w, dof);
 #pragma unroll
     for (int i = 0; i < 6; i++) cd[i] = c[i];
     qv = AT(float, qvel, w, dof);
+#if DJACI
+    qa = AT(float, qacc0_in, w, dof);
+#endif
     sb0 = AT1(int, dof_bodyid, dof);
     sb1 = AT1(int, body_subtree_last, sb0);
   }}
@@ -1667,13 +1707,16 @@ for (int u = gwarp; u < total; u += nwarp) {{
         const float RPOS = __shfl_sync(FULL, rpos, s), RINCL = __shfl_sync(FULL, rincl, s);
         const int nrow = ELLIPTIC ? cdim : (cdim == 1 ? 1 : 2 * (cdim - 1));
 #if FRM && !JQV  // (the contact's frame rows once: a pyramid row is g0 +- mu gd, its J qvel from the frames' sums)
-        float g[NMAXCONDIM], qg[NMAXCONDIM];
+        float g[NMAXCONDIM], qg[NMAXCONDIM], ag[NMAXCONDIM];
 #pragma unroll
         for (int k = 0; k < NMAXCONDIM; k++) {{
           const float* v = k < 3 ? jp : jr;
           const int fi = 3 * (k < 3 ? k : k - 3);
           g[k] = v[0] * F[fi] + v[1] * F[fi + 1] + v[2] * F[fi + 2];
           qg[k] = dj && k < cdim ? wsum(g[k] * qv) : 0.f;
+#if DJACI
+          ag[k] = dj && k < cdim ? wsum(g[k] * qa) : 0.f;
+#endif
         }}
         auto pick = [&](const float* x, int i) {{
           float y = x[0];
@@ -1681,24 +1724,28 @@ for (int u = gwarp; u < total; u += nwarp) {{
           for (int k = 1; k < NMAXCONDIM; k++) y = i == k ? x[k] : y;
           return y;
         }};
-        float myjq = 0.f;
+        float myjq = 0.f, myja = 0.f;
         for (int dimid = 0; dimid < (dj ? nrow : 0); dimid++) {{
           const int efcid = efc0 + dimid;
           if (efcid >= end) break;
 #if ELLIPTIC
-          const float J = pick(g, dimid), jq = pick(qg, dimid);
+          const float J = pick(g, dimid), jq = pick(qg, dimid), ja = pick(ag, dimid);
 #else
-          float J = g[0], jq = qg[0];
+          float J = g[0], jq = qg[0], ja = ag[0];
           if (NMAXCONDIM > 1 && cdim > 1) {{
             const int d2 = dimid / 2 + 1;
             const float sg = MU[d2 - 1] * (1.f - 2.f * (float)(dimid & 1));
             J += sg * pick(g, d2);
             jq += sg * pick(qg, d2);
+            ja += sg * pick(ag, d2);
           }}
 #endif
           if (lane < stride) Jw[(size_t)(efcid - rowadr) * stride + lane] = J;
 #if ROWSF
-          if (lane == dimid) myjq = jq;
+          if (lane == dimid) {{
+            myjq = jq;
+            myja = ja;
+          }}
 #else
           if (lane == 0) AT(float, efc_Jqvel, w, efcid) = jq;
 #endif
@@ -1754,6 +1801,13 @@ for (int u = gwarp; u < total; u += nwarp) {{
           if (!dj) myjq = AT(float, efc_Jqvel, w, efcid);  // (sparse rows: _efc_contact_jac_sparse's)
           AT(float, efc_D, w, efcid) = RD;
           AT(float, efc_aref, w, efcid) = -RKI * RPOS - RB * myjq;
+#if DJACI && FRM && !JQV
+          if (dj && efcid - rowadr < 32 * RT) {{
+            sRj[efcid - rowadr] = myja + RKI * RPOS + RB * myjq;
+            sRd[efcid - rowadr] = RD;
+            sRf[efcid - rowadr] = 1;
+          }}
+#endif
           AT(int, efc_type, w, efcid) = cdim == 1 ? T_FL : T_PYR;
           AT(int, efc_idout, w, efcid) = cid;
           AT(float, efc_frictionloss, w, efcid) = 0.f;
