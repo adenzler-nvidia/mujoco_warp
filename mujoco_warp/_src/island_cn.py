@@ -1214,6 +1214,7 @@ _EUL = (
 )  # (forward.euler's damping solve here: +0.5..1%, the solve's warps are scarce)
 _FRM = os.environ.get("MJW_ISL_CN_FRM", "1") == "1"  # (contact rows from the frame rows, computed once)
 _DJACI = os.environ.get("MJW_ISL_CN_DJACI", "1") == "1"  # (DJAC rows' J qacc - aref and D for the first pass)
+_FRS = os.environ.get("MJW_ISL_CN_FRS", "1") == "1"  # (FRM's frame sums by one reduce-scatter)
 _DJAC = os.environ.get("MJW_ISL_CN_DJAC", "1") == "1"  # (solve_direct computes its contact rows)
 _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
 
@@ -1706,7 +1707,57 @@ for (int u = gwarp; u < total; u += nwarp) {{
         const float RD = __shfl_sync(FULL, rD, s), RKI = __shfl_sync(FULL, rki, s), RB = __shfl_sync(FULL, rb, s);
         const float RPOS = __shfl_sync(FULL, rpos, s), RINCL = __shfl_sync(FULL, rincl, s);
         const int nrow = ELLIPTIC ? cdim : (cdim == 1 ? 1 : 2 * (cdim - 1));
-#if FRM && !JQV  // (the contact's frame rows once: a pyramid row is g0 +- mu gd, its J qvel from the frames' sums)
+#if FRM && !JQV && FRS && NMAXCONDIM <= 3 && !ELLIPTIC  // (FRM's frame sums, J qvel and J qacc, by one reduce-scatter)
+        float g[3];
+#pragma unroll
+        for (int k = 0; k < 3; k++) g[k] = jp[0] * F[3 * k] + jp[1] * F[3 * k + 1] + jp[2] * F[3 * k + 2];
+        float myjq = 0.f, myja = 0.f;
+        if (dj) {{
+          float x[8] = {{g[0] * qv, g[1] * qv, g[2] * qv, 0.f, g[0] * qa, g[1] * qa, g[2] * qa, 0.f}};
+#pragma unroll
+          for (int j = 0; j < 4; j++) {{
+            const bool up = lane & 16;
+            const float send = up ? x[j] : x[j + 4];
+            x[j] = (up ? x[j + 4] : x[j]) + __shfl_xor_sync(FULL, send, 16);
+          }}
+#pragma unroll
+          for (int j = 0; j < 2; j++) {{
+            const bool up = lane & 8;
+            const float send = up ? x[j] : x[j + 2];
+            x[j] = (up ? x[j + 2] : x[j]) + __shfl_xor_sync(FULL, send, 8);
+          }}
+          {{
+            const bool up = lane & 4;
+            const float send = up ? x[0] : x[1];
+            x[0] = (up ? x[1] : x[0]) + __shfl_xor_sync(FULL, send, 4);
+          }}
+          x[0] += __shfl_xor_sync(FULL, x[0], 2);
+          x[0] += __shfl_xor_sync(FULL, x[0], 1);
+          // (sum v on the lanes whose bits 16, 8, 4 are v's bits 4, 2, 1); a row lane takes its row's
+          const int d2 = cdim > 1 ? min(lane / 2 + 1, 2) : 0;
+          const float sg = cdim > 1 ? MU[d2 - 1] * (1.f - 2.f * (float)(lane & 1)) : 0.f;
+          auto own = [](int v) {{ return 16 * ((v >> 2) & 1) + 8 * ((v >> 1) & 1) + 4 * (v & 1); }};
+          const float q0 = __shfl_sync(FULL, x[0], 0), qd = __shfl_sync(FULL, x[0], own(d2));
+          myjq = q0 + sg * qd;
+#if DJACI
+          const float a0 = __shfl_sync(FULL, x[0], own(4)), ad = __shfl_sync(FULL, x[0], own(4 + d2));
+          myja = a0 + sg * ad;
+#endif
+        }}
+        for (int dimid = 0; dimid < (dj ? nrow : 0); dimid++) {{
+          const int efcid = efc0 + dimid;
+          if (efcid >= end) break;
+          float J = g[0];
+          if (NMAXCONDIM > 1 && cdim > 1) {{
+            const int d2 = dimid / 2 + 1;
+            J += MU[d2 - 1] * (1.f - 2.f * (float)(dimid & 1)) * (d2 == 1 ? g[1] : g[2]);
+          }}
+          if (lane < stride) Jw[(size_t)(efcid - rowadr) * stride + lane] = J;
+#if !ROWSF
+          if (lane == dimid) AT(float, efc_Jqvel, w, efcid) = myjq;
+#endif
+        }}
+#elif FRM && !JQV  // (the contact's frame rows once: a pyramid row is g0 +- mu gd, its J qvel from the frames' sums)
         float g[NMAXCONDIM], qg[NMAXCONDIM], ag[NMAXCONDIM];
 #pragma unroll
         for (int k = 0; k < NMAXCONDIM; k++) {{
@@ -1835,7 +1886,7 @@ for (int u = gwarp; u < total; u += nwarp) {{
 
 def _jac_defines(elliptic: bool, nmaxcondim: int, rowsf: bool, leanr: bool, jqv: bool, skipt: int = 0) -> str:
   return (
-    f"#define JQV {int(jqv)}\n#define FRM {int(_FRM)}\n#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n#define ROWSF {int(rowsf)}\n"
+    f"#define JQV {int(jqv)}\n#define FRM {int(_FRM)}\n#define FRS {int(_FRS)}\n#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n#define ROWSF {int(rowsf)}\n"
     f"#define LEANR {int(leanr)}\n#define SKIPT {skipt}\n"
     f"#define MINIMP {float(types.MJ_MINIMP)!r}f\n#define MAXIMP {float(types.MJ_MAXIMP)!r}f\n"
     f"#define DSBL_REFSAFE {int(types.DisableBit.REFSAFE)}\n#define T_FL {int(types.ConstraintType.CONTACT_FRICTIONLESS)}\n"
