@@ -62,12 +62,12 @@ _SRC = r"""
 #define HV 1
 #define HS 4
 #define FSHFL 0
-#define FSHRINK 0
-#define FSEG 0
+#define FSHRINK {FSHRINK}
+#define FSEG {FSEG}
 #define TBLK 0
 #define BROLL 0
 #define BPF 0
-#define FPAIR 0
+#define FPAIR {FPAIR}
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
@@ -728,6 +728,10 @@ def _helpers() -> str:
 
 
 @cache_kernel
+def _isl_fseg(nv: int) -> int:
+  return int(os.environ.get("MJW_ISL_CN_FSEG", "0"))
+
+
 def _group_newton(
   nv: int,
   rt: int,
@@ -750,7 +754,15 @@ def _group_newton(
       DALIGN=island.DENSE_ALIGN,
       WPB=wpb,
       INCH=int(_INCH),
-      JHF=int(os.environ.get("MJW_ISL_CN_JHF", "1") == "1"),
+      FSHRINK=int(os.environ.get("MJW_ISL_CN_FSHRINK", "0") == "1"),
+      FSEG=_isl_fseg(nv),
+      FPAIR=int(
+        os.environ.get("MJW_ISL_CN_FPAIR", "0") == "1"
+        and _isl_fseg(nv) % 2 == 0
+        and _isl_fseg(nv) > 0
+        and nv % _isl_fseg(nv) == 0
+      ),
+      JHF=int(os.environ.get("MJW_ISL_CN_JHF", "0") == "1"),  # (humanoids +1.8%: registers; h8c -2%)
       DJACI=int(direct and djac and _DJACI and _FRM and rowsf),
       EUL=int(eul and direct),
       PF8=int(os.environ.get("MJW_ISL_CN_PF8", "1") == "1"),
