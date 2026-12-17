@@ -1176,7 +1176,10 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
 _JAC_ON = os.environ.get("MJW_ISL_CN_JAC", "1") == "1"
 _SPCOND = os.environ.get("MJW_ISL_CN_SPCOND", "1") == "1"  # (any_sparse: the sparse jac conditional)
 _JQV = os.environ.get("MJW_ISL_CN_JQV", "0") == "1"  # (contact J qvel from cvel: the cvel writes cost more, +1%)
-_EUL = os.environ.get("MJW_ISL_CN_EUL", "0") == "1"  # (forward.euler's damping solve here: +0.5..1%, the solve's warps are scarce)
+_EUL = (
+  os.environ.get("MJW_ISL_CN_EUL", "0") == "1"
+)  # (forward.euler's damping solve here: +0.5..1%, the solve's warps are scarce)
+_FRM = os.environ.get("MJW_ISL_CN_FRM", "1") == "1"  # (contact rows from the frame rows, computed once)
 _DJAC = os.environ.get("MJW_ISL_CN_DJAC", "1") == "1"  # (solve_direct computes its contact rows)
 _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
 
@@ -1663,6 +1666,44 @@ for (int u = gwarp; u < total; u += nwarp) {{
         const float RD = __shfl_sync(FULL, rD, s), RKI = __shfl_sync(FULL, rki, s), RB = __shfl_sync(FULL, rb, s);
         const float RPOS = __shfl_sync(FULL, rpos, s), RINCL = __shfl_sync(FULL, rincl, s);
         const int nrow = ELLIPTIC ? cdim : (cdim == 1 ? 1 : 2 * (cdim - 1));
+#if FRM && !JQV  // (the contact's frame rows once: a pyramid row is g0 +- mu gd, its J qvel from the frames' sums)
+        float g[NMAXCONDIM], qg[NMAXCONDIM];
+#pragma unroll
+        for (int k = 0; k < NMAXCONDIM; k++) {{
+          const float* v = k < 3 ? jp : jr;
+          const int fi = 3 * (k < 3 ? k : k - 3);
+          g[k] = v[0] * F[fi] + v[1] * F[fi + 1] + v[2] * F[fi + 2];
+          qg[k] = dj && k < cdim ? wsum(g[k] * qv) : 0.f;
+        }}
+        auto pick = [&](const float* x, int i) {{
+          float y = x[0];
+#pragma unroll
+          for (int k = 1; k < NMAXCONDIM; k++) y = i == k ? x[k] : y;
+          return y;
+        }};
+        float myjq = 0.f;
+        for (int dimid = 0; dimid < (dj ? nrow : 0); dimid++) {{
+          const int efcid = efc0 + dimid;
+          if (efcid >= end) break;
+#if ELLIPTIC
+          const float J = pick(g, dimid), jq = pick(qg, dimid);
+#else
+          float J = g[0], jq = qg[0];
+          if (NMAXCONDIM > 1 && cdim > 1) {{
+            const int d2 = dimid / 2 + 1;
+            const float sg = MU[d2 - 1] * (1.f - 2.f * (float)(dimid & 1));
+            J += sg * pick(g, d2);
+            jq += sg * pick(qg, d2);
+          }}
+#endif
+          if (lane < stride) Jw[(size_t)(efcid - rowadr) * stride + lane] = J;
+#if ROWSF
+          if (lane == dimid) myjq = jq;
+#else
+          if (lane == 0) AT(float, efc_Jqvel, w, efcid) = jq;
+#endif
+        }}
+#else
         float myjq = 0.f;
         for (int dimid = 0; dimid < (dj ? nrow : 0); dimid++) {{
           const int efcid = efc0 + dimid;
@@ -1706,6 +1747,7 @@ for (int u = gwarp; u < total; u += nwarp) {{
           if (lane == 0) AT(float, efc_Jqvel, w, efcid) = jq;
 #endif
         }}
+#endif
 #if ROWSF  // (the contact's rows' scalars, a lane each: consecutive rows)
         if (lane < nrow && efc0 + lane < end) {{
           const int efcid = efc0 + lane;
@@ -1739,7 +1781,7 @@ for (int u = gwarp; u < total; u += nwarp) {{
 
 def _jac_defines(elliptic: bool, nmaxcondim: int, rowsf: bool, leanr: bool, jqv: bool, skipt: int = 0) -> str:
   return (
-    f"#define JQV {int(jqv)}\n#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n#define ROWSF {int(rowsf)}\n"
+    f"#define JQV {int(jqv)}\n#define FRM {int(_FRM)}\n#define ELLIPTIC {int(elliptic)}\n#define NMAXCONDIM {nmaxcondim}\n#define ROWSF {int(rowsf)}\n"
     f"#define LEANR {int(leanr)}\n#define SKIPT {skipt}\n"
     f"#define MINIMP {float(types.MJ_MINIMP)!r}f\n#define MAXIMP {float(types.MJ_MAXIMP)!r}f\n"
     f"#define DSBL_REFSAFE {int(types.DisableBit.REFSAFE)}\n#define T_FL {int(types.ConstraintType.CONTACT_FRICTIONLESS)}\n"
