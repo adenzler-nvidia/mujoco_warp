@@ -4565,7 +4565,12 @@ def chol_block_native(n: int, wpb: int = 1, arch: int = 0):
     skip_io: wp.array2d[int],
   ): ...
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True})
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"fast_math": True},
+    cuda_max_registers=int(os.environ.get("MJW_BLK_MAXREG", "0")) or None,
+  )
   def kernel(
     opt_timestep: wp.array[float],
     M_in: wp.array2d[float],
