@@ -1797,6 +1797,7 @@ MIN_NV = MERGE_NV
 
 # dense rows padded to 4 (vector loads); 8 (whole 32-byte sectors) was 1-2% slower
 _WORLD_REGS = int(__import__("os").environ.get("MJW_ISL_WORLD_REGS", "0"))
+_WORLD_LEAN = __import__("os").environ.get("MJW_ISL_WORLD_LEAN", "1") == "1"  # (lean: island_world skips maps nothing reads)
 DENSE_ALIGN = int(__import__("os").environ.get("MJW_DENSE_ALIGN", "4"))
 
 
@@ -2008,7 +2009,7 @@ def _group_add(
 
 
 @cache_kernel
-def _island_world(ntree: int, chunk: int):
+def _island_world(ntree: int, chunk: int, lean: bool = False):
   # a chunk of trees, islands or groups at a time in shared memory: larger models take more passes
   K = min(ntree, chunk)
   NCH = (ntree + K - 1) // K
@@ -2383,10 +2384,11 @@ def _island_world(ntree: int, chunk: int):
       else:
         idof = nidof + local
         g = tree_group_out[worldid, tree]
-      dof_island_out[worldid, dofid] = islandid
+      if wp.static(not lean):  # (lean Data: maps no kernel of the step reads)
+        dof_island_out[worldid, dofid] = islandid
+        idof_islandid_out[worldid, idof] = islandid
       map_dof2idof_out[worldid, dofid] = idof
       map_idof2dof_out[worldid, idof] = dofid
-      idof_islandid_out[worldid, idof] = islandid
       dof_group_out[worldid, dofid] = g
       dof_densecol_out[worldid, dofid] = col
 
@@ -2415,9 +2417,10 @@ def _island_world(ntree: int, chunk: int):
           i = l0 + lo
           g = island_group_out[worldid, i]
           efc_island_out[worldid, r] = i
-          map_efc2iefc_out[worldid, r] = r
-          map_iefc2efc_out[worldid, r] = r
-          iefc_islandid_out[worldid, r] = i
+          if wp.static(not lean):
+            map_efc2iefc_out[worldid, r] = r
+            map_iefc2efc_out[worldid, r] = r
+            iefc_islandid_out[worldid, r] = i
           efc_group_out[worldid, r] = g
         tile_sync()
 
@@ -2439,7 +2442,7 @@ def island_layout(
 
   buf = group_buffers(m, d)
   wp.launch_tiled(
-    _island_world(m.ntree, SCAN_CHUNK),
+    _island_world(m.ntree, SCAN_CHUNK, _WORLD_LEAN and smooth._LEAN),
     dim=d.nworld,
     inputs=[
       m.nv,
