@@ -2673,7 +2673,9 @@ def _contact_ndim(cone_type: types.ConeType, flg_adhesion: bool, flg_speculative
 
 
 @cache_kernel
-def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
+def _limit_slide_hinge(
+  is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False, jmajor: bool = False
+):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -2721,7 +2723,11 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False,
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
   ):
-    worldid, jntlimitedid = wp.tid()
+    # (jmajor: consecutive threads in different worlds, their row counters' atomics not on one address)
+    if wp.static(jmajor):
+      jntlimitedid, worldid = wp.tid()
+    else:
+      worldid, jntlimitedid = wp.tid()
     jntid = jnt_limited_slide_hinge_adr[jntlimitedid]
     if wp.static(enable_sleep):
       if body_awake_in[worldid, jnt_bodyid[jntid]] == SleepState.ASLEEP:
@@ -7720,8 +7726,15 @@ def _make_rows(
       )
 
       wp.launch(
-        _limit_slide_hinge(m.is_sparse, newton, is_discrete, enable_sleep),
-        dim=(d.nworld, 0 if island_cursor is None and getattr(d, "_kin_rows_done", 0) else m.jnt_limited_slide_hinge_adr.size),
+        _limit_slide_hinge(m.is_sparse, newton, is_discrete, enable_sleep, _LIM_JMAJOR),
+        dim=(
+          (m.jnt_limited_slide_hinge_adr.size, d.nworld)
+          if _LIM_JMAJOR
+          else (
+            d.nworld,
+            0 if island_cursor is None and getattr(d, "_kin_rows_done", 0) else m.jnt_limited_slide_hinge_adr.size,
+          )
+        ),
         inputs=[
           m.nv,
           m.opt.timestep,
@@ -8840,6 +8853,7 @@ def _island_nv(m: types.Model, d: types.Data) -> int:
 
 
 _FUSED_ENV = __import__("os").environ.get("MJW_FUSED") == "1"
+_LIM_JMAJOR = __import__("os").environ.get("MJW_LIM_JMAJOR", "0") == "1"  # experiment
 _ROWS_SIDE = __import__("os").environ.get("MJW_ROWS_SIDE", "1") == "1"  # (island order: contact rows beside the others)
 
 
