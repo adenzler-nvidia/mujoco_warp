@@ -1164,7 +1164,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
       g.group_idofadr,
       d.map_idof2dof,
       qacc0,
-      m.body_rootid,
+      m._geom_rootid,
       m.geom_bodyid,
       m.dof_bodyid,
       m._body_subtree_last if djac else None,
@@ -1615,8 +1615,9 @@ for (int u = gwarp; u < total; u += nwarp) {{
         for (int i = 0; i < 9; i++) fr[i] = f[i];
 #pragma unroll
         for (int i = 0; i < 5; i++) mu[i] = fm[i];
-        const float* c1 = PTR2(float, subtree_com, w, AT1(int, body_rootid, b1));
-        const float* c2 = PTR2(float, subtree_com, w, AT1(int, body_rootid, b2));
+        // (body_rootid: per geom, its body's root (io m._geom_rootid): beside geom_bodyid, not after it)
+        const float* c1 = PTR2(float, subtree_com, w, AT1(int, body_rootid, geom[0]));
+        const float* c2 = PTR2(float, subtree_com, w, AT1(int, body_rootid, geom[1]));
 #pragma unroll
         for (int i = 0; i < 3; i++) {{
           o1[i] = pos[i] - c1[i];
@@ -2093,7 +2094,7 @@ def contact_jac_group(m: types.Model, d: types.Data, g: types.IslandGroups, isla
       d.nworld,
       m.ntree,
       nblock,
-      m.body_rootid,
+      m._geom_rootid,
       m.geom_bodyid,
       m.dof_bodyid,
       m._body_subtree_last,

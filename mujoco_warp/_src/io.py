@@ -2616,6 +2616,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     if p >= 0:
       first[i], depth[i] = first[p], depth[p] + 1
   menv = int((np.arange(mjm.nv) - first + 1).sum())
+  m._geom_rootid = wp.array(
+    mjm.body_rootid[mjm.geom_bodyid].astype(np.int32) if mjm.ngeom else np.zeros(1, np.int32), dtype=int
+  )
   m._cb_env_ok = menv <= float(os.environ.get("MJW_CB_ENV_RATIO", "6")) * max(1, int(depth.sum()))
   m._msp = None
   if 0 < mjm.nv <= 64:
