@@ -1677,7 +1677,7 @@ def wpb_of(d, frc: bool, nbody: int = 0) -> int:
   if _WPB_ENV is not None:
     return int(_WPB_ENV)
   # (sm_120: 4 worlds per block, past its 24 resident blocks: humanoid -1.5%, apollo -2.8%; s1's 64 bodies +3.4%)
-  small = nbody <= int(os.environ.get("MJW_KIN_WPB4_NBODY", "40"))
+  small = nbody <= int(os.environ.get("MJW_KIN_WPB4_NBODY", "36"))  # (myoarm 40: +0.7%)
   return 4 if d.qpos.device.is_cuda and d.qpos.device.arch >= 120 and small else solver_fused.blk_wpb(d.qpos.device)
 
 
