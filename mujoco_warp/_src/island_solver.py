@@ -1238,9 +1238,9 @@ def _create_context(
   elliptic = cone == types.ConeType.ELLIPTIC
   pool = (nworld, ntile_pool * _TILE, _TILE)
   return types.IslandContext(
-    tilebase=wp.empty((nworld, ntree), dtype=int),
-    ntile=wp.empty((nworld, ntree), dtype=int),
-    vbase=wp.empty((nworld, ntree), dtype=int),
+    tilebase=wp.zeros((nworld, ntree), dtype=int),
+    ntile=wp.zeros((nworld, ntree), dtype=int),
+    vbase=wp.zeros((nworld, ntree), dtype=int),
     row2dof=wp.empty((nworld, nrow), dtype=int),
     dof2row=wp.empty((nworld, nv), dtype=int),
     dof_poolrow=wp.empty((nworld, nv), dtype=int),
@@ -2341,6 +2341,30 @@ def _layout(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.Is
   )
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _any_listed(
+  ntree: int,
+  cn_cap: int,
+  ngroup_in: wp.array[int],
+  group_asleep_in: wp.array2d[bool],
+  group_dense_in: wp.array2d[wp.vec4i],
+  listed_out: wp.array[int],
+):
+  """Whether a world has a group _group_layout lists (awake, not island_cn.solve_direct's)."""
+  u = wp.tid()
+  w = u // ntree
+  g = u - w * ntree
+  if g >= ngroup_in[w] or group_asleep_in[w, g]:
+    return
+  dense = group_dense_in[w, g]
+  if not (cn_cap > 0 and dense[0] > 0 and dense[2] <= cn_cap):
+    listed_out[0] = 1
+
+
+_LSKIP = __import__("os").environ.get("MJW_ISL_LSKIP", "1") == "1"  # (the layout only where a group is listed)
+_LISTED = {}
+
+
 def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   """Solve every island with its own Newton iteration and scatter the results back."""
   # make_constraint found the islands and wrote the rows in island order
@@ -2349,17 +2373,36 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   wp.launch(_reset_counts, dim=d.nworld, outputs=[d.solver_niter, ctx.group_count])
   # islands are solved in groups (see island.MERGE_NV)
   g = island.group_buffers(m, d)
-  _layout(m, d, ctx, g)
   # the start point (as the world solver: the warmstart, without it qacc_smooth) and M qacc there
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
   direct = island_cn.direct_cap(m, d) > 0
   # (island_cn.solve_direct takes the dense groups: the rest only where a world lists a group)
   cond = direct and _COND and m.opt.graph_conditional
   listed = ctx.group_count[0:1]
-  if cond:
-    wp.capture_if(listed, on_true=lambda: support.mul_m(m, d, d.efc.Ma, qacc0))
+  if cond and _LSKIP:  # (the layout too: with no listed group, _dofs and solve_direct read none of it)
+    key = id(d.qacc)
+    if key not in _LISTED or _LISTED[key][0] is not d.qacc:
+      _LISTED[key] = (d.qacc, wp.zeros(1, dtype=int, device=d.qacc.device))
+    anyl = _LISTED[key][1]
+    anyl.zero_()
+    wp.launch(
+      _any_listed,
+      dim=d.nworld * m.ntree,
+      inputs=[m.ntree, island_cn.direct_cap(m, d), g.ngroup, g.group_asleep, g.group_dense],
+      outputs=[anyl],
+    )
+
+    def _listed():
+      _layout(m, d, ctx, g)
+      support.mul_m(m, d, d.efc.Ma, qacc0)
+
+    wp.capture_if(anyl, on_true=_listed)
   else:
-    support.mul_m(m, d, d.efc.Ma, qacc0)
+    _layout(m, d, ctx, g)
+    if cond:
+      wp.capture_if(listed, on_true=lambda: support.mul_m(m, d, d.efc.Ma, qacc0))
+    else:
+      support.mul_m(m, d, d.efc.Ma, qacc0)
   wp.launch(
     _dofs,
     dim=(d.nworld, m.nv),
