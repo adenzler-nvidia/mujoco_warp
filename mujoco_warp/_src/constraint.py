@@ -7725,16 +7725,10 @@ def _make_rows(
         ],
       )
 
+      nlim = 0 if island_cursor is None and getattr(d, "_kin_rows_done", 0) else m.jnt_limited_slide_hinge_adr.size
       wp.launch(
         _limit_slide_hinge(m.is_sparse, newton, is_discrete, enable_sleep, _LIM_JMAJOR),
-        dim=(
-          (m.jnt_limited_slide_hinge_adr.size, d.nworld)
-          if _LIM_JMAJOR
-          else (
-            d.nworld,
-            0 if island_cursor is None and getattr(d, "_kin_rows_done", 0) else m.jnt_limited_slide_hinge_adr.size,
-          )
-        ),
+        dim=(nlim, d.nworld) if _LIM_JMAJOR else (d.nworld, nlim),
         inputs=[
           m.nv,
           m.opt.timestep,
