@@ -71,6 +71,8 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define DSTG {DSTG}
+#define DSTG_CAP ((NTRI + 3) / 4 * 4 / 32)
 #define JHF {JHF}
 #define DJACI {DJACI}
 #define EUL {EUL}
@@ -754,6 +756,7 @@ def _group_newton(
       DALIGN=island.DENSE_ALIGN,
       WPB=wpb,
       INCH=int(_INCH),
+      DSTG=int(direct and djac and os.environ.get("MJW_ISL_CN_DSTG", "1") == "1"),
       FSHRINK=int(os.environ.get("MJW_ISL_CN_FSHRINK", "0") == "1"),
       FSEG=_isl_fseg(nv),
       FPAIR=int(
@@ -1730,26 +1733,73 @@ for (int u = gwarp; u < total; u += nwarp) {{
         }}
 #endif
       }}
+#if DSTG  // (the contacts' data through shared memory (sL, free until the factor): broadcast loads, not a shuffle each)
+      const bool stg = __popc(fmask) <= DSTG_CAP;
+      if (stg && first) {{
+        float* q = sL + 32 * __popc(fmask & ((1u << lane) - 1u));
+#pragma unroll
+        for (int i = 0; i < 9; i++) q[i] = fr[i];
+#pragma unroll
+        for (int i = 0; i < 3; i++) {{
+          q[9 + i] = o1[i];
+          q[12 + i] = o2[i];
+        }}
+#pragma unroll
+        for (int i = 0; i < 5; i++) q[15 + i] = mu[i];
+        q[20] = __int_as_float(condim);
+        q[21] = __int_as_float(b1);
+        q[22] = __int_as_float(b2);
+        q[23] = __int_as_float(id);
+        q[24] = rD;
+        q[25] = rki;
+        q[26] = rb;
+        q[27] = rpos;
+        q[28] = rincl;
+      }}
+      __syncwarp();
+      int slot = 0;
+#endif
       while (fmask) {{
         const int s = __ffs(fmask) - 1;
         fmask &= fmask - 1;
-        const int cdim = __shfl_sync(FULL, condim, s);
-        const int B1 = __shfl_sync(FULL, b1, s), B2 = __shfl_sync(FULL, b2, s);
-        float O1[3], O2[3], F[9], MU[5], DV[3], DW[3];
+        int cdim, B1, B2, cid;
+        float O1[3], O2[3], F[9], MU[5], DV[3], DW[3], RD, RKI, RB, RPOS, RINCL;
 #pragma unroll
         for (int i = 0; i < 3; i++) {{
           DV[i] = JQV ? __shfl_sync(FULL, dv[i], s) : 0.f;
           DW[i] = JQV ? __shfl_sync(FULL, dw[i], s) : 0.f;
         }}
+#if DSTG
+        if (stg) {{
+          const float4* q4 = reinterpret_cast<const float4*>(sL + 32 * slot++);
+          const float4 v0 = q4[0], v1 = q4[1], v2 = q4[2], v3 = q4[3], v4 = q4[4], v5 = q4[5], v6 = q4[6], v7 = q4[7];
+          F[0] = v0.x; F[1] = v0.y; F[2] = v0.z; F[3] = v0.w; F[4] = v1.x; F[5] = v1.y; F[6] = v1.z; F[7] = v1.w;
+          F[8] = v2.x; O1[0] = v2.y; O1[1] = v2.z; O1[2] = v2.w; O2[0] = v3.x; O2[1] = v3.y; O2[2] = v3.z;
+          MU[0] = v3.w; MU[1] = v4.x; MU[2] = v4.y; MU[3] = v4.z; MU[4] = v4.w;
+          cdim = __float_as_int(v5.x); B1 = __float_as_int(v5.y); B2 = __float_as_int(v5.z); cid = __float_as_int(v5.w);
+          RD = v6.x; RKI = v6.y; RB = v6.z; RPOS = v6.w; RINCL = v7.x;
+        }} else
+#endif
+        {{
+          cdim = __shfl_sync(FULL, condim, s);
+          B1 = __shfl_sync(FULL, b1, s);
+          B2 = __shfl_sync(FULL, b2, s);
 #pragma unroll
-        for (int i = 0; i < 3; i++) {{
-          O1[i] = __shfl_sync(FULL, o1[i], s);
-          O2[i] = __shfl_sync(FULL, o2[i], s);
+          for (int i = 0; i < 3; i++) {{
+            O1[i] = __shfl_sync(FULL, o1[i], s);
+            O2[i] = __shfl_sync(FULL, o2[i], s);
+          }}
+#pragma unroll
+          for (int i = 0; i < 9; i++) F[i] = __shfl_sync(FULL, fr[i], s);
+#pragma unroll
+          for (int i = 0; i < 5; i++) MU[i] = __shfl_sync(FULL, mu[i], s);
+          cid = __shfl_sync(FULL, id, s);
+          RD = __shfl_sync(FULL, rD, s);
+          RKI = __shfl_sync(FULL, rki, s);
+          RB = __shfl_sync(FULL, rb, s);
+          RPOS = __shfl_sync(FULL, rpos, s);
+          RINCL = __shfl_sync(FULL, rincl, s);
         }}
-#pragma unroll
-        for (int i = 0; i < 9; i++) F[i] = __shfl_sync(FULL, fr[i], s);
-#pragma unroll
-        for (int i = 0; i < 5; i++) MU[i] = __shfl_sync(FULL, mu[i], s);
         const bool a1 = sb0 <= B1 && B1 <= sb1, a2 = sb0 <= B2 && B2 <= sb1;
         float jp[3], jr[3];
         {{
@@ -1765,9 +1815,6 @@ for (int u = gwarp; u < total; u += nwarp) {{
           for (int i = 0; i < 3; i++) jr[i] = (a2 ? cd[i] : 0.f) - (a1 ? cd[i] : 0.f);
         }}
         const int efc0 = c0 + s;
-        const int cid = __shfl_sync(FULL, id, s);
-        const float RD = __shfl_sync(FULL, rD, s), RKI = __shfl_sync(FULL, rki, s), RB = __shfl_sync(FULL, rb, s);
-        const float RPOS = __shfl_sync(FULL, rpos, s), RINCL = __shfl_sync(FULL, rincl, s);
         const int nrow = ELLIPTIC ? cdim : (cdim == 1 ? 1 : 2 * (cdim - 1));
 #if FRM && !JQV && FRS && NMAXCONDIM <= 3 && !ELLIPTIC  // (FRM's frame sums, J qvel and J qacc, by one reduce-scatter)
         float g[3];
@@ -1932,6 +1979,9 @@ for (int u = gwarp; u < total; u += nwarp) {{
         }}
 #endif
       }}
+#if DSTG
+      __syncwarp();  // (the next chunk restages)
+#endif
       // rows of contacts rejected at njmax: zero
       unsigned zm = dj ? zmask : 0u;
       while (zm) {{
