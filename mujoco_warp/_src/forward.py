@@ -2126,7 +2126,8 @@ def euler(m: Model, d: Data):
       and m.qLD_block_total == d.qLD.shape[1]
     ):
       # (one warp per block, the damping added as M is gathered: no copy of M, no factor kept)
-      if _EULER_ADV and solver_fused.chol_blocks_advance_ok(m, d):  # (the blocks advance qvel and qpos too)
+      # (the blocks advance qvel and qpos too; history buffers take the state before the integration)
+      if _EULER_ADV and m.nhistory == 0 and not m.has_sensor_history and solver_fused.chol_blocks_advance_ok(m, d):
         solver_fused.chol_solve_blocks(m, d, d.M, qacc, d.efc.Ma, diag=damp_deriv, eadv=True)
         advance(m, d, qacc, state_done=True)
         return

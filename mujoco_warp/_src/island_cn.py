@@ -729,11 +729,11 @@ def _helpers() -> str:
   return solver_cn._SRC[a:b]
 
 
-@cache_kernel
 def _isl_fseg(nv: int) -> int:
   return int(os.environ.get("MJW_ISL_CN_FSEG", "0"))
 
 
+@cache_kernel
 def _group_newton(
   nv: int,
   rt: int,
