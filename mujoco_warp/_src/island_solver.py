@@ -2341,30 +2341,6 @@ def _layout(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.Is
   )
 
 
-@wp.kernel(module="unique", enable_backward=False)
-def _any_listed(
-  ntree: int,
-  cn_cap: int,
-  ngroup_in: wp.array[int],
-  group_asleep_in: wp.array2d[bool],
-  group_dense_in: wp.array2d[wp.vec4i],
-  listed_out: wp.array[int],
-):
-  """Whether a world has a group _group_layout lists (awake, not island_cn.solve_direct's)."""
-  u = wp.tid()
-  w = u // ntree
-  g = u - w * ntree
-  if g >= ngroup_in[w] or group_asleep_in[w, g]:
-    return
-  dense = group_dense_in[w, g]
-  if not (cn_cap > 0 and dense[0] > 0 and dense[2] <= cn_cap):
-    listed_out[0] = 1
-
-
-_LSKIP = __import__("os").environ.get("MJW_ISL_LSKIP", "1") == "1"  # (the layout only where a group is listed)
-_LISTED = {}
-
-
 def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   """Solve every island with its own Newton iteration and scatter the results back."""
   # make_constraint found the islands and wrote the rows in island order
@@ -2379,18 +2355,8 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   # (island_cn.solve_direct takes the dense groups: the rest only where a world lists a group)
   cond = direct and _COND and m.opt.graph_conditional
   listed = ctx.group_count[0:1]
-  if cond and _LSKIP:  # (the layout too: with no listed group, _dofs and solve_direct read none of it)
-    key = id(d.qacc)
-    if key not in _LISTED or _LISTED[key][0] is not d.qacc:
-      _LISTED[key] = (d.qacc, wp.zeros(1, dtype=int, device=d.qacc.device))
-    anyl = _LISTED[key][1]
-    anyl.zero_()
-    wp.launch(
-      _any_listed,
-      dim=d.nworld * m.ntree,
-      inputs=[m.ntree, island_cn.direct_cap(m, d), g.ngroup, g.group_asleep, g.group_dense],
-      outputs=[anyl],
-    )
+  anyl = island.listed_flag(d)  # (island_world: whether a world has a group the layout lists)
+  if cond and anyl is not None and d.island_order:  # (the layout too: else _dofs and solve_direct read none of it)
 
     def _listed():
       _layout(m, d, ctx, g)

@@ -8889,7 +8889,11 @@ def _make_constraint_rows(m: types.Model, d: types.Data, island_rows: bool, zero
     # islands from the active constraints' trees, then rows written in island order
     g = island.group_buffers(m, d)
     island_parent, tree_nrow, island_rowadr, island_cursor = g.island_parent, g.tree_nrow, g.island_rowadr, g.island_cursor
-    wp.launch(island.island_reset, dim=(d.nworld, m.ntree), outputs=[d.nisland, d.tree_island, island_parent, tree_nrow])
+    wp.launch(
+      island.island_reset,
+      dim=(d.nworld, m.ntree),
+      outputs=[d.nisland, d.tree_island, island_parent, tree_nrow, island.listed_flag(d)],
+    )
     rows = (island_rowadr, island_cursor, d.tree_island)
     _launch_island_discover(m, d, island_parent, tree_nrow)
     groups = island.island_layout(m, d, island_parent, tree_nrow, island_rowadr, island_cursor, efc_nnz)

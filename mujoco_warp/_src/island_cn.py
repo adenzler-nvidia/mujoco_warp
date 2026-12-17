@@ -1618,6 +1618,9 @@ auto wsum = [](float v) {{
 }};
 const int lane = threadIdx.x & 31;
 const int total = nworld * ntree;
+#if SKIPT  // (no group island_cn.solve_direct leaves: island_world's flag)
+if (listed.data && !AT1(int, listed, 0)) return;
+#endif
 for (int u = gwarp; u < total; u += nwarp) {{
   const int w = u / ntree, g = u - (u / ntree) * ntree;
   const int* gd = PTR2(int, group_dense, w, g);
@@ -2053,6 +2056,7 @@ def _contact_jac_group_k(elliptic: bool, nmaxcondim: int, rowsf: bool, leanr: bo
     group_nisland: wp.array2d[int],
     ngroup: wp.array[int],
     group_asleep: wp.array2d[bool],
+    listed: wp.array[int],
     efc_J: wp.array3d[float],
     efc_Jqvel: wp.array2d[float],
     opt_timestep: wp.array[float],
@@ -2104,6 +2108,7 @@ def _contact_jac_group_k(elliptic: bool, nmaxcondim: int, rowsf: bool, leanr: bo
     group_nisland: wp.array2d[int],
     ngroup: wp.array[int],
     group_asleep: wp.array2d[bool],
+    listed: wp.array[int],
     efc_J: wp.array3d[float],
     efc_Jqvel: wp.array2d[float],
     opt_timestep: wp.array[float],
@@ -2155,6 +2160,7 @@ def _contact_jac_group_k(elliptic: bool, nmaxcondim: int, rowsf: bool, leanr: bo
       group_nisland,
       ngroup,
       group_asleep,
+      listed,
       efc_J,
       efc_Jqvel,
       opt_timestep,
@@ -2232,6 +2238,7 @@ def contact_jac_group(m: types.Model, d: types.Data, g: types.IslandGroups, isla
       g.group_nisland,
       g.ngroup,
       g.group_asleep,
+      island.listed_flag(d),
     ],
     outputs=[
       d.efc.J,

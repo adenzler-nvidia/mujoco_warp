@@ -1903,9 +1903,13 @@ def island_reset(
   # Out:
   island_parent_out: wp.array2d[int],
   tree_nrow_out: wp.array2d[int],
+  listed_out: wp.array[int],
 ):
   """Union-find and row counts before the constraints discover the islands."""
   worldid, treeid = wp.tid()
+  if listed_out:
+    if worldid == 0 and treeid == 0:
+      listed_out[0] = 0
   island_parent_out[worldid, treeid] = treeid
   tree_island_out[worldid, treeid] = -1
   for c in range(ROW_CLASSES):
@@ -2034,6 +2038,7 @@ def _island_world(ntree: int, chunk: int, lean: bool = False):
     merge_nv: int,
     wide: int,
     free_groups: bool,
+    cn_cap: int,
     # Data out:
     nisland_out: wp.array[int],
     nidof_out: wp.array[int],
@@ -2078,6 +2083,7 @@ def _island_world(ntree: int, chunk: int, lean: bool = False):
     dof_densecol_out: wp.array2d[int],
     efc_group_out: wp.array2d[int],
     efc_nnz_out: wp.array[int],
+    listed_out: wp.array[int],
   ):
     """A world's islands, rows, DOFs and groups (free_groups: also of the trees outside islands)."""
     worldid, lane = wp.tid()
@@ -2337,6 +2343,10 @@ def _island_world(ntree: int, chunk: int, lean: bool = False):
         if i < ngroup and dsize[k] > 0 and dgrow[k] <= cap:
           block = wp.vec4i(group_nv_out[worldid, i], dbase[k], group_nefc_out[worldid, i], group_iefcadr_out[worldid, i])
         group_dense_out[worldid, i] = block
+        # (a group the island solver lists: awake, not island_cn.solve_direct's)
+        if listed_out and i < ngroup and not group_asleep_out[worldid, i]:
+          if not (cn_cap > 0 and block[0] > 0 and block[2] <= cn_cap):
+            listed_out[0] = 1
       dadr += wp.tile_sum(wp.tile_map(_granted, dsize, dgrow, wp.tile_full(K, cap, dtype=int)))[0]
       need += wp.tile_sum(dext)[0]
       tile_sync()
@@ -2458,6 +2468,7 @@ def island_layout(
       dense_width(m) if _DENSE else 0,
       # without qacc_smooth, the island solver solves the free trees
       smooth.skip_qacc_smooth(m, d),
+      _island_cn().direct_cap(m, d) if listed_flag(d) is not None else 0,
     ],
     outputs=[
       d.nisland,
@@ -2502,10 +2513,33 @@ def island_layout(
       buf.dof_densecol,
       buf.efc_group,
       efc_nnz,
+      listed_flag(d),
     ],
     block_dim=layout_block_dim(m),
   )
   return buf
+
+
+def _island_cn():
+  from mujoco_warp._src import island_cn  # noqa: PLC0415
+
+  return island_cn
+
+
+_LISTED = {}  # id(d.qacc) -> (d.qacc, flag)
+
+
+def listed_flag(d: types.Data):
+  """Whether any world has a group the island solver lists (island_world sets it; None off or on CPU)."""
+  if not (_LISTED_ON and d.qacc.device.is_cuda):
+    return None
+  e = _LISTED.get(id(d.qacc))
+  if e is None or e[0] is not d.qacc:
+    e = _LISTED[id(d.qacc)] = (d.qacc, wp.zeros(1, dtype=int, device=d.qacc.device))
+  return e[1]
+
+
+_LISTED_ON = __import__("os").environ.get("MJW_ISL_LSKIP", "1") == "1"
 
 
 def island_rows(m: types.Model) -> bool:
