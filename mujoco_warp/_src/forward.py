@@ -2094,6 +2094,17 @@ def euler(m: Model, d: Data):
       advance(m, d, qacc)
       return
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
+    eadv = (
+      _euler_adv(d)
+      and _euler_blk_ok(m, d)
+      and m.nhistory == 0
+      and not m.has_sensor_history
+      and solver_fused.chol_blocks_advance_ok(m, d)
+    )
+    if eadv and getattr(m, "_damp_static", False) and not enable_sleep:  # (the derivative is dof_damping)
+      solver_fused.chol_solve_blocks(m, d, d.M, qacc, d.efc.Ma, diag=m.dof_damping, eadv=True)
+      advance(m, d, qacc, state_done=True)
+      return
 
     # Compute damping derivative
     damp_deriv = wp.empty((d.nworld, m.nv), dtype=float)

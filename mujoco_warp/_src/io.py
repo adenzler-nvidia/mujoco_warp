@@ -2616,6 +2616,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     if p >= 0:
       first[i], depth[i] = first[p], depth[p] + 1
   menv = int((np.arange(mjm.nv) - first + 1).sum())
+  # Euler's damping derivative is dof_damping itself: no polynomial or actuator damping (forward.euler)
+  m._damp_static = not (
+    np.any(mjm.dof_dampingpoly) or np.any(mjm.actuator_damping) or np.any(getattr(mjm, "actuator_dampingpoly", 0))
+  )
   m._geom_rootid = wp.array(
     mjm.body_rootid[mjm.geom_bodyid].astype(np.int32) if mjm.ngeom else np.zeros(1, np.int32), dtype=int
   )

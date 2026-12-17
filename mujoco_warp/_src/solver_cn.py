@@ -4501,7 +4501,7 @@ const int* eid = &AT1(int, block_elemid, blk * NV * NV);
     const int e = lane + 32 * k;
     if (e >= NTRI) break;
     float v = gv[k];
-    if (diag_in.data && gi[k] == gj[k]) v += dt * AT(float, diag_in, w, start + gi[k]);
+    if (diag_in.data && gi[k] == gj[k]) v += dt * AT(float, diag_in, w % diag_in.shape[0], start + gi[k]);
     sL[e] = v;
   }}
 }}
@@ -4512,7 +4512,7 @@ for (int e = lane; e < NTRI; e += 32) {{
   while (TRI(i + 1, 0) <= e) i++;
   int j = e - TRI(i, 0), idx = eid[i * NV + j];
   float v = idx < nc ? AT(float, M_in, w, idx) : 0.f;
-  if (diag_in.data && i == j) v += dt * AT(float, diag_in, w, start + i);
+  if (diag_in.data && i == j) v += dt * AT(float, diag_in, w % diag_in.shape[0], start + i);
   sL[e] = v;
 }}
 #endif
