@@ -2769,7 +2769,8 @@ def _block_jnt(m: types.Model, tile):
 
 def chol_blocks_advance_ok(m: types.Model, d: types.Data) -> bool:
   """Whether the Euler block solves can advance qvel and qpos themselves (every block native, its joints contiguous)."""
-  return chol_blocks_native_all(m, d) and all(_block_jnt(m, t) is not None for t in m.M_tiles)
+  # (blocks past 32 DOFs: their solves' registers already spill, the advance's add to it: a 54-DOF tree +4%)
+  return chol_blocks_native_all(m, d) and all(t.size <= 32 and _block_jnt(m, t) is not None for t in m.M_tiles)
 
 
 def chol_solve_blocks(
