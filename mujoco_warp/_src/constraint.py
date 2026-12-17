@@ -8842,7 +8842,8 @@ def _island_nv(m: types.Model, d: types.Data) -> int:
     return int(_ISLAND_NV)
   # (every tree in island_cn's dense groups)
   if d.qacc.device.is_cuda and d.qacc.device.arch >= 89 and island_cn.supported(m, d) and getattr(m, "_max_tree_nv", 99) <= 32:
-    return 64
+    # (sm_120: from two trees, two_humanoids -21%, two generated humanoids -11%; L40S mixed: -6%, +6%)
+    return 32 if d.qacc.device.arch >= 120 else 64
   return 200
 
 

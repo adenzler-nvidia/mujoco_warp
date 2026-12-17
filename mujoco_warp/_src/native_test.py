@@ -402,6 +402,14 @@ class NativeTest(parameterized.TestCase):
     d = mjw.put_data(mjm, mjd, nworld=8, nconmax=96, njmax=128)
     rng = np.random.default_rng(0)
     d.qvel.assign(rng.normal(scale=0.3, size=(8, mjm.nv)).astype(np.float32))
+    # (the world solve: sm_120 takes the island solver past 32 dofs of small trees, constraint._island_nv)
+    from unittest import mock  # noqa: PLC0415
+
+    from mujoco_warp._src import constraint  # noqa: PLC0415
+
+    patcher = mock.patch.object(constraint, "_ISLAND_NV", "100000")
+    patcher.start()
+    self.addCleanup(patcher.stop)
     ell_nv = solver_ce._ELL_NV_MAX
     solver_ce._ELL_NV_MAX = 64  # (the native solve's elliptic path past 40 dofs too)
     if not solver_ce.preferred(m, d):
