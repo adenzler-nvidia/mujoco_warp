@@ -1435,7 +1435,7 @@ def _launch_kinematics_fused_one(m: Model, d: Data, with_com: bool, cls, first: 
     )
     d._kin_ftf = kin_fac[-1]
     skip64 = kin_cn.skip64_ok(m, d)  # (bit 64 only if this step's implicitfast reads none of its outputs)
-    kwpb = kin_cn.wpb_of(d, frc)
+    kwpb = kin_cn.wpb_of(d, frc, m.nbody)
     cvelw = vel and _cvel_wanted(m, d)
     kernel = kin_cn._kinematics_native(*kin_fac, (), sites, skip64, kwpb, tm, cvelw)
   d._kin_vel_done = vel

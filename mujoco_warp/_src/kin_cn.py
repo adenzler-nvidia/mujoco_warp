@@ -1668,7 +1668,7 @@ _WPB_ENV = os.environ.get("MJW_KIN_WPB")
 _MINB = int(os.environ.get("MJW_KIN_MINB", "0"))  # experiment: __launch_bounds__ resident warps per SM
 
 
-def wpb_of(d, frc: bool) -> int:
+def wpb_of(d, frc: bool, nbody: int = 0) -> int:
   """Worlds per block (solver_fused.blk_wpb); one with two warps per world or persistent warps."""
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
@@ -1676,8 +1676,9 @@ def wpb_of(d, frc: bool) -> int:
     return 1
   if _WPB_ENV is not None:
     return int(_WPB_ENV)
-  # (sm_120: 4 worlds per block, past its 24 resident blocks: humanoid -1.5%, apollo -2.8%)
-  return 4 if d.qpos.device.is_cuda and d.qpos.device.arch >= 120 else solver_fused.blk_wpb(d.qpos.device)
+  # (sm_120: 4 worlds per block, past its 24 resident blocks: humanoid -1.5%, apollo -2.8%; s1's 64 bodies +3.4%)
+  small = nbody <= int(os.environ.get("MJW_KIN_WPB4_NBODY", "40"))
+  return 4 if d.qpos.device.is_cuda and d.qpos.device.arch >= 120 and small else solver_fused.blk_wpb(d.qpos.device)
 
 
 def kw2_on(d, frc: bool) -> bool:
