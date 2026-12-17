@@ -106,11 +106,11 @@ __shared__ __align__(16) float sva[WPB][NV];
 __shared__ __align__(16) float sJa[WPB][2 * NV];
 #define JS (NV + 1)
 #if DJACI
-__shared__ float sRja[WPB][32 * RT], sRda[WPB][32 * RT];
-__shared__ unsigned char sRfa[WPB][32 * RT];
+__shared__ float sRja[WPB][32 * RT];
+__shared__ unsigned sRma[WPB][RT];
 float* const sRj = sRja[threadIdx.x >> 5];
-float* const sRd = sRda[threadIdx.x >> 5];
-unsigned char* const sRf = sRfa[threadIdx.x >> 5];
+unsigned* const sRm = sRma[threadIdx.x >> 5];  // (bit r % 32 of word r / 32: row r's J qacc - aref in sRj)
+#define RFLAG(r) ((sRm[(r) >> 5] >> ((r) & 31)) & 1u)
 #endif
 #if JSH
 __shared__ float sJca[WPB][JC * JS];
@@ -206,17 +206,16 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     st[t] = S_SAT;
   }}
   // the lane's rows' J v, v on the lanes (through shared memory: broadcast vector loads)
-  const unsigned char* rskip = nullptr;  // (rows whose J v is not wanted: chunks of them skipped)
+  const unsigned* rskip = nullptr;  // (bits of the rows whose J v is not wanted: chunks of them skipped)
   auto rows_dot = [&](float v, float* out) {{
     if (JR8) {{  // (coalesced: 8 rows at a time, lane c's entries; their sums by a reduce-scatter onto 4 lanes each)
 #pragma unroll
       for (int t = 0; t < RT; t++) out[t] = 0.f;
       for (int r0 = 0; r0 < nrow; r0 += 8) {{  // (uniform)
         if (rskip) {{
-          bool all = true;
-#pragma unroll
-          for (int j = 0; j < 8; j++) all = all && (r0 + j >= nrow || rskip[r0 + j]);
-          if (all) continue;  // (uniform: shared memory)
+          const unsigned bits = (rskip[r0 >> 5] >> (r0 & 31)) & 255u;
+          const unsigned need = nrow - r0 >= 8 ? 255u : (1u << (nrow - r0)) - 1u;
+          if ((bits & need) == need) continue;  // (uniform: shared memory)
         }}
         float p[8];
 #pragma unroll
@@ -277,7 +276,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 #pragma unroll
         for (int t = 0; t < RT; t++) {{
           const int r = lane + 32 * t;
-          if (r < nrow && !(rskip && rskip[r])) out[t] += JV(r, c) * vc;
+          if (r < nrow && !(rskip && ((rskip[r >> 5] >> (r & 31)) & 1u))) out[t] += JV(r, c) * vc;
         }}
       }}
       return;
@@ -307,9 +306,9 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     const int r = lane + 32 * t;
     if (r < nrow) {{
 #if DJACI
-      if (sRf[r]) {{  // (a contact row of this warp's: its J qacc - aref, D)
+      if (RFLAG(r)) {{  // (a contact row of this warp's: its J qacc - aref in sRj)
         kr[t] = 2;
-        rD[t] = sRd[r];
+        rD[t] = AT(float, efc_D, w, row0 + r);
         continue;
       }}
 #endif
@@ -322,7 +321,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   {{
     float jv[RT];
 #if DJACI
-    rskip = sRf;
+    rskip = sRm;
 #endif
     rows_dot(qacc, jv);
     rskip = nullptr;
@@ -330,7 +329,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     for (int t = 0; t < RT; t++) {{
       const int r = lane + 32 * t;
 #if DJACI
-      if (r < nrow && sRf[r]) {{
+      if (r < nrow && RFLAG(r)) {{
         jar[t] = sRj[r];
         continue;
       }}
@@ -1571,7 +1570,8 @@ for (int u = gwarp; u < total; u += nwarp) {{
   float cd[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}}, qv = 0.f, qa = 0.f;
   int sb0 = 1 << 30, sb1 = -1;
 #if DJACI  // (the rows' J qacc - aref and D here, for the solve's first pass: sRf marks them)
-  for (int r = lane; r < 32 * RT; r += 32) sRf[r] = 0;
+  if (lane < RT) sRm[lane] = 0u;
+  __syncwarp();
 #endif
   if (dof >= 0) {{
     const float* c = PTR2(float, cdof, w, dof);
@@ -1855,8 +1855,7 @@ for (int u = gwarp; u < total; u += nwarp) {{
 #if DJACI && FRM && !JQV
           if (dj && efcid - rowadr < 32 * RT) {{
             sRj[efcid - rowadr] = myja + RKI * RPOS + RB * myjq;
-            sRd[efcid - rowadr] = RD;
-            sRf[efcid - rowadr] = 1;
+            atomicOr(&sRm[(efcid - rowadr) >> 5], 1u << ((efcid - rowadr) & 31));
           }}
 #endif
           AT(int, efc_type, w, efcid) = cdim == 1 ? T_FL : T_PYR;
