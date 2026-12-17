@@ -8840,6 +8840,7 @@ def _island_nv(m: types.Model, d: types.Data) -> int:
 
 
 _FUSED_ENV = __import__("os").environ.get("MJW_FUSED") == "1"
+_ROWS_SIDE = __import__("os").environ.get("MJW_ROWS_SIDE", "1") == "1"  # (island order: contact rows beside the others)
 
 
 def make_constraint(m: types.Model, d: types.Data):
@@ -8896,7 +8897,7 @@ def _make_constraint_rows(m: types.Model, d: types.Data, island_rows: bool, zero
     dense = (groups.dof_densecol,)
     # an island's rows of each class take places from its cursor: any launch order; contact rows
     # beside the others (a second stream while capturing)
-    discover_stream = None if m.opt.disableflags & types.DisableBit.CONTACT else side_stream(d.qacc.device)
+    discover_stream = None if (m.opt.disableflags & types.DisableBit.CONTACT) or not _ROWS_SIDE else side_stream(d.qacc.device)
     with wp.ScopedStream(discover_stream):
       _make_rows(m, d, efc_nnz, *rows, *dense, contacts=True)
     _make_rows(m, d, efc_nnz, *rows, *dense, contacts=False)
