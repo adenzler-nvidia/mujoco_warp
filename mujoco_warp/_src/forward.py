@@ -2127,7 +2127,7 @@ def euler(m: Model, d: Data):
     ):
       # (one warp per block, the damping added as M is gathered: no copy of M, no factor kept)
       # (the blocks advance qvel and qpos too; history buffers take the state before the integration)
-      if _EULER_ADV and m.nhistory == 0 and not m.has_sensor_history and solver_fused.chol_blocks_advance_ok(m, d):
+      if _euler_adv(d) and m.nhistory == 0 and not m.has_sensor_history and solver_fused.chol_blocks_advance_ok(m, d):
         solver_fused.chol_solve_blocks(m, d, d.M, qacc, d.efc.Ma, diag=damp_deriv, eadv=True)
         advance(m, d, qacc, state_done=True)
         return
@@ -3436,7 +3436,14 @@ def _implicitfast_fused_launch(m: Model, d: Data):
 # experiment: the implicitfast solve with the warp-per-block Cholesky of the fused solver
 _WARP_CHOL = __import__("os").environ.get("MJW_WARP_CHOL") == "1"
 _EULER_BLK = __import__("os").environ.get("MJW_EULER_BLK", "1") == "1"  # (euler's damping solve on the blocks)
-_EULER_ADV = __import__("os").environ.get("MJW_EULER_ADV", "1") == "1"  # (the block solves advance the state)
+_EULER_ADV = __import__("os").environ.get("MJW_EULER_ADV")  # (the block solves advance the state)
+
+
+def _euler_adv(d: Data) -> bool:
+  """sm_100+: multi-humanoids -1..-1.5%; L40S +0.2..2.6% (its block solves hold more registers)."""
+  return d.qpos.device.is_cuda and d.qpos.device.arch >= 100 if _EULER_ADV is None else _EULER_ADV == "1"
+
+
 _EULER_PRE = __import__("os").environ.get("MJW_EULER_PRE", "1") == "1"  # (island_cn solves its trees' share)
 
 

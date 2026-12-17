@@ -766,7 +766,7 @@ def _group_newton(
         and nv % _isl_fseg(nv) == 0
       ),
       JHF=int(os.environ.get("MJW_ISL_CN_JHF", "0") == "1"),  # (humanoids +1.8%: registers; h8c -2%)
-      DJACI=int(direct and djac and _DJACI and _FRM and rowsf),
+      DJACI=int(direct and djac and (arch >= 100 if _DJACI_ENV is None else _DJACI_ENV == "1") and _FRM and rowsf),
       EUL=int(eul and direct),
       PF8=int(os.environ.get("MJW_ISL_CN_PF8", "1") == "1"),
       JR8=int(os.environ.get("MJW_ISL_CN_JR8", "1" if arch >= 100 else "0") == "1"),  # (sm_120 -2..-4%, L40S +2%)
@@ -1276,7 +1276,9 @@ _EUL = (
   os.environ.get("MJW_ISL_CN_EUL", "0") == "1"
 )  # (forward.euler's damping solve here: +0.5..1%, the solve's warps are scarce)
 _FRM = os.environ.get("MJW_ISL_CN_FRM", "1") == "1"  # (contact rows from the frame rows, computed once)
-_DJACI = os.environ.get("MJW_ISL_CN_DJACI", "1") == "1"  # (DJAC rows' J qacc - aref and D for the first pass)
+_DJACI_ENV = os.environ.get(
+  "MJW_ISL_CN_DJACI"
+)  # (sm_100+: -0.5..-1.1%; L40S +1.7%)  # (DJAC rows' J qacc - aref and D for the first pass)
 _FRS = os.environ.get("MJW_ISL_CN_FRS", "1") == "1"  # (FRM's frame sums by one reduce-scatter)
 _DJAC = os.environ.get("MJW_ISL_CN_DJAC", "1") == "1"  # (solve_direct computes its contact rows)
 _DIRECT_ON = os.environ.get("MJW_ISL_CN_DIRECT", "1") == "1"  # (solve_direct: groups beside island_solver's)
