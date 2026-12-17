@@ -2745,8 +2745,42 @@ def _tile_elemid(m: types.Model, tile) -> wp.array:
   return tile.elemid if tile.elemid.size > 0 else tile._elemid_scalar
 
 
+_BLK_JNT = {}  # id(tile.adr) -> (tile.adr, per block its first joint and joint count; None: joints not contiguous)
+
+
+def _block_jnt(m: types.Model, tile):
+  e = _BLK_JNT.get(id(tile.adr))
+  if e is None or e[0] is not tile.adr:
+    import numpy as np  # noqa: PLC0415
+
+    jda = m.jnt_dofadr.numpy()
+    out, ok = [], True
+    for start in tile.adr.numpy():
+      js = np.nonzero((jda >= start) & (jda < start + tile.size))[0]
+      if js.size and (js[-1] - js[0] + 1 != js.size):
+        ok = False
+      out += [int(js[0]) if js.size else 0, int(js.size)]
+    e = _BLK_JNT[id(tile.adr)] = (
+      tile.adr,
+      wp.array(np.array(out, np.int32), dtype=int, device=tile.adr.device) if ok else None,
+    )
+  return e[1]
+
+
+def chol_blocks_advance_ok(m: types.Model, d: types.Data) -> bool:
+  """Whether the Euler block solves can advance qvel and qpos themselves (every block native, its joints contiguous)."""
+  return chol_blocks_native_all(m, d) and all(_block_jnt(m, t) is not None for t in m.M_tiles)
+
+
 def chol_solve_blocks(
-  m: types.Model, d: types.Data, M: wp.array2d[float], x: wp.array2d[float], y: wp.array2d[float], diag=None, skip=None
+  m: types.Model,
+  d: types.Data,
+  M: wp.array2d[float],
+  x: wp.array2d[float],
+  y: wp.array2d[float],
+  diag=None,
+  skip=None,
+  eadv: bool = False,
 ):
   """Solves (M + timestep diag) x = y on the dense gathered blocks of M (factor_solve_i without the factor)."""
   for tile in m.M_tiles:
@@ -2763,12 +2797,21 @@ def chol_solve_blocks(
       from mujoco_warp._src import solver_cn  # noqa: PLC0415
 
       wpb = blk_wpb(d.qacc.device)
-      kernel = solver_cn.chol_block_native(tile.size, wpb, d.qacc.device.arch)
+      kernel = solver_cn.chol_block_native(tile.size, wpb, d.qacc.device.arch, eadv)
       wp.launch_tiled(
         kernel,
         dim=((d.nworld + wpb - 1) // wpb, tile.adr.size),
         inputs=[m.opt.timestep, M, _tile_elemid(m, tile), tile.adr, y, diag],
-        outputs=[x, skip],
+        outputs=[
+          x,
+          skip,
+          m.jnt_type if eadv else None,
+          m.jnt_qposadr if eadv else None,
+          m.jnt_dofadr if eadv else None,
+          _block_jnt(m, tile) if eadv else None,
+          d.qvel if eadv else None,
+          d.qpos if eadv else None,
+        ],
         block_dim=32 * wpb,
       )
       continue

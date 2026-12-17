@@ -4437,6 +4437,9 @@ def _implicitfast_native(
 
 _BLK_SRC = r"""
 #define GPF {GPF}
+#define EADV {EADV}
+#define J_FREE {J_FREE}
+#define J_BALL {J_BALL}
 #define NV {NV}
 #define WPB {WPB}
 #define NTRI {NTRI}
@@ -4519,13 +4522,56 @@ float id0 = 1.f, id1 = 1.f, x0, x1;
 {{
 {FACTOR}
 }}
+#if EADV  // (forward.euler's advance on the block: qvel += h x, then its joints' positions with the new velocities)
+if (lane < NH) sy[lane] = x0;
+if (lane < NT) sy[NH + lane] = x1;
+__syncwarp();
+for (int i = lane; i < NV; i += 32) {{
+  const float v = AT(float, qvel_io, w, start + i) + dt * sy[i];
+  AT(float, qvel_io, w, start + i) = v;
+  sy[i] = v;
+}}
+__syncwarp();
+{{
+  float* qp = &AT(float, qpos_io, w, 0);
+  auto quat_integrate = [&](float* q, const float* v) {{
+    float n = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    float ax[3] = {{0.f, 0.f, 0.f}};
+    if (n > 0.f) {{ ax[0] = v[0] / n; ax[1] = v[1] / n; ax[2] = v[2] / n; }}
+    float ang = dt * n, s = sinf(0.5f * ang), c = cosf(0.5f * ang);
+    float r[4] = {{c, ax[0] * s, ax[1] * s, ax[2] * s}};
+    float qn = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    float u[4] = {{q[0], q[1], q[2], q[3]}};
+    if (qn > 0.f) {{ u[0] /= qn; u[1] /= qn; u[2] /= qn; u[3] /= qn; }}
+    float o[4] = {{u[0] * r[0] - u[1] * r[1] - u[2] * r[2] - u[3] * r[3], u[0] * r[1] + u[1] * r[0] + u[2] * r[3] - u[3] * r[2],
+                  u[0] * r[2] - u[1] * r[3] + u[2] * r[0] + u[3] * r[1], u[0] * r[3] + u[1] * r[2] - u[2] * r[1] + u[3] * r[0]}};
+    float on = sqrtf(o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + o[3] * o[3]);
+    if (on > 0.f) {{ o[0] /= on; o[1] /= on; o[2] /= on; o[3] /= on; }}
+    q[0] = o[0]; q[1] = o[1]; q[2] = o[2]; q[3] = o[3];
+  }};
+  const int j0 = AT1(int, block_jnt, 2 * blk), nj = AT1(int, block_jnt, 2 * blk + 1);
+  for (int jj = lane; jj < nj; jj += 32) {{
+    const int jn = j0 + jj;
+    const int t = AT1(int, jnt_type, jn), qa = AT1(int, jnt_qposadr, jn), da = AT1(int, jnt_dofadr, jn) - start;
+    if (t == J_FREE) {{
+      for (int k = 0; k < 3; k++) qp[qa + k] += dt * sy[da + k];
+      quat_integrate(qp + qa + 3, sy + da + 3);
+    }} else if (t == J_BALL) {{
+      quat_integrate(qp + qa, sy + da);
+    }} else {{
+      qp[qa] += dt * sy[da];
+    }}
+  }}
+}}
+#else
 if (lane < NH) AT(float, x_out, w, start + lane) = x0;
 if (lane < NT) AT(float, x_out, w, start + NH + lane) = x1;
+#endif
 """
 
 
 @cache_kernel
-def chol_block_native(n: int, wpb: int = 1, arch: int = 0):
+def chol_block_native(n: int, wpb: int = 1, arch: int = 0, eadv: bool = False):
   """Solves (M + timestep diag) x = y on dense blocks of size n <= 64, a warp each.
 
   _solve_cn's factor: the tail past 32 rows a row per lane, not replicated as in solver_fused._warp_chol.
@@ -4548,6 +4594,9 @@ def chol_block_native(n: int, wpb: int = 1, arch: int = 0):
     FSHFL=int(os.environ.get("MJW_BLK_FSHFL", "0")),
     WPB=wpb,
     GPF=int(os.environ.get("MJW_BLK_GPF", "1" if arch >= 100 else "0") == "1"),  # (sm_120: s3 -5%, G1s -3%; L40S +1-4%)
+    EADV=int(eadv),
+    J_FREE=int(types.JointType.FREE),
+    J_BALL=int(types.JointType.BALL),
     FACTOR=_factor_src().replace("{{", "{").replace("}}", "}"),
   )
 
@@ -4563,6 +4612,12 @@ def chol_block_native(n: int, wpb: int = 1, arch: int = 0):
     diag_in: wp.array2d[float],
     x_out: wp.array2d[float],
     skip_io: wp.array2d[int],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    block_jnt: wp.array[int],
+    qvel_io: wp.array2d[float],
+    qpos_io: wp.array2d[float],
   ): ...
 
   @wp.kernel(
@@ -4580,11 +4635,34 @@ def chol_block_native(n: int, wpb: int = 1, arch: int = 0):
     diag_in: wp.array2d[float],
     x_out: wp.array2d[float],
     skip_io: wp.array2d[int],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    block_jnt: wp.array[int],
+    qvel_io: wp.array2d[float],
+    qpos_io: wp.array2d[float],
   ):
     wb, blk, lane = wp.tid()
     w = wb * wp.static(wpb) + lane // 32
     if w >= y_in.shape[0]:
       return
-    block_solve(w, blk, opt_timestep, M_in, block_elemid, block_dof, y_in, diag_in, x_out, skip_io)
+    block_solve(
+      w,
+      blk,
+      opt_timestep,
+      M_in,
+      block_elemid,
+      block_dof,
+      y_in,
+      diag_in,
+      x_out,
+      skip_io,
+      jnt_type,
+      jnt_qposadr,
+      jnt_dofadr,
+      block_jnt,
+      qvel_io,
+      qpos_io,
+    )
 
   return kernel

@@ -2126,6 +2126,10 @@ def euler(m: Model, d: Data):
       and m.qLD_block_total == d.qLD.shape[1]
     ):
       # (one warp per block, the damping added as M is gathered: no copy of M, no factor kept)
+      if _EULER_ADV and solver_fused.chol_blocks_advance_ok(m, d):  # (the blocks advance qvel and qpos too)
+        solver_fused.chol_solve_blocks(m, d, d.M, qacc, d.efc.Ma, diag=damp_deriv, eadv=True)
+        advance(m, d, qacc, state_done=True)
+        return
       solver_fused.chol_solve_blocks(m, d, d.M, qacc, d.efc.Ma, diag=damp_deriv)
       advance(m, d, qacc)
       return
@@ -3431,6 +3435,7 @@ def _implicitfast_fused_launch(m: Model, d: Data):
 # experiment: the implicitfast solve with the warp-per-block Cholesky of the fused solver
 _WARP_CHOL = __import__("os").environ.get("MJW_WARP_CHOL") == "1"
 _EULER_BLK = __import__("os").environ.get("MJW_EULER_BLK", "1") == "1"  # (euler's damping solve on the blocks)
+_EULER_ADV = __import__("os").environ.get("MJW_EULER_ADV", "1") == "1"  # (the block solves advance the state)
 _EULER_PRE = __import__("os").environ.get("MJW_EULER_PRE", "1") == "1"  # (island_cn solves its trees' share)
 
 
