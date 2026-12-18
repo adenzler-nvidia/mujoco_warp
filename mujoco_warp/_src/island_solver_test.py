@@ -400,7 +400,7 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(niter[0], niter[1])
 
   def test_single_entry_rows(self):
-    """Limit and DOF friction rows as a column and a sign in island_cn's groups (SER): the dense rows' solve."""
+    """Limit and DOF friction rows as a column and a sign (island_cn SER): the dense rows' solve."""
     from mujoco_warp._src import smooth  # noqa: PLC0415
 
     def tree(k):
