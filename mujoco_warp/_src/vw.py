@@ -140,16 +140,33 @@ def eligible(mjm: mujoco.MjModel) -> bool:
     return False
   if not np.array_equal(mjm.body_treeid[1:], np.repeat(np.arange(nt), nbt)):
     return False
-  # (identical structure: the trees' tables equal tree 0's with offsets)
-  t0 = slice(0, nvt)
-  for t in range(1, nt):
-    s = slice(t * nvt, (t + 1) * nvt)
-    if not (
-      np.array_equal(mjm.dof_parentid[s] - np.where(mjm.dof_parentid[s] >= 0, t * nvt, 0), mjm.dof_parentid[t0])
-      and np.allclose(mjm.dof_armature[s], mjm.dof_armature[t0])
-      and np.allclose(mjm.dof_damping[s], mjm.dof_damping[t0])
-    ):
-      return False
+  # (identical trees: every table the rows and the solve read equals tree 0's, indices shifted by the tree's offsets)
+  ngw0 = int(np.sum(mjm.geom_bodyid == 0))
+  ngt = (mjm.ngeom - ngw0) // nt if (mjm.ngeom - ngw0) % nt == 0 else 0
+  njt = mjm.njnt // nt if mjm.njnt % nt == 0 else 0
+  if not ngt or not njt:
+    return False
+  per = {
+    "dof": (nvt, "dof_parentid dof_jntid dof_bodyid dof_armature dof_damping dof_frictionloss dof_solref dof_solimp "
+           "dof_invweight0"),
+    "jnt": (njt, "jnt_type jnt_qposadr jnt_dofadr jnt_bodyid jnt_limited jnt_range jnt_margin jnt_solref jnt_solimp"),
+    "body": (nbt, "body_parentid body_jntnum body_dofnum body_geomnum body_mass body_inertia body_invweight0"),
+    "geom": (ngt, "geom_type geom_size geom_bodyid geom_friction geom_condim geom_solref geom_solimp geom_margin "
+             "geom_gap geom_priority geom_contype geom_conaffinity"),
+  }
+  base = {"dof": 0, "jnt": 0, "body": 1, "geom": ngw0}
+  shift = {"dof_parentid": nvt, "dof_jntid": njt, "dof_bodyid": nbt, "jnt_qposadr": mjm.nq // nt, "jnt_dofadr": nvt,
+           "jnt_bodyid": nbt, "body_parentid": nbt, "geom_bodyid": nbt}
+  for kind, (n, names) in per.items():
+    for name in names.split():
+      a = getattr(mjm, name)
+      a0 = a[base[kind] : base[kind] + n]
+      for t in range(1, nt):
+        at = a[base[kind] + t * n : base[kind] + (t + 1) * n]
+        if name in shift:
+          at = np.where(at > 0 if name == "body_parentid" else at >= 0, at - t * shift[name], at)
+        if not np.allclose(at, a0, rtol=1e-6, atol=1e-9):
+          return False
   ngw = int(np.sum(mjm.geom_bodyid == 0))
   if (mjm.ngeom - ngw) % nt or np.any(np.nonzero(mjm.geom_bodyid == 0)[0] >= ngw):
     return False
