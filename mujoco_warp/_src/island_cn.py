@@ -1235,7 +1235,7 @@ def direct_cap(m: types.Model, d: types.Data) -> int:
   return 32 * _RT if (_DIRECT_ON and supported(m, d)) else 0
 
 
-_SER = os.environ.get("MJW_ISL_CN_SER", "1") == "1"
+_SER = os.environ.get("MJW_ISL_CN_SER", "0") == "1"  # (+6..8%: the code paths in every row loop cost more than the dense rows)
 _JHF = os.environ.get("MJW_ISL_CN_JHF", "0") == "1"
 _PF8 = os.environ.get("MJW_ISL_CN_PF8", "1") == "1"
 _HSJ = os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"
