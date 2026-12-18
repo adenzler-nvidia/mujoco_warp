@@ -8602,7 +8602,7 @@ def _island_discover_contacts(cone_type: types.ConeType, flg_adhesion: bool, flg
 
 
 @cache_kernel
-def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
+def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool, bskip: bool = False):
   """Islands from a world's active non-contact constraints, a block per world, without their rows.
 
   As mj_island reads the constraints: each active source's trees are merged and its rows counted
@@ -8750,7 +8750,7 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
           )
       elif active and kind == 4:
         active = dof_frictionloss[worldid % dof_frictionloss.shape[0], i] > 0.0
-        if wp.static(enable_sleep):
+        if wp.static(enable_sleep or bskip):
           active = active and body_awake_in[worldid, dof_bodyid[i]] != SleepState.ASLEEP
         tree0 = dof_treeid[i]
         rowclass = ROW_OTHER
@@ -8775,7 +8775,7 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
         rowclass = ROW_OTHER
       elif active and kind == 6:
         jntid = jnt_limited_slide_hinge_adr[i]
-        if wp.static(enable_sleep):
+        if wp.static(enable_sleep or bskip):
           active = body_awake_in[worldid, jnt_bodyid[jntid]] != SleepState.ASLEEP
         qpos = qpos_in[worldid, jnt_qposadr[jntid]]
         jntrange = jnt_range[worldid % jnt_range.shape[0], jntid]
@@ -8785,7 +8785,7 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
         rowclass = ROW_OTHER
       elif active and kind == 7:
         jntid = jnt_limited_ball_adr[i]
-        if wp.static(enable_sleep):
+        if wp.static(enable_sleep or bskip):
           active = body_awake_in[worldid, jnt_bodyid[jntid]] != SleepState.ASLEEP
         qposadr = jnt_qposadr[jntid]
         quat = wp.quat(
@@ -8900,7 +8900,9 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
       )
   if sum(int(x) for x in sources):
     wp.launch_tiled(
-      _island_discover_sources(m.ntree, island.SCAN_CHUNK, bool(m.opt.enableflags & EnableBit.SLEEP)),
+      _island_discover_sources(
+        m.ntree, island.SCAN_CHUNK, bool(m.opt.enableflags & EnableBit.SLEEP), getattr(d, "_row_skip_awake", None) is not None
+      ),
       dim=d.nworld,
       inputs=[
         m.body_treeid,
@@ -8933,7 +8935,7 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
         d.eq_active,
         d.ten_length,
         d.tree_awake if m.opt.enableflags & types.EnableBit.SLEEP else None,
-        d.body_awake,
+        d.body_awake if getattr(d, "_row_skip_awake", None) is None else d._row_skip_awake,
         sources,
       ],
       outputs=outputs,

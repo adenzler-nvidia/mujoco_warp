@@ -541,8 +541,10 @@ def _solve_lanes(m, d, V, d_v, ln, in_fwd, mc0, solve0, a, k):
     pre = forward._EULER_PRE
     forward._EULER_PRE = False  # (forward.euler's damping solve over the merged qacc)
     typ = d.contact.type
-    d.contact.type = ln.type_i  # (the contacts of uncoupled trees are not constraints here)
-    d._row_skip_awake = ln.awake  # (nor their friction and limit rows)
+    if __import__("os").environ.get("MJW_VW_DBG_ALLTYPE") != "1":
+      d.contact.type = ln.type_i  # (the contacts of uncoupled trees are not constraints here)
+    if __import__("os").environ.get("MJW_VW_DBG_NOSKIP") != "1":
+      d._row_skip_awake = ln.awake  # (nor their friction and limit rows)
     try:
       mc0(m, d)
       solve0(m, d, *a, **k)
@@ -554,6 +556,8 @@ def _solve_lanes(m, d, V, d_v, ln, in_fwd, mc0, solve0, a, k):
   wp.launch(_skip_awake, dim=(d.nworld, m.nbody), inputs=[V.ntree, V.nbt, ln.coupled], outputs=[ln.awake])
   if not _FALLBACK:
     pass
+  elif __import__("os").environ.get("MJW_VW_NOCOND") == "1":  # (debug: the island lane every step)
+    _restoring((d,), island_lane)
   elif not d.qacc.device.is_capturing:
     _restoring((d,), lambda: wp.capture_if(ln.any, on_true=island_lane))
   else:  # (no allocations in a conditional body: the lane's, made by an eager run, served from a cache)

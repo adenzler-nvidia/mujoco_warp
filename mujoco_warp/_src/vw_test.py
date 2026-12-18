@@ -69,6 +69,8 @@ class VWTest(parameterized.TestCase):
     self.assertTrue(vw.eligible(mjm))
     mjd = mujoco.MjData(mjm)
     mjd.qvel[:] = np.random.default_rng(0).normal(0.0, 0.5, mjm.nv)
+    for j in np.nonzero(mjm.jnt_limited)[0]:  # (at their limits: limit rows in every tree)
+      mjd.qpos[mjm.jnt_qposadr[j]] = mjm.jnt_range[j, 1] + 0.1
     m = mjw.put_model(mjm)
     d = mjw.put_data(mjm, mjd, nworld=4, nconmax=64, njmax=96)
     for _ in range(5):
@@ -82,8 +84,9 @@ class VWTest(parameterized.TestCase):
       mjw.forward(m, d)
     _, d_v, lanes = vw._get(m, d)
     np.testing.assert_array_equal(lanes.coupled.numpy().reshape(4, 3)[0], coupled)
-    if any(coupled) and not all(coupled):  # (the island lane: the coupled trees' rows only)
+    if any(coupled) and not all(coupled):  # (the island lane: the coupled trees' rows only, no island for others)
       self.assertTrue(np.all(d.nefc.numpy() < nefc))
+      self.assertTrue(np.all(d.tree_island.numpy()[:, np.array(coupled) == 0] == -1))
     if not any(coupled):  # (limit and contact rows in every virtual world)
       self.assertGreater(d_v.nl.numpy().sum(), 0)
       self.assertTrue(np.all(d_v.nefc.numpy() > d_v.nl.numpy()))
