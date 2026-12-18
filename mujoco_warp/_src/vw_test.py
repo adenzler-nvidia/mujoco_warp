@@ -53,7 +53,7 @@ class VWTest(parameterized.TestCase):
   def setUp(self):
     super().setUp()
     vw.install()
-    # (collision after the kinematics: the tree-mode kinematics, writing the virtual worlds' limit rows)
+    # (collision after the kinematics: the tree-mode kinematics, writing the limit rows)
     self.enter_context(mock.patch.object(smooth, "_SPLIT_COL", 0))
 
   def tearDown(self):

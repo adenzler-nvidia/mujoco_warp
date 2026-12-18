@@ -13,9 +13,10 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Experiment: virtual worlds (VW), the constraint and solve phase of identical, uncoupled trees per tree.
+"""Experiment: virtual worlds (VW), the rows and solve of identical, uncoupled trees per tree.
 
-A model whose trees are identical copies runs its rows and Newton solve as nworld * ntree worlds of one tree (the
+A model whose trees are identical copies runs its rows and Newton solve as nworld * ntree worlds of
+one tree (the
 single-robot fused kernels), its islands being its trees. See ~/agent-exp/sol-all/VW_DESIGN.md.
 """
 
@@ -31,7 +32,7 @@ def _set(obj, name, value):
 
 
 def tree_mjmodel(mjm: mujoco.MjModel, tree: int = 0) -> mujoco.MjModel:
-  """A model of the world body's geoms and one tree of mjm (primitive geoms only), as compiled values."""
+  """A model of the world body's geoms and one tree of mjm (primitive geoms), as compiled values."""
   spec = mujoco.MjSpec()
   # options
   for name in dir(mjm.opt):
@@ -116,7 +117,7 @@ def tree_mjmodel(mjm: mujoco.MjModel, tree: int = 0) -> mujoco.MjModel:
   return spec.compile()
 
 
-# --- warp side -------------------------------------------------------------------------------------------------------
+# --- warp side ---
 
 import dataclasses  # noqa: E402
 
@@ -126,8 +127,7 @@ from mujoco_warp._src import types  # noqa: E402
 
 
 def eligible(mjm: mujoco.MjModel) -> bool:
-  """Identical trees (dofs, qpos, bodies, geoms contiguous per tree, equal counts), one tree per world body child,
-  primitive geoms, no equality, tendon or flex rows."""
+  """Identical trees, contiguous per tree, primitive geoms, no equality, tendon or flex rows."""
   nt = mjm.ntree
   if nt < 2 or mjm.neq or mjm.ntendon or mjm.nflex or mjm.npair or mjm.nexclude:
     return False
@@ -140,23 +140,36 @@ def eligible(mjm: mujoco.MjModel) -> bool:
     return False
   if not np.array_equal(mjm.body_treeid[1:], np.repeat(np.arange(nt), nbt)):
     return False
-  # (identical trees: every table the rows and the solve read equals tree 0's, indices shifted by the tree's offsets)
+  # (identical trees: every table the rows and the solve read equals tree 0's, indices shifted)
   ngw0 = int(np.sum(mjm.geom_bodyid == 0))
   ngt = (mjm.ngeom - ngw0) // nt if (mjm.ngeom - ngw0) % nt == 0 else 0
   njt = mjm.njnt // nt if mjm.njnt % nt == 0 else 0
   if not ngt or not njt:
     return False
   per = {
-    "dof": (nvt, "dof_parentid dof_jntid dof_bodyid dof_armature dof_damping dof_frictionloss dof_solref dof_solimp "
-           "dof_invweight0"),
+    "dof": (
+      nvt,
+      "dof_parentid dof_jntid dof_bodyid dof_armature dof_damping dof_frictionloss dof_solref dof_solimp dof_invweight0",
+    ),
     "jnt": (njt, "jnt_type jnt_qposadr jnt_dofadr jnt_bodyid jnt_limited jnt_range jnt_margin jnt_solref jnt_solimp"),
     "body": (nbt, "body_parentid body_jntnum body_dofnum body_geomnum body_mass body_inertia body_invweight0"),
-    "geom": (ngt, "geom_type geom_size geom_bodyid geom_friction geom_condim geom_solref geom_solimp geom_margin "
-             "geom_gap geom_priority geom_contype geom_conaffinity"),
+    "geom": (
+      ngt,
+      "geom_type geom_size geom_bodyid geom_friction geom_condim geom_solref geom_solimp geom_margin "
+      "geom_gap geom_priority geom_contype geom_conaffinity",
+    ),
   }
   base = {"dof": 0, "jnt": 0, "body": 1, "geom": ngw0}
-  shift = {"dof_parentid": nvt, "dof_jntid": njt, "dof_bodyid": nbt, "jnt_qposadr": mjm.nq // nt, "jnt_dofadr": nvt,
-           "jnt_bodyid": nbt, "body_parentid": nbt, "geom_bodyid": nbt}
+  shift = {
+    "dof_parentid": nvt,
+    "dof_jntid": njt,
+    "dof_bodyid": nbt,
+    "jnt_qposadr": mjm.nq // nt,
+    "jnt_dofadr": nvt,
+    "jnt_bodyid": nbt,
+    "body_parentid": nbt,
+    "geom_bodyid": nbt,
+  }
   for kind, (n, names) in per.items():
     for name in names.split():
       a = getattr(mjm, name)
@@ -175,7 +188,7 @@ def eligible(mjm: mujoco.MjModel) -> bool:
 
 @dataclasses.dataclass
 class VW:
-  """A model's virtual worlds: its tree model and the geom map (world geom -> local geom, its tree)."""
+  """A model's virtual worlds: its tree model and the geom map (world geom -> local geom, tree)."""
 
   ntree: int
   mjm_v: mujoco.MjModel
@@ -204,13 +217,13 @@ def build(mjm: mujoco.MjModel) -> VW | None:
 
 
 def _view(a: wp.array, nt: int) -> wp.array:
-  """a (nworld, n, ...) as (nworld * nt, n / nt, ...), contiguous."""
+  """Array a (nworld, n, ...) as (nworld * nt, n / nt, ...), contiguous."""
   shape = (a.shape[0] * nt, a.shape[1] // nt) + tuple(a.shape[2:])
   return a.reshape(shape)
 
 
 def data(vw: VW, d: types.Data) -> types.Data:
-  """The virtual worlds' Data: views of d's per-DOF, M and qpos arrays; its own rows, contacts and counters."""
+  """The virtual worlds' Data: views of d's per-DOF, M and qpos arrays; its own rows and counters."""
   from mujoco_warp._src import io  # noqa: PLC0415
 
   nt = vw.ntree
@@ -219,7 +232,7 @@ def data(vw: VW, d: types.Data) -> types.Data:
   for name in ("qpos", "qvel", "qacc", "qacc_warmstart", "qacc_smooth", "qfrc_smooth", "qfrc_constraint", "M", "cdof"):
     views[name] = _view(getattr(d, name), nt)
   # (contacts: d's, but their world and geoms in the virtual worlds' indexing)
-  # (dist: a view of its own, the key of the per-Data contact buffers, e.g. constraint.contact_hand's)
+  # (dist: a view of its own, the key of per-Data contact buffers, e.g. constraint.contact_hand's)
   c = d.contact
   dist = wp.array(ptr=c.dist.ptr, dtype=c.dist.dtype, shape=c.dist.shape, device=c.dist.device, copy=False)
   views["contact"] = dataclasses.replace(c, dist=dist, worldid=wp.empty_like(c.worldid), geom=wp.empty_like(c.geom))
@@ -270,7 +283,7 @@ def _gather_roots(
 
 
 def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
-  """The virtual worlds' contact worlds and geoms and root centers of mass from d's; cross: a contact between trees."""
+  """The virtual worlds' contact worlds, geoms and root coms from d's; cross: a cross-tree contact."""
   wp.launch(
     _remap_contacts,
     dim=d.naconmax,
@@ -280,12 +293,12 @@ def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
   wp.launch(_gather_roots, dim=(d_v.nworld, 2), inputs=[vw.ntree, vw.nbt, d.subtree_com], outputs=[d_v.subtree_com])
 
 
-# --- step hook (experiment) ------------------------------------------------------------------------------------------
+# --- step hook ---
 
 _VW = {}  # id(m) -> VW | None
 _KIN_ROWS = __import__("os").environ.get("MJW_VW_KROWS", "1") == "1"
-_FALLBACK = __import__("os").environ.get("MJW_VW_FALLBACK", "1") == "1"
-_EPRE = __import__("os").environ.get("MJW_VW_EPRE", "0") == "1"  # (the solve does euler's damping solve: +0.6..1%)  # (cross-tree contacts: the island path)
+_FALLBACK = __import__("os").environ.get("MJW_VW_FALLBACK", "1") == "1"  # (cross-tree contacts: the island path)
+_EPRE = __import__("os").environ.get("MJW_VW_EPRE", "0") == "1"  # (the solve does euler's damping solve: +0.6..1%)
 _DV = {}  # id(d.qacc) -> (d, d_v, cross)
 
 
@@ -313,7 +326,7 @@ _ALLOC_FN = ("empty", "zeros", "empty_like", "zeros_like", "clone", "full")
 
 
 class _allocs:
-  """Allocations through wp.<fn> by call site: recorded (made) or served from the record (refilled as asked)."""
+  """Allocations through wp.<fn> by call site: recorded (made) or served from the record (refilled)."""
 
   def __init__(self, cache: dict, record: bool):
     self.cache, self.record, self.n, self.orig = cache, record, {}, {}
@@ -367,7 +380,7 @@ def _epre_take(qe_in: wp.array2d[float], fallback_in: wp.array[int], qe_out: wp.
 
 
 def install():
-  """Route make_constraint / solve of models registered with register() through their virtual worlds."""
+  """Route make_constraint / solve of models registered with register() through virtual worlds."""
   from mujoco_warp._src import constraint  # noqa: PLC0415
   from mujoco_warp._src import solver  # noqa: PLC0415
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
