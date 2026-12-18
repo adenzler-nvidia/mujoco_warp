@@ -379,7 +379,7 @@ def _merge(
 
 
 class Lanes:
-  """Per-tree lane buffers: coupled trees (a cross-tree contact), island-lane contact types, asleep marks."""
+  """Per-tree lane buffers: coupled trees, island-lane contact types, asleep marks."""
 
   def __init__(self, d: types.Data, nt: int, nbody: int):
     self.coupled = wp.zeros(d.nworld * nt, dtype=int)
@@ -507,7 +507,7 @@ def _epre_take(qe_in: wp.array2d[float], fallback_in: wp.array[int], qe_out: wp.
 
 
 def _restoring(objs, fn):
-  """Runs fn, then restores the objects' private host-side flags and the fused solve's tail result."""
+  """Runs fn, then restores the objects' private host-side flags and the fused tail result."""
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
   snap = [{n: v for n, v in vars(o).items() if n.startswith("_")} for o in objs]
@@ -524,7 +524,7 @@ def _restoring(objs, fn):
 
 
 def _solve_lanes(m, d, V, d_v, ln, in_fwd, mc0, solve0, a, k):
-  """The virtual-world lane for every tree, the island lane for the coupled ones, then the per-tree merge."""
+  """The virtual-world lane for every tree, the island lane for coupled ones, the per-tree merge."""
   from mujoco_warp._src import forward  # noqa: PLC0415
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
