@@ -71,6 +71,7 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define CREC {CREC}
 #define DLIM {DLIM}
 #define SER {SER}
 #define DSTG {DSTG}
@@ -820,6 +821,7 @@ def _group_newton(
   eul: bool = False,
   ser: bool = False,
   dlim: bool = False,
+  crec: bool = False,
 ):
   msh, maxreg = _msh_regs(arch)
   src = (
@@ -832,6 +834,7 @@ def _group_newton(
       DALIGN=island.DENSE_ALIGN,
       WPB=wpb,
       INCH=int(_INCH),
+      CREC=int(crec and direct and djac),
       DLIM=int(dlim and direct and djac),
       SER=int(ser and direct),
       DSTG=int(direct and djac and os.environ.get("MJW_ISL_CN_DSTG", "0") == "1"),  # (+0.6..1.1%: shuffles were cheaper)
@@ -970,6 +973,7 @@ def _group_newton(
     dof_solref: wp.array2d[wp.vec2],
     dof_solimp: wp.array2d[types.vec5],
     map_dof2idof: wp.array2d[int],
+    crec: wp.array2d[float],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=maxreg or None)
@@ -1065,6 +1069,7 @@ def _group_newton(
     dof_solref: wp.array2d[wp.vec2],
     dof_solimp: wp.array2d[types.vec5],
     map_dof2idof: wp.array2d[int],
+    crec: wp.array2d[float],
   ):
     blk, lane = wp.tid()
     group_newton(
@@ -1160,6 +1165,7 @@ def _group_newton(
       dof_solref,
       dof_solimp,
       map_dof2idof,
+      crec,
     )
 
   return kernel
@@ -1276,6 +1282,7 @@ def solve(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.Isla
       None,
       None,
       None,
+      None,
     ],
     block_dim=32 * _WPB,
   )
@@ -1312,6 +1319,22 @@ def ser_ok(m: types.Model, d: types.Data) -> bool:
     and _HSJ
     and not _JHF
   )
+
+
+_CREC = os.environ.get("MJW_ISL_CN_CREC", "1") == "1"
+_CREC_BUF = {}
+
+
+def crec_ok(m: types.Model, d: types.Data) -> bool:
+  """Whether the contact rows' kernel writes a record per dense group's contact for island_cn's DJAC (CREC)."""
+  return _CREC and _FRM and _FRS and djac_ok(m, d) and _lean_rows(m, d) and m.opt.cone == types.ConeType.PYRAMIDAL
+
+
+def crec_buffer(m: types.Model, d: types.Data) -> wp.array:
+  e = _CREC_BUF.get(id(d.qacc))
+  if e is None or e[0] is not d.qacc:
+    e = _CREC_BUF[id(d.qacc)] = (d.qacc, wp.empty((max(1, d.naconmax), 32), dtype=float, device=d.qacc.device))
+  return e[1]
 
 
 _DLIM = os.environ.get("MJW_ISL_CN_DLIM", "1") == "1"
@@ -1360,7 +1383,18 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
   leanr = bool(getattr(d, "_isl_leanr", False))
   wp.launch_tiled(
     _group_newton(
-      island.dense_width(m), _RT, _WPB, True, d.qacc.device.arch, djac, rows_fused(m), leanr, eul, ser_ok(m, d), dlim_ok(m, d)
+      island.dense_width(m),
+      _RT,
+      _WPB,
+      True,
+      d.qacc.device.arch,
+      djac,
+      rows_fused(m),
+      leanr,
+      eul,
+      ser_ok(m, d),
+      dlim_ok(m, d),
+      crec_ok(m, d),
     ),
     dim=nblock,
     inputs=[
@@ -1455,6 +1489,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
       m.dof_solref,
       m.dof_solimp,
       d.map_dof2idof,
+      crec_buffer(m, d) if crec_ok(m, d) else None,
     ],
     block_dim=32 * _WPB,
   )
@@ -1930,7 +1965,21 @@ for (int u = gwarp; u < total; u += nwarp) {{
       float pos[3], fr[9], mu[5], o1[3], o2[3], dv[3] = {{0.f, 0.f, 0.f}}, dw[3] = {{0.f, 0.f, 0.f}};
       float rD = 0.f, rki = 0.f, rb = 0.f, rpos = 0.f, rincl = 0.f;
       int condim = 0, b1 = 0, b2 = 0;
+#if CREC  // (the contact rows' kernel's record: one load chain, constraint._efc_contact_init)
       if (first) {{
+        const float4* q4 = reinterpret_cast<const float4*>(&AT(float, crec, id, 0));
+        const float4 v0 = q4[0], v1 = q4[1], v2 = q4[2], v3 = q4[3], v4 = q4[4], v5 = q4[5], v6 = q4[6];
+        o1[0] = v0.x; o1[1] = v0.y; o1[2] = v0.z; o2[0] = v0.w; o2[1] = v1.x; o2[2] = v1.y;
+        fr[0] = v1.z; fr[1] = v1.w; fr[2] = v2.x; fr[3] = v2.y; fr[4] = v2.z; fr[5] = v2.w; fr[6] = v3.x; fr[7] = v3.y;
+        fr[8] = v3.z;
+        mu[0] = v3.w; mu[1] = v4.x; mu[2] = v4.y; mu[3] = v4.z; mu[4] = v4.w;
+        condim = (int)v5.x; b1 = (int)v5.y; b2 = (int)v5.z;
+        rD = v5.w; rki = v6.x; rb = v6.y; rpos = v6.z; rincl = v6.w;
+      }}
+      if (0) {{
+#else
+      if (first) {{
+#endif
         condim = AT1(int, contact_dim, id);
         const int* geom = PTR1(int, contact_geom, id);
         b1 = AT1(int, geom_bodyid, geom[0]);

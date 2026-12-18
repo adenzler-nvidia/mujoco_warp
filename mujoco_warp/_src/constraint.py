@@ -3314,7 +3314,9 @@ def _contact_rownnz(
 
 
 @cache_kernel
-def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool, flg_speculative: bool):
+def _efc_contact_init(
+  cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool, flg_speculative: bool, crec: bool = False
+):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   IS_SPARSE = is_sparse
 
@@ -3358,6 +3360,20 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     island_cursor_out: wp.array2d[int],
     sparse_count_out: wp.array[int],
     sparse_list_out: wp.array[int],
+    # In (CREC):
+    opt_timestep: wp.array[float],
+    opt_impratio_invsqrt: wp.array[float],
+    opt_disableflags: int,
+    body_rootid: wp.array[int],
+    body_invweight0: wp.array2d[wp.vec2],
+    subtree_com_in: wp.array2d[wp.vec3],
+    pos_in: wp.array[wp.vec3],
+    frame_in: wp.array[wp.mat33],
+    friction_in: wp.array[vec5],
+    solref_in: wp.array[wp.vec2],
+    solimp_in: wp.array[vec5],
+    # Out (CREC):
+    crec_out: wp.array2d[float],
   ):
     conid = wp.tid()
 
@@ -3467,6 +3483,44 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
       if not empty:
         k = wp.atomic_add(sparse_count_out, 0, 1)  # kernel_analyzer: ignore[atomic]
         sparse_list_out[k] = conid
+
+    if wp.static(crec):  # (a dense group's contact: its record for island_cn's contact rows, island_cn.crec_ok)
+      if srow >= 0:
+        b1 = geom_bodyid[rows_geom[0]]
+        b2 = geom_bodyid[rows_geom[1]]
+        p = pos_in[conid]
+        o1 = p - subtree_com_in[worldid, body_rootid[b1]]
+        o2 = p - subtree_com_in[worldid, body_rootid[b2]]
+        fr = frame_in[conid]
+        mu = friction_in[conid]
+        condim = condim_in[conid]
+        incl = includemargin_in[conid]
+        rpos = dist_in[conid] - incl
+        bw = worldid % body_invweight0.shape[0]
+        invw = body_invweight0[bw, b1][0] + body_invweight0[bw, b2][0]
+        if condim > 1:
+          iri = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
+          invw = invw + mu[0] * mu[0] * invw
+          invw = invw * 2.0 * mu[0] * mu[0] * iri * iri
+        kbimp = _contact_kbimp(
+          opt_disableflags, opt_timestep[worldid % opt_timestep.shape[0]], solref_in[conid], solimp_in[conid], rpos, False
+        )
+        imp = kbimp[2]
+        for i in range(3):
+          crec_out[conid, i] = o1[i]
+          crec_out[conid, 3 + i] = o2[i]
+          for j in range(3):
+            crec_out[conid, 6 + 3 * i + j] = fr[i, j]
+        for i in range(5):
+          crec_out[conid, 15 + i] = mu[i]
+        crec_out[conid, 20] = float(condim)
+        crec_out[conid, 21] = float(b1)
+        crec_out[conid, 22] = float(b2)
+        crec_out[conid, 23] = 1.0 / wp.max(invw * (1.0 - imp) / imp, types.MJ_MINVAL)
+        crec_out[conid, 24] = kbimp[0] * imp
+        crec_out[conid, 25] = kbimp[1]
+        crec_out[conid, 26] = rpos
+        crec_out[conid, 27] = incl
 
   return kernel
 
@@ -8048,8 +8102,10 @@ def _make_rows(
           )
           if slist:
             slist[0].zero_()
+          # (island_cn's contact records: its contact rows read one per contact, island_cn.crec_ok)
+          crec = island_cn.crec_buffer(m, d) if island_cursor is not None and island_cn.crec_ok(m, d) else None
           wp.launch(
-            _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
+            _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative, crec is not None),
             dim=d.naconmax,
             inputs=[
               m.body_weldid,
@@ -8087,6 +8143,18 @@ def _make_rows(
               island_cursor,
               slist[0] if slist else None,
               slist[1] if slist else None,
+              m.opt.timestep,
+              m.opt.impratio_invsqrt,
+              int(m.opt.disableflags),
+              m.body_rootid,
+              m.body_invweight0,
+              d.subtree_com,
+              d.contact.pos,
+              d.contact.frame,
+              d.contact.friction,
+              d.contact.solref,
+              d.contact.solimp,
+              crec,
             ],
           )
 
