@@ -209,12 +209,9 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   float jar[RT], rD[RT], rF[RT], frc_r[RT];
   int kr[RT], st[RT];
   unsigned inh = 0u;  // (the lane's rows in sH, bit t)
-#if SER
-  int scol[RT];
-  float ssg[RT];
+#if SER  // (a single-entry row's code in sRj, which DJACI fills only for contact rows)
   if (lane < RT) sSE[lane] = 0u;
-#pragma unroll
-  for (int t = 0; t < RT; t++) scol[t] = -1, ssg[t] = 0.f;
+#define SECOL(code) ((int)fabsf(code) - 1)
 #endif
 #pragma unroll
   for (int t = 0; t < RT; t++) {{
@@ -270,8 +267,10 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 #if SER
 #pragma unroll
       for (int t = 0; t < RT; t++) {{
-        const float vs = __shfl_sync(FULL, v, scol[t] >= 0 ? scol[t] : 0);
-        if (scol[t] >= 0) out[t] = ssg[t] * vs;
+        const bool se = SEBIT(lane + 32 * t);
+        const float code = se ? sRj[lane + 32 * t] : 0.f;
+        const float vs = __shfl_sync(FULL, v, se ? SECOL(code) : 0);
+        if (se) out[t] = code < 0.f ? -vs : vs;
       }}
 #endif
       return;
@@ -311,8 +310,10 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 #if SER
 #pragma unroll
       for (int t = 0; t < RT; t++) {{
-        const float vs = __shfl_sync(FULL, v, scol[t] >= 0 ? scol[t] : 0);
-        if (scol[t] >= 0) out[t] = ssg[t] * vs;
+        const bool se = SEBIT(lane + 32 * t);
+        const float code = se ? sRj[lane + 32 * t] : 0.f;
+        const float vs = __shfl_sync(FULL, v, se ? SECOL(code) : 0);
+        if (se) out[t] = code < 0.f ? -vs : vs;
       }}
 #endif
       return;
@@ -352,9 +353,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
       kr[t] = ty == CT_EQUALITY ? 0 : ((ty == CT_FRICTION_DOF || ty == CT_FRICTION_TENDON) ? 1 : 2);
 #if SER
       if (ty == CT_LIMIT_JOINT || ty == CT_FRICTION_DOF) {{  // (the row kernels' code: sign (column + 1))
-        const float code = JV(r, 0);
-        scol[t] = (int)fabsf(code) - 1;
-        ssg[t] = code < 0.f ? -1.f : 1.f;
+        sRj[r] = JV(r, 0);
         atomicOr(&sSE[t], 1u << lane);
       }}
 #endif
@@ -450,7 +449,10 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     __syncwarp();
 #pragma unroll
     for (int t = 0; t < RT; t++)
-      if (scol[t] >= 0 && frc_r[t] != 0.f) atomicAdd(&sv[scol[t]], ssg[t] * frc_r[t]);
+      if (SEBIT(lane + 32 * t) && frc_r[t] != 0.f) {{
+        const float code = sRj[lane + 32 * t];
+        atomicAdd(&sv[SECOL(code)], code < 0.f ? -frc_r[t] : frc_r[t]);
+      }}
     __syncwarp();
     if (lane < NV) frc = sv[lane];
     __syncwarp();
@@ -496,8 +498,8 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
       inh = q ? inh | (1u << t) : inh & ~(1u << t);
 #if SER
       {{
-        const bool se = scol[t] >= 0 && dq != 0.f;
-        if (se) atomicAdd(&sv[scol[t]], dq);
+        const bool se = SEBIT(lane + 32 * t) && dq != 0.f;
+        if (se) atomicAdd(&sv[SECOL(sRj[lane + 32 * t])], dq);
         flips += __popc(__ballot_sync(FULL, se));
       }}
 #endif
@@ -1252,6 +1254,7 @@ def ser_ok(m: types.Model, d: types.Data) -> bool:
     and direct_cap(m, d) > 0
     and _lean_rows(m, d)
     and djac_ok(m, d)
+    and (d.qacc.device.arch >= 100 if _DJACI_ENV is None else _DJACI_ENV == "1")  # (its codes in DJACI's sRj)
     and not _JV4
     and _PF8
     and _HSJ
