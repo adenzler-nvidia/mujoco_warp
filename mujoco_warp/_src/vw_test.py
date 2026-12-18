@@ -23,6 +23,8 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 import mujoco_warp as mjw
+from mujoco_warp._src import constraint
+from mujoco_warp._src import island
 from mujoco_warp._src import kin_cn
 from mujoco_warp._src import smooth
 from mujoco_warp._src import vw
@@ -61,20 +63,28 @@ class VWTest(parameterized.TestCase):
     super().tearDown()
 
   # apart: the virtual-world lane; touching: the island lane for the touching trees
-  @parameterized.parameters(((0.0, 1.5, 3.0), (0, 0, 0)), ((0.0, 0.3, 2.0), (1, 1, 0)), ((0.0, 0.3, 0.6), (1, 1, 1)))
-  def test_matches_island_path(self, gap, coupled):
+  @parameterized.product(
+    case=(((0.0, 1.5, 3.0), (0, 0, 0)), ((0.0, 0.3, 2.0), (1, 1, 0)), ((0.0, 0.3, 0.6), (1, 1, 1))), islands=(False, True)
+  )
+  def test_matches_island_path(self, case, islands):
     if not wp.get_device().is_cuda:
       self.skipTest("CUDA only")
+    gap, coupled = case
+    if islands:  # (the island solver, in island order, also for this small model)
+      self.enter_context(mock.patch.object(island, "MIN_NV", 0))
+      self.enter_context(mock.patch.object(constraint, "_ISLANDS", True))
     mjm = mujoco.MjModel.from_xml_string(_xml(gap))
     self.assertTrue(vw.eligible(mjm))
     mjd = mujoco.MjData(mjm)
     mjd.qvel[:] = np.random.default_rng(0).normal(0.0, 0.5, mjm.nv)
-    for j in np.nonzero(mjm.jnt_limited)[0]:  # (at their limits: limit rows in every tree)
-      mjd.qpos[mjm.jnt_qposadr[j]] = mjm.jnt_range[j, 1] + 0.1
     m = mjw.put_model(mjm)
     d = mjw.put_data(mjm, mjd, nworld=4, nconmax=64, njmax=96)
     for _ in range(5):
       mjw.step(m, d)
+    qpos = d.qpos.numpy()
+    for j in np.nonzero(mjm.jnt_limited)[0]:  # (past their limits: limit rows in every tree)
+      qpos[:, mjm.jnt_qposadr[j]] = mjm.jnt_range[j, 1] + 0.02
+    wp.copy(d.qpos, wp.array(qpos, dtype=float))
     mjw.forward(m, d)
     qacc = d.qacc.numpy().copy()
     nefc = d.nefc.numpy().copy()
@@ -86,7 +96,9 @@ class VWTest(parameterized.TestCase):
     np.testing.assert_array_equal(lanes.coupled.numpy().reshape(4, 3)[0], coupled)
     if any(coupled) and not all(coupled):  # (the island lane: the coupled trees' rows only, no island for others)
       self.assertTrue(np.all(d.nefc.numpy() < nefc))
-      self.assertTrue(np.all(d.tree_island.numpy()[:, np.array(coupled) == 0] == -1))
+      if islands and d.island_order:  # (models the island solver takes: sparse)
+        self.assertTrue(np.all(d.tree_island.numpy()[:, np.array(coupled) == 0] == -1))
+        self.assertTrue(np.all(d.tree_island.numpy()[:, np.array(coupled) == 1] >= 0))
     if not any(coupled):  # (limit and contact rows in every virtual world)
       self.assertGreater(d_v.nl.numpy().sum(), 0)
       self.assertTrue(np.all(d_v.nefc.numpy() > d_v.nl.numpy()))

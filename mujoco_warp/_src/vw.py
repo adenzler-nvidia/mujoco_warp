@@ -236,7 +236,7 @@ def data(vw: VW, d: types.Data) -> types.Data:
   # (dist: a view of its own, the key of per-Data contact buffers, e.g. constraint.contact_hand's)
   c = d.contact
   dist = wp.array(ptr=c.dist.ptr, dtype=c.dist.dtype, shape=c.dist.shape, device=c.dist.device, copy=False)
-  own = {"worldid": wp.empty_like(c.worldid), "geom": wp.empty_like(c.geom)}
+  own = {"worldid": wp.empty_like(c.worldid), "geom": wp.empty_like(c.geom), "efc_address": wp.empty_like(c.efc_address)}
   if _LANE:  # (contacts of trees the island lane solves: not constraints here)
     own["type"] = wp.empty_like(c.type)
   views["contact"] = dataclasses.replace(c, dist=dist, **own)
@@ -378,6 +378,18 @@ def _merge(
   qfrc_out[w, j] = qfrc_v[u, i]
 
 
+@wp.kernel
+def _drop_coupled(
+  coupled_in: wp.array[int], ne_out: wp.array[int], nf_out: wp.array[int], nl_out: wp.array[int], nefc_out: wp.array[int]
+):
+  u = wp.tid()
+  if coupled_in[u] != 0:
+    ne_out[u] = 0
+    nf_out[u] = 0
+    nl_out[u] = 0
+    nefc_out[u] = 0
+
+
 class Lanes:
   """Per-tree lane buffers: coupled trees, island-lane contact types, asleep marks."""
 
@@ -424,7 +436,8 @@ def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
 _VW = {}  # id(m) -> VW | None
 _KIN_ROWS = __import__("os").environ.get("MJW_VW_KROWS", "1") == "1"
 _FALLBACK = __import__("os").environ.get("MJW_VW_FALLBACK", "1") == "1"  # (cross-tree contacts: the island path)
-_LANE = __import__("os").environ.get("MJW_VW_LANE", "1") == "1"  # (per-tree lanes, else per-step fallback)
+_LANE = __import__("os").environ.get("MJW_VW_LANE", "1") == "1"
+_DROP = __import__("os").environ.get("MJW_VW_DROP", "1") == "1"  # (per-tree lanes, else per-step fallback)
 _EPRE = __import__("os").environ.get("MJW_VW_EPRE", "0") == "1"  # (the solve does euler's damping solve: +0.6..1%)
 _DV = {}  # id(d.qacc) -> (d, d_v, cross)
 
@@ -530,6 +543,8 @@ def _solve_lanes(m, d, V, d_v, ln, in_fwd, mc0, solve0, a, k):
 
   d_v._in_forward = in_fwd
   mc0(V.m_v, d_v)
+  if _DROP:  # (the island lane solves the coupled trees: their rows here would be wasted work)
+    wp.launch(_drop_coupled, dim=d_v.nworld, inputs=[ln.coupled], outputs=[d_v.ne, d_v.nf, d_v.nl, d_v.nefc])
   step = solver_fused._STEP
   solver_fused._STEP = False  # (no fused integration tail on the views)
   try:
