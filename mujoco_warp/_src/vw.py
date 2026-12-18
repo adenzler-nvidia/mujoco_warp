@@ -334,3 +334,62 @@ def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
     inputs=[vw.ntree, vw.nbt, d.subtree_com, d.xpos, d.xquat],
     outputs=[d_v.subtree_com, d_v.xpos, d_v.xquat],
   )
+
+
+# --- step hook (experiment) ------------------------------------------------------------------------------------------
+
+_VW = {}  # id(m) -> VW | None
+_DV = {}  # id(d.qacc) -> (d, d_v, cross)
+
+
+def _get(m: types.Model, d: types.Data):
+  mjm = getattr(m, "_vw_mjm", None)
+  if mjm is None or wp.get_device().is_cpu or d.njmax % mjm.ntree:
+    return None
+  if id(m) not in _VW:
+    _VW[id(m)] = build(mjm) if eligible(mjm) else None
+  V = _VW[id(m)]
+  if V is None:
+    return None
+  ent = _DV.get(id(d.qacc))
+  if ent is None or ent[0] is not d:
+    ent = _DV[id(d.qacc)] = (d, data(V, d), wp.zeros(1, dtype=int))
+  return V, ent[1], ent[2]
+
+
+def install():
+  """Route make_constraint / solve of models registered with register() through their virtual worlds."""
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+  from mujoco_warp._src import solver  # noqa: PLC0415
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  mc0, solve0 = constraint.make_constraint, solver.solve
+
+  def make_constraint(m, d, *a, **k):
+    g = _get(m, d) if not a and not k else None
+    if g is None:
+      return mc0(m, d, *a, **k)
+    V, d_v, cross = g
+    cross.zero_()
+    prepare(V, d, d_v, cross)
+    d_v._in_forward = getattr(d, "_in_forward", False)
+    mc0(V.m_v, d_v)
+    d._vw_rows = True
+
+  def solve(m, d, *a, **k):
+    if not getattr(d, "_vw_rows", False):
+      return solve0(m, d, *a, **k)
+    d._vw_rows = False
+    _, d_v, _ = _get(m, d)
+    step = solver_fused._STEP
+    solver_fused._STEP = False  # (no fused Euler tail on the views)
+    try:
+      solve0(_VW[id(m)].m_v, d_v)
+    finally:
+      solver_fused._STEP = step
+
+  constraint.make_constraint, solver.solve = make_constraint, solve
+
+
+def register(m: types.Model, mjm: mujoco.MjModel):
+  m._vw_mjm = mjm
