@@ -2824,7 +2824,7 @@ def _limit_slide_hinge(
 
       if wp.static(is_sparse):
         # (a dense group's rows: island_world zeroed their sparse layout)
-        if not (empty and island_cursor_out):
+        if not (srow >= 0 and island_cursor_out):
           efc_J_rownnz_out[worldid, efcid] = wp.where(empty, 0, 1)
           efc_J_rowadr_out[worldid, efcid] = wp.where(empty, rowadr, rowadr + k)
         if not empty:
