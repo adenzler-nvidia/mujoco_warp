@@ -1321,7 +1321,7 @@ def ser_ok(m: types.Model, d: types.Data) -> bool:
   )
 
 
-_CREC = os.environ.get("MJW_ISL_CN_CREC", "1") == "1"
+_CREC = os.environ.get("MJW_ISL_CN_CREC", "0") == "1"  # (+3..5%: the records cost the contact rows kernel more than DJAC saves)
 _CREC_BUF = {}
 
 
