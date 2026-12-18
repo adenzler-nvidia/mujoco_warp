@@ -3373,7 +3373,7 @@ def _efc_contact_init(
     solref_in: wp.array[wp.vec2],
     solimp_in: wp.array[vec5],
     # Out (CREC):
-    crec_out: wp.array2d[float],
+    crec_out: wp.array2d[wp.vec4],
   ):
     conid = wp.tid()
 
@@ -3506,21 +3506,16 @@ def _efc_contact_init(
           opt_disableflags, opt_timestep[worldid % opt_timestep.shape[0]], solref_in[conid], solimp_in[conid], rpos, False
         )
         imp = kbimp[2]
-        for i in range(3):
-          crec_out[conid, i] = o1[i]
-          crec_out[conid, 3 + i] = o2[i]
-          for j in range(3):
-            crec_out[conid, 6 + 3 * i + j] = fr[i, j]
-        for i in range(5):
-          crec_out[conid, 15 + i] = mu[i]
-        crec_out[conid, 20] = float(condim)
-        crec_out[conid, 21] = float(b1)
-        crec_out[conid, 22] = float(b2)
-        crec_out[conid, 23] = 1.0 / wp.max(invw * (1.0 - imp) / imp, types.MJ_MINVAL)
-        crec_out[conid, 24] = kbimp[0] * imp
-        crec_out[conid, 25] = kbimp[1]
-        crec_out[conid, 26] = rpos
-        crec_out[conid, 27] = incl
+        # (whole 16-byte stores; layout as island_cn's CREC reads it)
+        crec_out[conid, 0] = wp.vec4(o1[0], o1[1], o1[2], o2[0])
+        crec_out[conid, 1] = wp.vec4(o2[1], o2[2], fr[0, 0], fr[0, 1])
+        crec_out[conid, 2] = wp.vec4(fr[0, 2], fr[1, 0], fr[1, 1], fr[1, 2])
+        crec_out[conid, 3] = wp.vec4(fr[2, 0], fr[2, 1], fr[2, 2], mu[0])
+        crec_out[conid, 4] = wp.vec4(mu[1], mu[2], mu[3], mu[4])
+        crec_out[conid, 5] = wp.vec4(
+          float(condim), float(b1), float(b2), 1.0 / wp.max(invw * (1.0 - imp) / imp, types.MJ_MINVAL)
+        )
+        crec_out[conid, 6] = wp.vec4(kbimp[0] * imp, kbimp[1], rpos, incl)
 
   return kernel
 

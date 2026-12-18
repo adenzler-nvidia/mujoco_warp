@@ -973,7 +973,7 @@ def _group_newton(
     dof_solref: wp.array2d[wp.vec2],
     dof_solimp: wp.array2d[types.vec5],
     map_dof2idof: wp.array2d[int],
-    crec: wp.array2d[float],
+    crec: wp.array2d[wp.vec4],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=maxreg or None)
@@ -1069,7 +1069,7 @@ def _group_newton(
     dof_solref: wp.array2d[wp.vec2],
     dof_solimp: wp.array2d[types.vec5],
     map_dof2idof: wp.array2d[int],
-    crec: wp.array2d[float],
+    crec: wp.array2d[wp.vec4],
   ):
     blk, lane = wp.tid()
     group_newton(
@@ -1333,7 +1333,7 @@ def crec_ok(m: types.Model, d: types.Data) -> bool:
 def crec_buffer(m: types.Model, d: types.Data) -> wp.array:
   e = _CREC_BUF.get(id(d.qacc))
   if e is None or e[0] is not d.qacc:
-    e = _CREC_BUF[id(d.qacc)] = (d.qacc, wp.empty((max(1, d.naconmax), 32), dtype=float, device=d.qacc.device))
+    e = _CREC_BUF[id(d.qacc)] = (d.qacc, wp.empty((max(1, d.naconmax), 8), dtype=wp.vec4, device=d.qacc.device))
   return e[1]
 
 
