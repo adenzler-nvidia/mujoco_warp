@@ -41,7 +41,7 @@ def tree_mjmodel(mjm: mujoco.MjModel, tree: int = 0) -> mujoco.MjModel:
     if callable(v):
       continue
     _set(spec.option, name, v)
-  spec.option.jacobian = mujoco.mjtJacobian.mjJAC_AUTO  # (the tree's own size picks it)
+  spec.option.jacobian = getattr(mujoco.mjtJacobian, __import__("os").environ.get("VWJAC", "mjJAC_AUTO"))
   spec.compiler.autolimits = False
   spec.compiler.degree = False  # (compiled values: radians)
   spec.compiler.balanceinertia = False
@@ -185,7 +185,7 @@ class VW:
   nbt: int  # bodies per tree
 
 
-def build(mjm: mujoco.MjModel) -> VW:
+def build(mjm: mujoco.MjModel) -> VW | None:
   from mujoco_warp._src import io  # noqa: PLC0415
 
   nt = mjm.ntree
@@ -198,6 +198,8 @@ def build(mjm: mujoco.MjModel) -> VW:
   for g in range(ngw, mjm.ngeom):
     gt[g] = mjm.body_treeid[mjm.geom_bodyid[g]]
     gl[g] = ngw + (g - ngw) % ngt
+  if mjm.nM != nt * mjm_v.nM:
+    return None
   return VW(nt, mjm_v, m_v, wp.array(gl, dtype=int), wp.array(gt, dtype=int), (mjm.nbody - 1) // nt)
 
 
@@ -217,7 +219,10 @@ def data(vw: VW, d: types.Data) -> types.Data:
   for name in ("qpos", "qvel", "qacc", "qacc_warmstart", "qacc_smooth", "qfrc_smooth", "qfrc_constraint", "M", "cdof"):
     views[name] = _view(getattr(d, name), nt)
   # (contacts: d's, but their world and geoms in the virtual worlds' indexing)
-  views["contact"] = dataclasses.replace(d.contact, worldid=wp.empty_like(d.contact.worldid), geom=wp.empty_like(d.contact.geom))
+  # (dist: a view of its own, the key of the per-Data contact buffers, e.g. constraint.contact_hand's)
+  c = d.contact
+  dist = wp.array(ptr=c.dist.ptr, dtype=c.dist.dtype, shape=c.dist.shape, device=c.dist.device, copy=False)
+  views["contact"] = dataclasses.replace(c, dist=dist, worldid=wp.empty_like(c.worldid), geom=wp.empty_like(c.geom))
   views["nacon"] = d.nacon
   views["naconmax"] = d.naconmax
   d_v = dataclasses.replace(d_v, **views)
@@ -301,6 +306,7 @@ def _get(m: types.Model, d: types.Data):
 
 
 _DEBUG = __import__("os").environ.get("MJW_VW_DEBUG") == "1"
+_ORIG = None
 _ALLOC = {}  # id(d.qacc) -> {(file, line, n): array}
 _ALLOC_FN = ("empty", "zeros", "empty_like", "zeros_like", "clone", "full")
 
@@ -370,6 +376,7 @@ def install():
       wp.get_stream(d.nefc.device).wait_stream(side)
     cross.zero_()
     prepare(V, d, d_v, cross)
+    d_v._np_lean = getattr(d, "_np_lean", False)  # (the narrowphase left the contact parameters to the rows)
     d._vw_rows = True  # (the rows with the solve: the island path's or the virtual worlds', by cross)
 
   def solve(m, d, *a, **k):
@@ -435,7 +442,20 @@ def install():
 
       wp.capture_if(cross, on_true=served(island_path, caches[0]), on_false=served(vw_path, caches[1]))
 
+  global _ORIG
+  _ORIG = (mc0, solve0)
   constraint.make_constraint, solver.solve = make_constraint, solve
+
+
+def uninstall():
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+  from mujoco_warp._src import solver  # noqa: PLC0415
+
+  if _ORIG is not None:
+    constraint.make_constraint, solver.solve = _ORIG
+  _VW.clear()
+  _DV.clear()
+  _ALLOC.clear()
 
 
 def register(m: types.Model, mjm: mujoco.MjModel):

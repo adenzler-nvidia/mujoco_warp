@@ -1,0 +1,96 @@
+# Copyright 2026 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""Tests for the virtual worlds experiment (vw.py)."""
+
+from unittest import mock
+
+import mujoco
+import numpy as np
+import warp as wp
+from absl.testing import absltest
+from absl.testing import parameterized
+
+import mujoco_warp as mjw
+from mujoco_warp._src import kin_cn
+from mujoco_warp._src import smooth
+from mujoco_warp._src import vw
+
+_ARM = """
+<body pos="{x} 0 .045">
+  <freejoint/>
+  <geom type="capsule" fromto="0 0 0 .2 0 0" size=".05" friction=".8"/>
+  <body pos=".2 0 0">
+    <joint type="hinge" axis="0 1 0" range="-.3 .3" damping=".2"/>
+    <geom type="capsule" fromto="0 0 0 .2 0 0" size=".04"/>
+    <body pos=".2 0 0">
+      <joint type="hinge" axis="0 0 1" range="-.2 .2"/>
+      <geom type="box" size=".05 .05 .05"/>
+    </body>
+  </body>
+</body>
+"""
+
+
+def _xml(gap: float) -> str:
+  arms = "".join(_ARM.format(x=i * gap) for i in range(3))
+  opt = '<option tolerance="1e-12"/>'  # (both paths to convergence: float32 stops early at different iterates)
+  return f'<mujoco>{opt}<worldbody><geom type="plane" size="5 5 .1"/>{arms}</worldbody></mujoco>'
+
+
+class VWTest(parameterized.TestCase):
+  def setUp(self):
+    super().setUp()
+    vw.install()
+    # (collision after the kinematics: the tree-mode kinematics, writing the virtual worlds' limit rows)
+    self.enter_context(mock.patch.object(smooth, "_SPLIT_COL", 0))
+
+  def tearDown(self):
+    vw.uninstall()
+    super().tearDown()
+
+  @parameterized.parameters((1.5, 0), (0.3, 1))  # apart: the virtual worlds; touching: the island path
+  def test_matches_island_path(self, gap, cross):
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA only")
+    mjm = mujoco.MjModel.from_xml_string(_xml(gap))
+    self.assertTrue(vw.eligible(mjm))
+    mjd = mujoco.MjData(mjm)
+    mjd.qvel[:] = np.random.default_rng(0).normal(0.0, 0.5, mjm.nv)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=4, nconmax=64, njmax=96)
+    for _ in range(5):
+      mjw.step(m, d)
+    mjw.forward(m, d)
+    qacc = d.qacc.numpy().copy()
+
+    vw.register(m, mjm)
+    for _ in range(2):  # (the second forward: the kinematics writes the virtual worlds' rows)
+      mjw.forward(m, d)
+    _, d_v, flag = vw._get(m, d)
+    self.assertEqual(flag.numpy()[0], cross)
+    if not cross:  # (limit and contact rows in every virtual world)
+      self.assertGreater(d_v.nl.numpy().sum(), 0)
+      self.assertTrue(np.all(d_v.nefc.numpy() > d_v.nl.numpy()))
+      if smooth.tm_classes(m, d) and kin_cn.frc_supported(m, d):
+        self.assertTrue(getattr(d_v, "_kin_rows_done", 0) & 2)  # (by the tree-mode kinematics)
+    np.testing.assert_allclose(d.qacc.numpy(), qacc, rtol=1e-3, atol=1e-3 * np.abs(qacc).max())
+
+  def test_not_eligible(self):
+    mjm = mujoco.MjModel.from_xml_string(_xml(1.5).replace('range="-.2 .2"', 'range="-.2 .21"', 1))
+    self.assertFalse(vw.eligible(mjm))
+
+
+if __name__ == "__main__":
+  absltest.main()
