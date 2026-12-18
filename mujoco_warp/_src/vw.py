@@ -284,7 +284,8 @@ def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
 
 _VW = {}  # id(m) -> VW | None
 _KIN_ROWS = __import__("os").environ.get("MJW_VW_KROWS", "1") == "1"
-_FALLBACK = __import__("os").environ.get("MJW_VW_FALLBACK", "1") == "1"  # (cross-tree contacts: the island path)
+_FALLBACK = __import__("os").environ.get("MJW_VW_FALLBACK", "1") == "1"
+_EPRE = __import__("os").environ.get("MJW_VW_EPRE", "1") == "1"  # (the solve does euler's damping solve)  # (cross-tree contacts: the island path)
 _DV = {}  # id(d.qacc) -> (d, d_v, cross)
 
 
@@ -354,6 +355,17 @@ class _allocs:
       setattr(wp, fn, f0)
 
 
+@wp.kernel
+def _epre_take(qe_in: wp.array2d[float], fallback_in: wp.array[int], qe_out: wp.array2d[float], skip_out: wp.array2d[int]):
+  u, i = wp.tid()
+  if fallback_in:
+    if fallback_in[u] != 0:
+      return
+  qe_out[u, i] = qe_in[u, i]
+  if i == 0:
+    skip_out[u, 0] = 1
+
+
 def install():
   """Route make_constraint / solve of models registered with register() through their virtual worlds."""
   from mujoco_warp._src import constraint  # noqa: PLC0415
@@ -397,16 +409,37 @@ def install():
       finally:
         forward._EULER_PRE = pre
 
+    from mujoco_warp._src import forward  # noqa: PLC0415
+
+    epre = _EPRE and in_fwd and solver_fused._STEP and forward.euler_pre_ok(m, d)
+    if epre:  # (the virtual worlds' solve does forward.euler's damping solve of their trees: euler_pre_ok's path)
+      qe, damp, skip = forward.euler_bufs(m, d)
+      skip.zero_()
+      forward.euler_damp_deriv(m, d, damp)
+
     def vw_path():
       d_v._in_forward = in_fwd
       mc0(V.m_v, d_v)
       step = solver_fused._STEP
       solver_fused._STEP = False  # (no fused integration tail on the views)
+      d_v._tail_epre = epre
       try:
         solve0(V.m_v, d_v)
       finally:
         solver_fused._STEP = step
+        d_v._tail_epre = False
+      tail = getattr(d_v, "_cn_tail", None)
+      d_v._cn_tail = None
+      if epre and tail is not None:
+        wp.launch(
+          _epre_take,
+          dim=(d_v.nworld, V.m_v.nv),
+          inputs=[tail[0], tail[2]],
+          outputs=[_view(qe, V.ntree), _view(skip, V.ntree)],
+        )
 
+    if epre:
+      d._euler_pre = True  # (blocks of the trees the solve took skip forward.euler's block solve)
     if not _FALLBACK:
       vw_path()
     elif not d.qacc.device.is_capturing:

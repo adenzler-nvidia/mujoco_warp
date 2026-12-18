@@ -87,6 +87,29 @@ class VWTest(parameterized.TestCase):
         self.assertTrue(getattr(d_v, "_kin_rows_done", 0) & 2)  # (by the tree-mode kinematics)
     np.testing.assert_allclose(d.qacc.numpy(), qacc, rtol=1e-3, atol=1e-3 * np.abs(qacc).max())
 
+  def test_step_matches_island_path(self):
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA only")
+    mjm = mujoco.MjModel.from_xml_string(_xml(1.5))
+    mjd = mujoco.MjData(mjm)
+    mjd.qvel[:] = np.random.default_rng(1).normal(0.0, 0.5, mjm.nv)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=4, nconmax=64, njmax=96)
+    for _ in range(5):
+      mjw.step(m, d)
+    state = [wp.clone(a) for a in (d.qpos, d.qvel, d.qacc_warmstart, d.time)]
+
+    def steps(n):
+      for a, b in zip((d.qpos, d.qvel, d.qacc_warmstart, d.time), state):
+        wp.copy(a, b)
+      for _ in range(n):
+        mjw.step(m, d)
+      return d.qvel.numpy().copy()
+
+    qvel = steps(3)
+    vw.register(m, mjm)
+    np.testing.assert_allclose(steps(3), qvel, rtol=1e-3, atol=1e-4 * np.abs(qvel).max())
+
   def test_not_eligible(self):
     mjm = mujoco.MjModel.from_xml_string(_xml(1.5).replace('range="-.2 .2"', 'range="-.2 .21"', 1))
     self.assertFalse(vw.eligible(mjm))

@@ -284,6 +284,7 @@ static_assert(KCAP * KCAP + KCAP <= 72, "capacitance scratch");
 #define MSCAT {MSCAT}
 #define TACT {TACT}
 #define TDAMP {TDAMP}
+#define TEPRE {TEPRE}
 #define J_BALL {J_BALL}
 #define J_FREE {J_FREE}
 #define TRN_JOINT {TRN_JOINT}
@@ -3124,6 +3125,11 @@ if (lane == 0) solver_niter_out.data[w] = niter;
   if (lane < NH) sy[lane] = x0;
   if (lane < NT) sy[NH + lane] = x1;
   __syncwarp();
+#if TEPRE  // (forward.euler's damping solve, (M + h D) qacc_e = M qacc: qacc_e into qvel_next, no integration)
+  for (int i = lane; i < NV; i += 32) ROW(float, qvel_next_out, w)[i] = sy[i];
+  if (0)
+#endif
+  {{
   float* qvn = ROW(float, qvel_next_out, w);
   for (int i = lane; i < NV; i += 32) qvn[i] = AT(float, qvel_in, w, i) + dt * sy[i];
   float* qp = ROW(float, qpos_next_out, w);
@@ -3155,6 +3161,7 @@ if (lane == 0) solver_niter_out.data[w] = niter;
     }} else {{
       qp[qa] += dt * qv[da];
     }}
+  }}
   }}
 }}
 #endif
@@ -3261,6 +3268,7 @@ def _solve_cn(
     MSCAT=int(_MSCAT),
     TACT=int(tail & 1),
     TDAMP=int((tail >> 1) & 1),
+    TEPRE=int((tail >> 3) & 1),
     J_BALL=int(types.JointType.BALL),
     J_FREE=int(types.JointType.FREE),
     TRN_JOINT=int(types.TrnType.JOINT),
@@ -4029,6 +4037,19 @@ def _tail(m: types.Model, d: types.Data, fallback, any_fallback):
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
   d._cn_tail = None
+  # (experiment, vw.py: forward.euler's damping solve, its result in qvel_next, for the euler_pre path)
+  epre = bool(getattr(d, "_tail_epre", False)) and not _MGLOBAL and m.opt.integrator == types.IntegratorType.EULER
+  if epre:
+    key = id(d.qvel)
+    if key not in _TAIL_BUF or _TAIL_BUF[key][0] is not d.qvel:
+      _TAIL_BUF[key] = (d.qvel, wp.empty_like(d.qvel), wp.empty_like(d.qpos))
+    qvel_next, qpos_next = _TAIL_BUF[key][1:]
+    d._cn_tail = (qvel_next, qpos_next, fallback, any_fallback)
+    return 2 | 4 | 8, [
+      m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, m.jnt_actuatorid, m.dof_jntid, m.dof_damping, m.dof_dampingpoly,
+      m.actuator_trntype, m.actuator_trnid, m.actuator_damping, m.actuator_dampingpoly, m.actuator_gear, m.M_elemid,
+      d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment, None, d.qpos, qvel_next, qpos_next,
+    ]  # fmt: skip
   on = (
     _TAIL
     and not _MGLOBAL
