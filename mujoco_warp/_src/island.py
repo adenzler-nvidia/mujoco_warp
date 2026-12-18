@@ -2723,6 +2723,69 @@ def rows_island(
   return wp.vec2i(efcid, srow)
 
 
+_AGG_SRC = """
+unsigned mask = __activemask();
+unsigned peers = __match_any_sync(mask, (unsigned long long)p);
+const int lane = threadIdx.x & 31, leader = __ffs(peers) - 1;
+int below = 0, total = 0;
+for (unsigned m = peers; m; m &= m - 1) {
+  const int l = __ffs(m) - 1;
+  const int x = __shfl_sync(peers, v, l);
+  total += x;
+  if (l < lane) below += x;
+}
+int base = 0;
+if (lane == leader) base = atomicAdd(p, total);
+return __shfl_sync(peers, base, leader) + below;
+"""
+
+
+@wp.func_native("int* p = (int*)((char*)a.data + (size_t)i * a.strides[0]);" + _AGG_SRC)
+def atomic_add_agg(a: wp.array[int], i: int, v: int) -> int:
+  """atomic_add whose lanes on one address share one atomic (warp-aggregated), each its old value."""
+  ...
+
+
+@wp.func_native("int* p = (int*)((char*)a.data + (size_t)i * a.strides[0] + (size_t)j * a.strides[1]);" + _AGG_SRC)
+def atomic_add_agg2(a: wp.array2d[int], i: int, j: int, v: int) -> int:
+  """atomic_add_agg on a 2D array."""
+  ...
+
+
+@wp.func
+def rows_island_agg(
+  # Data in:
+  tree_island_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  tree0: int,
+  tree1: int,
+  nrow: int,
+  rowclass: int,
+  nrow_max: int,
+  # Data out:
+  nefc_out: wp.array[int],
+  # Out:
+  island_cursor_out: wp.array2d[int],
+) -> wp.vec2i:
+  """rows_island with warp-aggregated atomics (a warp's rows mostly in one world)."""
+  tree = _rows_tree(tree_island_in, worldid, tree0, tree1)
+  if tree < 0:
+    return wp.vec2i(nrow_max, -1)
+  atomic_add_agg(nefc_out, worldid, nrow)
+  island = tree_island_in[worldid, tree]
+  efcid = atomic_add_agg2(island_cursor_out, worldid, island * ROW_RECORD + rowclass, nrow)
+  rec = island * ROW_RECORD
+  n = island_cursor_out[worldid, rec + ROW_DENSE]
+  srow = int(-1)
+  if n > 0:
+    adr = island_cursor_out[worldid, rec + ROW_DENSE_BASE] + (
+      efcid - island_cursor_out[worldid, rec + ROW_DENSE_ROW0]
+    ) * dense_stride(n)
+    srow = adr * 64 + dense_stride(n)
+  return wp.vec2i(efcid, srow)
+
+
 @wp.func
 def rows_island_counted(
   # Data in:

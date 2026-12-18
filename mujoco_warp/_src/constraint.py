@@ -2674,7 +2674,13 @@ def _contact_ndim(cone_type: types.ConeType, flg_adhesion: bool, flg_speculative
 
 @cache_kernel
 def _limit_slide_hinge(
-  is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False, jmajor: bool = False
+  is_sparse: bool,
+  newton: bool,
+  is_discrete: bool = False,
+  enable_sleep: bool = False,
+  jmajor: bool = False,
+  agg: bool = False,
+  pf: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -2744,6 +2750,13 @@ def _limit_slide_hinge(
     # than twice the margin
     lower = dist_min < jntmargin
     nrow = _limit_rows(dist_min, dist_max, jntmargin)
+    # (PF: the row's other loads issued before the activity test, in flight beside qpos's)
+    dofadr = jnt_dofadr[jntid]
+    if wp.static(pf):
+      qvel = qvel_in[worldid, dofadr]
+      invweight0 = dof_invweight0[worldid % dof_invweight0.shape[0], dofadr]
+      solref = jnt_solref[worldid % jnt_solref.shape[0], jntid]
+      solimp = jnt_solimp[worldid % jnt_solimp.shape[0], jntid]
     if nrow == 0:
       return
 
@@ -2754,12 +2767,13 @@ def _limit_slide_hinge(
         if rowadr < 0:
           return
 
-    wp.atomic_add(nl_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
-    # shared by both rows, so read once
-    dofadr = jnt_dofadr[jntid]
+    if wp.static(agg):  # (a warp's joints mostly in one world: one atomic per address)
+      island.atomic_add_agg(nl_out, worldid, nrow)
+    else:
+      wp.atomic_add(nl_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
     srow = int(-1)
     if island_cursor_out:
-      rows = rows_island(
+      rows = wp.static(island.rows_island_agg if agg else rows_island)(
         tree_island_in,
         worldid,
         dof_treeid[dofadr],
@@ -2796,11 +2810,12 @@ def _limit_slide_hinge(
         efc_jtdaj_adr_out[worldid, jgid] = efcadr
         efc_jtdaj_nrow_out[worldid, jgid] = nrow
 
-    qvel = qvel_in[worldid, dofadr]
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-    invweight0 = dof_invweight0[worldid % dof_invweight0.shape[0], dofadr]
-    solref = jnt_solref[worldid % jnt_solref.shape[0], jntid]
-    solimp = jnt_solimp[worldid % jnt_solimp.shape[0], jntid]
+    if wp.static(not pf):
+      qvel = qvel_in[worldid, dofadr]
+      invweight0 = dof_invweight0[worldid % dof_invweight0.shape[0], dofadr]
+      solref = jnt_solref[worldid % jnt_solref.shape[0], jntid]
+      solimp = jnt_solimp[worldid % jnt_solimp.shape[0], jntid]
 
     for k in range(nrow):
       efcid = efcadr + k
@@ -7731,7 +7746,7 @@ def _make_rows(
       # (lean island order: nothing reads the limit rows' pos, margin, vel either)
       lim_lean = island_cursor is not None and _LIM_LEAN and _island_lean_rows(m, d)
       wp.launch(
-        _limit_slide_hinge(m.is_sparse, newton, is_discrete, enable_sleep, _LIM_JMAJOR),
+        _limit_slide_hinge(m.is_sparse, newton, is_discrete, enable_sleep, _LIM_JMAJOR, _LIM_AGG, _LIM_PF),
         dim=(nlim, d.nworld) if _LIM_JMAJOR else (d.nworld, nlim),
         inputs=[
           m.nv,
@@ -8852,6 +8867,8 @@ def _island_nv(m: types.Model, d: types.Data) -> int:
 
 
 _FUSED_ENV = __import__("os").environ.get("MJW_FUSED") == "1"
+_LIM_PF = __import__("os").environ.get("MJW_LIM_PF", "0") == "1"  # (the row's loads ahead of the activity test)
+_LIM_AGG = __import__("os").environ.get("MJW_LIM_AGG", "0") == "1"  # (warp-aggregated row atomics)
 _LIM_LEAN = __import__("os").environ.get("MJW_LIM_LEAN", "1") == "1"
 _LIM_JMAJOR = __import__("os").environ.get("MJW_LIM_JMAJOR", "0") == "1"  # experiment
 _ROWS_SIDE = __import__("os").environ.get("MJW_ROWS_SIDE", "1") == "1"  # (island order: contact rows beside the others)
