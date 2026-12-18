@@ -41,6 +41,7 @@ def tree_mjmodel(mjm: mujoco.MjModel, tree: int = 0) -> mujoco.MjModel:
     if callable(v):
       continue
     _set(spec.option, name, v)
+  spec.option.jacobian = mujoco.mjtJacobian.mjJAC_AUTO  # (the tree's own size picks it)
   spec.compiler.autolimits = False
   spec.compiler.degree = False  # (compiled values: radians)
   spec.compiler.balanceinertia = False
@@ -363,7 +364,10 @@ def install():
   from mujoco_warp._src import solver  # noqa: PLC0415
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
+  global _mc0
   mc0, solve0 = constraint.make_constraint, solver.solve
+  _mc0 = mc0
+  globals()["_solve0"] = solve0
 
   def make_constraint(m, d, *a, **k):
     g = _get(m, d) if not a and not k else None
@@ -373,7 +377,8 @@ def install():
     cross.zero_()
     prepare(V, d, d_v, cross)
     d_v._in_forward = getattr(d, "_in_forward", False)
-    mc0(V.m_v, d_v)
+    for _ in range(int(__import__("os").environ.get("VW_REP", "1"))):
+      mc0(V.m_v, d_v)
     d._vw_rows = True
 
   def solve(m, d, *a, **k):
