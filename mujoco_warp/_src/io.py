@@ -2620,6 +2620,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m._damp_static = not (
     np.any(mjm.dof_dampingpoly) or np.any(mjm.actuator_damping) or np.any(getattr(mjm, "actuator_dampingpoly", 0))
   )
+  # island_cn SER: every non-contact row single-entry (slide / hinge limits, DOF friction)
+  ball_lim = bool(np.any((mjm.jnt_type == mujoco.mjtJoint.mjJNT_BALL) & (mjm.jnt_limited != 0)))
+  m._ser_model = (
+    mjm.neq == 0
+    and not ball_lim
+    and not (mjm.ntendon and (np.any(mjm.tendon_limited) or np.any(mjm.tendon_frictionloss)))
+    and mjm.nflex == 0
+  )
   m._geom_rootid = wp.array(
     mjm.body_rootid[mjm.geom_bodyid].astype(np.int32) if mjm.ngeom else np.zeros(1, np.int32), dtype=int
   )

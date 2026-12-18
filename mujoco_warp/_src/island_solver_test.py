@@ -30,6 +30,7 @@ from mujoco_warp import ConeType
 from mujoco_warp import DisableBit
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
+from mujoco_warp._src import constraint
 from mujoco_warp._src import io
 from mujoco_warp._src import island
 from mujoco_warp._src import island_cn
@@ -397,6 +398,38 @@ class IslandSolverTest(parameterized.TestCase):
     # the same Newton steps: the same H
     self.assertGreater(niter[1], 1)
     self.assertEqual(niter[0], niter[1])
+
+  def test_single_entry_rows(self):
+    """Limit and DOF friction rows as a column and a sign in island_cn's groups (SER): the dense rows' solve."""
+    from mujoco_warp._src import smooth  # noqa: PLC0415
+
+    def tree(k):
+      links = "".join(
+        f'<body pos=".2 0 0"><joint type="hinge" axis="0 1 0" range="-10 10" frictionloss=".1"/>'
+        '<geom type="capsule" fromto="0 0 0 .2 0 0" size=".04"/>'
+        for _ in range(3)
+      )
+      return f'<body pos="0 {k} .2"><freejoint/><geom type="box" size=".1 .1 .05"/>{links}</body></body></body></body>'
+
+    mjm = mujoco.MjModel.from_xml_string(
+      f'<mujoco><worldbody><geom type="plane" size="5 5 .1"/>{tree(0)}{tree(1)}{tree(2)}{tree(3)}</worldbody></mujoco>'
+    )
+    mjd = mujoco.MjData(mjm)
+    mjd.qpos[7:10] = mjd.qpos[17:20] = [0.3, -0.3, 0.3]  # (past the limits)
+    out = []
+    for ser in (False, True):
+      m = mjw.put_model(mjm)
+      d = mjw.put_data(mjm, mjd, nworld=2, nconmax=64, njmax=128)
+      with (
+        mock.patch.object(smooth, "_LEAN", True),
+        mock.patch.object(island_cn, "_SER", ser),
+        mock.patch.object(constraint, "_ISLAND_NV", "0"),
+      ):
+        mjw.forward(m, d)
+      self.assertGreater(d.nl.numpy().min(), 0)
+      self.assertGreater(d.nf.numpy().min(), 0)
+      out.append(d.qacc.numpy().copy())
+    np.testing.assert_allclose(out[1], out[0], rtol=1e-4, atol=1e-4 * np.abs(out[0]).max())
 
   def test_hessian(self):
     """Each island's H block is M + J'DJ over its quadratic rows, after incremental updates.

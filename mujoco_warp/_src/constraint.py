@@ -2403,7 +2403,12 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
       if not empty:
         efc_J_colind_out[worldid, 0, rowadr] = dofid
         efc_J_out[worldid, 0, rowadr] = 1.0
-      dense_set(worldid, srow, 0, dofid, 1.0, dof_densecol_in, efc_J_out)
+      if island_cursor_out:
+        island.dense_set_ser(
+          tree_island_in, worldid, dof_treeid[dofid], srow, 0, dofid, 1.0, dof_densecol_in, island_cursor_out, efc_J_out
+        )
+      else:
+        dense_set(worldid, srow, 0, dofid, 1.0, dof_densecol_in, efc_J_out)
     else:
       for i in range(efc_J_out.shape[2]):
         efc_J_out[worldid, efcid, i] = 0.0
@@ -2830,7 +2835,12 @@ def _limit_slide_hinge(
         if not empty:
           efc_J_colind_out[worldid, 0, rowadr + k] = dofadr
           efc_J_out[worldid, 0, rowadr + k] = J
-        dense_set(worldid, srow, k, dofadr, J, dof_densecol_in, efc_J_out)
+        if island_cursor_out:
+          island.dense_set_ser(
+            tree_island_in, worldid, dof_treeid[dofadr], srow, k, dofadr, J, dof_densecol_in, island_cursor_out, efc_J_out
+          )
+        else:
+          dense_set(worldid, srow, k, dofadr, J, dof_densecol_in, efc_J_out)
       else:
         for i in range(efc_J_out.shape[2]):
           efc_J_out[worldid, efcid, i] = 0.0

@@ -71,6 +71,7 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define SER {SER}
 #define DSTG {DSTG}
 #define DSTG_CAP ((NTRI + 3) / 4 * 4 / 32)
 #define JHF {JHF}
@@ -108,6 +109,13 @@ __shared__ __align__(16) float sbxa[WPB][2 * (HS + 32)];
 __shared__ __align__(16) float sva[WPB][NV];
 __shared__ __align__(16) float sJa[WPB][2 * NV];
 #define JS (NV + 1)
+#if SER  // (single-entry rows: limits and DOF friction as a column and a sign, not dense rows; the row kernels' code)
+__shared__ unsigned sSEa[WPB][RT];
+unsigned* const sSE = sSEa[threadIdx.x >> 5];
+#define SEBIT(r) ((sSE[(r) >> 5] >> ((r) & 31)) & 1u)
+#else
+#define SEBIT(r) 0u
+#endif
 #if DJACI
 __shared__ float sRja[WPB][32 * RT];
 __shared__ unsigned sRma[WPB][RT];
@@ -201,6 +209,13 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
   float jar[RT], rD[RT], rF[RT], frc_r[RT];
   int kr[RT], st[RT];
   unsigned inh = 0u;  // (the lane's rows in sH, bit t)
+#if SER
+  int scol[RT];
+  float ssg[RT];
+  if (lane < RT) sSE[lane] = 0u;
+#pragma unroll
+  for (int t = 0; t < RT; t++) scol[t] = -1, ssg[t] = 0.f;
+#endif
 #pragma unroll
   for (int t = 0; t < RT; t++) {{
     const int r = lane + 32 * t;
@@ -215,14 +230,18 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 #pragma unroll
       for (int t = 0; t < RT; t++) out[t] = 0.f;
       for (int r0 = 0; r0 < nrow; r0 += 8) {{  // (uniform)
-        if (rskip) {{
-          const unsigned bits = (rskip[r0 >> 5] >> (r0 & 31)) & 255u;
+        unsigned seb = 0u;
+#if SER
+        seb = (sSE[r0 >> 5] >> (r0 & 31)) & 255u;
+#endif
+        {{
+          const unsigned bits = (rskip ? (rskip[r0 >> 5] >> (r0 & 31)) & 255u : 0u) | seb;
           const unsigned need = nrow - r0 >= 8 ? 255u : (1u << (nrow - r0)) - 1u;
           if ((bits & need) == need) continue;  // (uniform: shared memory)
         }}
         float p[8];
 #pragma unroll
-        for (int j = 0; j < 8; j++) p[j] = dl && r0 + j < nrow ? JV(r0 + j, lane) * v : 0.f;
+        for (int j = 0; j < 8; j++) p[j] = dl && r0 + j < nrow && !((seb >> j) & 1u) ? JV(r0 + j, lane) * v : 0.f;
 #pragma unroll
         for (int j = 0; j < 4; j++) {{  // (lanes with bit 16 keep rows 4-7)
           const bool up = lane & 16;
@@ -248,6 +267,13 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
         const float x = __shfl_sync(FULL, p[0], src & 31);
         if (jl >= 0 && jl < 8 && r0 + jl < nrow) out[r0 >> 5] = x;
       }}
+#if SER
+#pragma unroll
+      for (int t = 0; t < RT; t++) {{
+        const float vs = __shfl_sync(FULL, v, scol[t] >= 0 ? scol[t] : 0);
+        if (scol[t] >= 0) out[t] = ssg[t] * vs;
+      }}
+#endif
       return;
     }}
     if (JRS) {{  // (coalesced: lane c's column of 32 rows, the row sums by a reduce-scatter: lane r row r)
@@ -279,9 +305,16 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 #pragma unroll
         for (int t = 0; t < RT; t++) {{
           const int r = lane + 32 * t;
-          if (r < nrow && !(rskip && ((rskip[r >> 5] >> (r & 31)) & 1u))) out[t] += JV(r, c) * vc;
+          if (r < nrow && !(rskip && ((rskip[r >> 5] >> (r & 31)) & 1u)) && !SEBIT(r)) out[t] += JV(r, c) * vc;
         }}
       }}
+#if SER
+#pragma unroll
+      for (int t = 0; t < RT; t++) {{
+        const float vs = __shfl_sync(FULL, v, scol[t] >= 0 ? scol[t] : 0);
+        if (scol[t] >= 0) out[t] = ssg[t] * vs;
+      }}
+#endif
       return;
     }}
     if (lane < NV) sv[lane] = lane < n ? v : 0.f;
@@ -317,10 +350,19 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 #endif
       const int ty = AT(int, efc_type, w, row0 + r);
       kr[t] = ty == CT_EQUALITY ? 0 : ((ty == CT_FRICTION_DOF || ty == CT_FRICTION_TENDON) ? 1 : 2);
+#if SER
+      if (ty == CT_LIMIT_JOINT || ty == CT_FRICTION_DOF) {{  // (the row kernels' code: sign (column + 1))
+        const float code = JV(r, 0);
+        scol[t] = (int)fabsf(code) - 1;
+        ssg[t] = code < 0.f ? -1.f : 1.f;
+        atomicOr(&sSE[t], 1u << lane);
+      }}
+#endif
       rD[t] = AT(float, efc_D, w, row0 + r);
       rF[t] = kr[t] == 1 ? AT(float, efc_frictionloss, w, row0 + r) : 0.f;
     }}
   }}
+  __syncwarp();  // (SER's row bits)
   {{
     float jv[RT];
 #if DJACI
@@ -403,6 +445,16 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     grad = dl ? Ma - qs - frc : 0.f;
 #else
     frc = 0.f;
+#if SER  // (the single-entry rows' forces on their columns, through shared memory)
+    if (lane < NV) sv[lane] = 0.f;
+    __syncwarp();
+#pragma unroll
+    for (int t = 0; t < RT; t++)
+      if (scol[t] >= 0 && frc_r[t] != 0.f) atomicAdd(&sv[scol[t]], ssg[t] * frc_r[t]);
+    __syncwarp();
+    if (lane < NV) frc = sv[lane];
+    __syncwarp();
+#endif
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
       if (32 * t >= nrow) break;
@@ -411,7 +463,7 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
       for (int rr0 = 0; rr0 < nr; rr0 += 8) {{
         float jj[8];
 #pragma unroll
-        for (int j = 0; j < 8; j++) jj[j] = dl && rr0 + j < nr ? JV(32 * t + rr0 + j, lane) : 0.f;
+        for (int j = 0; j < 8; j++) jj[j] = dl && rr0 + j < nr && !SEBIT(32 * t + rr0 + j) ? JV(32 * t + rr0 + j, lane) : 0.f;
 #pragma unroll
         for (int j = 0; j < 8; j++) frc += jj[j] * __shfl_sync(FULL, frc_r[t], (rr0 + j) & 31);
       }}
@@ -429,6 +481,11 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
     int flips = 0;
 #pragma unroll
     for (int j = 0; j < NV; j++) H[j] = INCH && niter > 0 ? (j <= lane && lane < NV ? sH[TRI(lane, j)] : 0.f) : MR(j);
+#if SER  // (the single-entry rows' D on the diagonal, through shared memory; added as H is stored)
+    float hdiag = 0.f;
+    if (lane < NV) sv[lane] = 0.f;
+    __syncwarp();
+#endif
 #pragma unroll
     for (int t = 0; t < RT; t++) {{
       if (32 * t >= nrow) break;
@@ -437,13 +494,20 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
       float dq = q ? rD[t] : 0.f;
       if (INCH && niter > 0) dq = q == ((inh >> t) & 1u) ? 0.f : (q ? rD[t] : -rD[t]);
       inh = q ? inh | (1u << t) : inh & ~(1u << t);
+#if SER
+      {{
+        const bool se = scol[t] >= 0 && dq != 0.f;
+        if (se) atomicAdd(&sv[scol[t]], dq);
+        flips += __popc(__ballot_sync(FULL, se));
+      }}
+#endif
 #if PF8 && HSJ  // (8 rows at a time: the loads of the rows that enter issued together)
       for (int rr0 = 0; rr0 < nr; rr0 += 8) {{
         float jj[8], dd[8];
 #pragma unroll
         for (int j = 0; j < 8; j++) {{
           dd[j] = __shfl_sync(FULL, dq, (rr0 + j) & 31);
-          if (rr0 + j >= nr) dd[j] = 0.f;
+          if (rr0 + j >= nr || SEBIT(32 * t + rr0 + j)) dd[j] = 0.f;
           jj[j] = dl && dd[j] != 0.f ? JV(32 * t + rr0 + j, lane) : 0.f;
         }}
 #pragma unroll
@@ -502,6 +566,12 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
       }}
     }}
 #endif
+#if SER
+    __syncwarp();
+    hdiag = lane < NV ? sv[lane] : 0.f;
+#else
+    const float hdiag = 0.f;
+#endif
     float x0, x1;
     if (INCH && niter > 0 && flips == 0) {{  // (H as last time: its factor's solves alone)
       float y = lane < NV ? grad : 0.f;
@@ -520,8 +590,9 @@ for (int p = gwarp; p < ngroup; p += nwarp) {{
 #pragma unroll
       for (int j = 0; j < NV; j++)
         if (j <= lane && lane < NV) {{
-          sL[TRI(lane, j)] = H[j];
-          if (INCH) sH[TRI(lane, j)] = H[j];
+          const float hj = H[j] + (j == lane ? hdiag : 0.f);
+          sL[TRI(lane, j)] = hj;
+          if (INCH) sH[TRI(lane, j)] = hj;
         }}
       if (lane < NV) sy[lane] = grad;
       __syncwarp();
@@ -744,6 +815,7 @@ def _group_newton(
   rowsf: bool = False,
   leanr: bool = False,
   eul: bool = False,
+  ser: bool = False,
 ):
   msh, maxreg = _msh_regs(arch)
   src = (
@@ -756,6 +828,7 @@ def _group_newton(
       DALIGN=island.DENSE_ALIGN,
       WPB=wpb,
       INCH=int(_INCH),
+      SER=int(ser and direct),
       DSTG=int(direct and djac and os.environ.get("MJW_ISL_CN_DSTG", "0") == "1"),  # (+0.6..1.1%: shuffles were cheaper)
       FSHRINK=int(os.environ.get("MJW_ISL_CN_FSHRINK", "0") == "1"),
       FSEG=_isl_fseg(nv),
@@ -765,18 +838,18 @@ def _group_newton(
         and _isl_fseg(nv) > 0
         and nv % _isl_fseg(nv) == 0
       ),
-      JHF=int(os.environ.get("MJW_ISL_CN_JHF", "0") == "1"),  # (humanoids +1.8%: registers; h8c -2%)
+      JHF=int(_JHF),  # (humanoids +1.8%: registers; h8c -2%)
       DJACI=int(direct and djac and (arch >= 100 if _DJACI_ENV is None else _DJACI_ENV == "1") and _FRM and rowsf),
       EUL=int(eul and direct),
-      PF8=int(os.environ.get("MJW_ISL_CN_PF8", "1") == "1"),
+      PF8=int(_PF8),
       JR8=int(os.environ.get("MJW_ISL_CN_JR8", "1" if arch >= 100 else "0") == "1"),  # (sm_120 -2..-4%, L40S +2%)
       JSH=int(_JC > 0),
       JC=max(_JC, 1),
-      HSJ=int(os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"),
+      HSJ=int(_HSJ),
       JRS=int(os.environ.get("MJW_ISL_CN_JRS", "0") == "1"),
       MSH=int(msh),
       HV4=int(os.environ.get("MJW_ISL_CN_HV4", "0") == "1"),
-      JV4=int(os.environ.get("MJW_ISL_CN_JV4", "0") == "1"),
+      JV4=int(_JV4),
       MINVAL=repr(float(types.MJ_MINVAL)),
       S_QUAD=int(types.ConstraintState.QUADRATIC),
       S_SAT=int(types.ConstraintState.SATISFIED),
@@ -794,7 +867,8 @@ def _group_newton(
     "#define PTR2(T, a, i, j) ((const T*)((char*)(a).data + (size_t)(i) * (a).strides[0] + (size_t)(j) * (a).strides[1]))\n"
     f"#define CT_EQUALITY {int(types.ConstraintType.EQUALITY)}\n"
     f"#define CT_FRICTION_DOF {int(types.ConstraintType.FRICTION_DOF)}\n"
-    f"#define CT_FRICTION_TENDON {int(types.ConstraintType.FRICTION_TENDON)}\n" + src
+    f"#define CT_FRICTION_TENDON {int(types.ConstraintType.FRICTION_TENDON)}\n"
+    f"#define CT_LIMIT_JOINT {int(types.ConstraintType.LIMIT_JOINT)}\n" + src
   )
 
   @wp.func_native(src)
@@ -1159,6 +1233,38 @@ def direct_cap(m: types.Model, d: types.Data) -> int:
   return 32 * _RT if (_DIRECT_ON and supported(m, d)) else 0
 
 
+_SER = os.environ.get("MJW_ISL_CN_SER", "1") == "1"
+_JHF = os.environ.get("MJW_ISL_CN_JHF", "0") == "1"
+_PF8 = os.environ.get("MJW_ISL_CN_PF8", "1") == "1"
+_HSJ = os.environ.get("MJW_ISL_CN_HSJ", "1") == "1"
+_JV4 = os.environ.get("MJW_ISL_CN_JV4", "0") == "1"
+
+
+def ser_ok(m: types.Model, d: types.Data) -> bool:
+  """Whether solve_direct's groups take their limit and DOF friction rows as a column and a sign (SER).
+
+  The row kernels then write that code in place of the dense row, and island_world leaves the rows unzeroed:
+  every non-contact row must be single-entry (io m._ser_model), and the solve's paths those of the code.
+  """
+  return (
+    _SER
+    and bool(getattr(m, "_ser_model", False))
+    and direct_cap(m, d) > 0
+    and _lean_rows(m, d)
+    and djac_ok(m, d)
+    and not _JV4
+    and _PF8
+    and _HSJ
+    and not _JHF
+  )
+
+
+def _lean_rows(m: types.Model, d: types.Data) -> bool:
+  from mujoco_warp._src import constraint  # noqa: PLC0415
+
+  return constraint._island_lean_rows(m, d)
+
+
 def djac_ok(m: types.Model, d: types.Data) -> bool:
   """Whether solve_direct computes its groups' contact rows (contact_jac_group skips them)."""
   return _DJAC and direct_cap(m, d) > 0 and _JACG and getattr(m, "_body_subtree_last", None) is not None and rows_fused(m)
@@ -1182,7 +1288,7 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
     d._euler_pre = True
   leanr = bool(getattr(d, "_isl_leanr", False))
   wp.launch_tiled(
-    _group_newton(island.dense_width(m), _RT, _WPB, True, d.qacc.device.arch, djac, rows_fused(m), leanr, eul),
+    _group_newton(island.dense_width(m), _RT, _WPB, True, d.qacc.device.arch, djac, rows_fused(m), leanr, eul, ser_ok(m, d)),
     dim=nblock,
     inputs=[
       m.ntree,

@@ -1784,6 +1784,7 @@ ROW_RECORD = 8
 ROW_DENSE = ROW_CLASSES
 ROW_DENSE_BASE = ROW_CLASSES + 1
 ROW_DENSE_ROW0 = ROW_CLASSES + 2
+ROW_SER = ROW_CLASSES + 3  # (1: the island's group takes single-entry rows as a code, island_cn.ser_ok)
 
 # groups of up to dense_width(m) DOFs keep their rows as a dense block of efc.J, without sparse
 # row fields (io._island_dense_rows reads them); a test switch
@@ -1829,6 +1830,34 @@ def dense_set(
     # a sleeping tree's DOFs are in no island: they have no column
     if col >= 0:
       dense_J_out[worldid, 0, (srow >> 6) + k * n + col] = value
+
+
+@wp.func
+def dense_set_ser(
+  # Data in:
+  tree_island_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  treeid: int,
+  srow: int,
+  k: int,
+  dofid: int,
+  value: float,
+  dof_densecol_in: wp.array2d[int],
+  island_cursor_in: wp.array2d[int],
+  # Out:
+  dense_J_out: wp.array3d[float],
+):
+  """dense_set of a single-entry row, or in an SER island's group its code: sign (column + 1) at the row's start."""
+  if srow >= 0:
+    isl = tree_island_in[worldid, treeid]
+    if island_cursor_in[worldid, isl * ROW_RECORD + ROW_SER] != 0:
+      col = dof_densecol_in[worldid, dofid]
+      if col >= 0:
+        n = srow & 63
+        dense_J_out[worldid, 0, (srow >> 6) + k * n] = wp.where(value < 0.0, -1.0, 1.0) * float(col + 1)
+      return
+  dense_set(worldid, srow, k, dofid, value, dof_densecol_in, dense_J_out)
 
 
 def create_groups(nworld: int, ntree: int, nv: int, njmax: int, width: int) -> types.IslandGroups:
@@ -2039,6 +2068,7 @@ def _island_world(ntree: int, chunk: int, lean: bool = False):
     wide: int,
     free_groups: bool,
     cn_cap: int,
+    ser: bool,
     # Data out:
     nisland_out: wp.array[int],
     nidof_out: wp.array[int],
@@ -2355,6 +2385,9 @@ def _island_world(ntree: int, chunk: int, lean: bool = False):
       efc_nnz_out[worldid] = wp.where(dadr > dadr0, wp.min(dadr, efc_J_out.shape[2]), 0)
     for i in range(lane, nisland, lanes):
       block = group_dense_out[worldid, island_group_out[worldid, i]]
+      island_cursor_out[worldid, i * ROW_RECORD + ROW_SER] = wp.where(
+        ser and cn_cap > 0 and block[0] > 0 and block[2] <= cn_cap, 1, 0
+      )
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE] = block[0]
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE_BASE] = block[1]
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE_ROW0] = block[3]
@@ -2364,12 +2397,14 @@ def _island_world(ntree: int, chunk: int, lean: bool = False):
     for i in range(nisland):
       blk = group_dense_out[worldid, island_group_out[worldid, i]]
       if blk[0] > 0:
+        # (SER groups: their single-entry rows carry a code, nothing reads the rest)
+        zero_other = not (ser and cn_cap > 0 and blk[2] <= cn_cap)
         r0 = island_iefcadr_out[worldid, i]
         base = i * ROW_CLASSES
         rc = r0 + island_count_out[worldid, base + ROW_OTHER]
         stride = dense_stride(blk[0])
         start = blk[1] + (r0 - blk[3]) * stride
-        for k in range(start + lane, start + (wp.min(rc, njmax_in) - r0) * stride, lanes):
+        for k in range(start + lane, start + (wp.min(rc, njmax_in) - r0) * stride * wp.where(zero_other, 1, 0), lanes):
           efc_J_out[worldid, 0, k] = 0.0
         # dense rows have no sparse entries (the row kernels leave them to this)
         re = wp.min(rc + island_count_out[worldid, base + ROW_CONTACT], njmax_in)
@@ -2468,7 +2503,8 @@ def island_layout(
       dense_width(m) if _DENSE else 0,
       # without qacc_smooth, the island solver solves the free trees
       smooth.skip_qacc_smooth(m, d),
-      _island_cn().direct_cap(m, d) if listed_flag(d) is not None else 0,
+      _island_cn().direct_cap(m, d) if listed_flag(d) is not None or _island_cn().ser_ok(m, d) else 0,
+      _island_cn().ser_ok(m, d),
     ],
     outputs=[
       d.nisland,
