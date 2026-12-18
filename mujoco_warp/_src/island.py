@@ -2503,8 +2503,10 @@ def island_layout(
       dense_width(m) if _DENSE else 0,
       # without qacc_smooth, the island solver solves the free trees
       smooth.skip_qacc_smooth(m, d),
-      _island_cn().direct_cap(m, d) if listed_flag(d) is not None or _island_cn().ser_ok(m, d) else 0,
-      _island_cn().ser_ok(m, d),
+      _island_cn().direct_cap(m, d)
+      if listed_flag(d) is not None or _island_cn().ser_ok(m, d) or _island_cn().dlim_ok(m, d)
+      else 0,
+      _island_cn().ser_ok(m, d) or _island_cn().dlim_ok(m, d),
     ],
     outputs=[
       d.nisland,

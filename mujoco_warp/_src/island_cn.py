@@ -71,6 +71,7 @@ _SRC = r"""
 #define RT {RT}
 #define WPB {WPB}
 #define INCH {INCH}
+#define DLIM {DLIM}
 #define SER {SER}
 #define DSTG {DSTG}
 #define DSTG_CAP ((NTRI + 3) / 4 * 4 / 32)
@@ -818,6 +819,7 @@ def _group_newton(
   leanr: bool = False,
   eul: bool = False,
   ser: bool = False,
+  dlim: bool = False,
 ):
   msh, maxreg = _msh_regs(arch)
   src = (
@@ -830,6 +832,7 @@ def _group_newton(
       DALIGN=island.DENSE_ALIGN,
       WPB=wpb,
       INCH=int(_INCH),
+      DLIM=int(dlim and direct and djac),
       SER=int(ser and direct),
       DSTG=int(direct and djac and os.environ.get("MJW_ISL_CN_DSTG", "0") == "1"),  # (+0.6..1.1%: shuffles were cheaper)
       FSHRINK=int(os.environ.get("MJW_ISL_CN_FSHRINK", "0") == "1"),
@@ -955,6 +958,18 @@ def _group_newton(
     eul_damp: wp.array2d[float],
     eul_qacc: wp.array2d[float],
     eul_skip: wp.array2d[int],
+    jnt_dofadr: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_range: wp.array2d[wp.vec2],
+    jnt_margin: wp.array2d[float],
+    jnt_solref: wp.array2d[wp.vec2],
+    jnt_solimp: wp.array2d[types.vec5],
+    qpos: wp.array2d[float],
+    dof_invweight0: wp.array2d[float],
+    dof_frictionloss: wp.array2d[float],
+    dof_solref: wp.array2d[wp.vec2],
+    dof_solimp: wp.array2d[types.vec5],
+    map_dof2idof: wp.array2d[int],
   ): ...
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": True}, cuda_max_registers=maxreg or None)
@@ -1038,6 +1053,18 @@ def _group_newton(
     eul_damp: wp.array2d[float],
     eul_qacc: wp.array2d[float],
     eul_skip: wp.array2d[int],
+    jnt_dofadr: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_range: wp.array2d[wp.vec2],
+    jnt_margin: wp.array2d[float],
+    jnt_solref: wp.array2d[wp.vec2],
+    jnt_solimp: wp.array2d[types.vec5],
+    qpos: wp.array2d[float],
+    dof_invweight0: wp.array2d[float],
+    dof_frictionloss: wp.array2d[float],
+    dof_solref: wp.array2d[wp.vec2],
+    dof_solimp: wp.array2d[types.vec5],
+    map_dof2idof: wp.array2d[int],
   ):
     blk, lane = wp.tid()
     group_newton(
@@ -1121,6 +1148,18 @@ def _group_newton(
       eul_damp,
       eul_qacc,
       eul_skip,
+      jnt_dofadr,
+      jnt_qposadr,
+      jnt_range,
+      jnt_margin,
+      jnt_solref,
+      jnt_solimp,
+      qpos,
+      dof_invweight0,
+      dof_frictionloss,
+      dof_solref,
+      dof_solimp,
+      map_dof2idof,
     )
 
   return kernel
@@ -1225,6 +1264,18 @@ def solve(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.Isla
       None,
       None,
       None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
     ],
     block_dim=32 * _WPB,
   )
@@ -1250,6 +1301,7 @@ def ser_ok(m: types.Model, d: types.Data) -> bool:
   """
   return (
     _SER
+    and not dlim_ok(m, d)
     and bool(getattr(m, "_ser_model", False))
     and direct_cap(m, d) > 0
     and _lean_rows(m, d)
@@ -1259,6 +1311,22 @@ def ser_ok(m: types.Model, d: types.Data) -> bool:
     and _PF8
     and _HSJ
     and not _JHF
+  )
+
+
+_DLIM = os.environ.get("MJW_ISL_CN_DLIM", "1") == "1"
+
+
+def dlim_ok(m: types.Model, d: types.Data) -> bool:
+  """Whether solve_direct's groups compute their limit and DOF friction rows (DLIM): the row kernels write only
+  their type and id, island_world leaves the rows unzeroed (every non-contact row single-entry, io m._ser_model)."""
+  return (
+    _DLIM
+    and bool(getattr(m, "_ser_model", False))
+    and m.opt.integrator != types.IntegratorType.DISCRETE
+    and direct_cap(m, d) > 0
+    and _lean_rows(m, d)
+    and djac_ok(m, d)
   )
 
 
@@ -1291,7 +1359,9 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
     d._euler_pre = True
   leanr = bool(getattr(d, "_isl_leanr", False))
   wp.launch_tiled(
-    _group_newton(island.dense_width(m), _RT, _WPB, True, d.qacc.device.arch, djac, rows_fused(m), leanr, eul, ser_ok(m, d)),
+    _group_newton(
+      island.dense_width(m), _RT, _WPB, True, d.qacc.device.arch, djac, rows_fused(m), leanr, eul, ser_ok(m, d), dlim_ok(m, d)
+    ),
     dim=nblock,
     inputs=[
       m.ntree,
@@ -1373,6 +1443,18 @@ def solve_direct(m: types.Model, d: types.Data, g: types.IslandGroups):
       d.efc.margin,
       d.cvel,
       *eulb,
+      m.jnt_dofadr,
+      m.jnt_qposadr,
+      m.jnt_range,
+      m.jnt_margin,
+      m.jnt_solref,
+      m.jnt_solimp,
+      d.qpos,
+      m.dof_invweight0,
+      m.dof_frictionloss,
+      m.dof_solref,
+      m.dof_solimp,
+      d.map_dof2idof,
     ],
     block_dim=32 * _WPB,
   )
@@ -1767,6 +1849,75 @@ for (int u = gwarp; u < total; u += nwarp) {{
     const int isl = island0 + k;
     const int start = AT(int, island_rowadr, w, isl * ROW_CLASSES + ROW_CONTACT);
     const int end = min(AT(int, island_iefcadr, w, isl) + AT(int, island_nefc, w, isl), njmax);
+#if DLIM  // (the island's limit and DOF friction rows here: the row kernels wrote only their type and id)
+    if (dj) {{
+      const int o0 = AT(int, island_rowadr, w, isl * ROW_CLASSES + ROW_OTHER), o1 = min(start, end);
+      for (int c0 = o0; c0 < o1; c0 += 32) {{
+        const int r = c0 + lane;
+        const bool in = r < o1;
+        const int ty = in ? AT(int, efc_type, w, r) : -1;
+        const int id = in ? AT(int, efc_id, w, r) : -1;
+        int col = -1;
+        float sg = 1.f;
+        if (ty == CT_LIMIT_JOINT || ty == CT_FRICTION_DOF) {{
+          const bool lim = ty == CT_LIMIT_JOINT;
+          const int dofr = lim ? AT1(int, jnt_dofadr, id) : id;
+          float pos = 0.f, fl = 0.f;
+          const float* sr;
+          const float* si;
+          if (lim) {{  // (constraint._limit_slide_hinge: a joint's second row is its upper side)
+            const float qp = AT(float, qpos, w, AT1(int, jnt_qposadr, id));
+            const float* rg = PTR2(float, jnt_range, w % jnt_range.shape[0], id);
+            const float mg = AT(float, jnt_margin, w % jnt_margin.shape[0], id);
+            const bool second =
+              r - 1 >= o0 && AT(int, efc_id, w, r - 1) == id && AT(int, efc_type, w, r - 1) == CT_LIMIT_JOINT;
+            const bool lo = qp - rg[0] < mg && !second;
+            sg = lo ? 1.f : -1.f;
+            pos = (lo ? qp - rg[0] : rg[1] - qp) - mg;
+            sr = PTR2(float, jnt_solref, w % jnt_solref.shape[0], id);
+            si = PTR2(float, jnt_solimp, w % jnt_solimp.shape[0], id);
+          }} else {{
+            fl = AT(float, dof_frictionloss, w % dof_frictionloss.shape[0], id);
+            sr = PTR2(float, dof_solref, w % dof_solref.shape[0], id);
+            si = PTR2(float, dof_solimp, w % dof_solimp.shape[0], id);
+          }}
+          // constraint._contact_kbimp, _efc_row (not discrete)
+          const float dt = AT1(float, opt_timestep, w % opt_timestep.shape[0]);
+          float timeconst = sr[0];
+          const float dampratio = sr[1];
+          if (!(disableflags & DSBL_REFSAFE)) timeconst = fmaxf(timeconst, 2.f * dt);
+          const float dmin = fminf(fmaxf(si[0], MINIMP), MAXIMP), dmax = fminf(fmaxf(si[1], MINIMP), MAXIMP);
+          const float width = fmaxf(MINVAL, si[2]), mid = fminf(fmaxf(si[3], MINIMP), MAXIMP), power = fmaxf(1.f, si[4]);
+          const float dmax_sq = dmax * dmax;
+          const float kk = !lim ? 0.f
+                                : (sr[0] <= 0.f ? -sr[0] / fmaxf(MINVAL, dmax_sq)
+                                                : 1.f / fmaxf(MINVAL, dmax_sq * timeconst * timeconst * dampratio * dampratio));
+          const float bb = sr[1] <= 0.f ? -sr[1] / fmaxf(MINVAL, dmax) : 2.f / fmaxf(MINVAL, dmax * timeconst);
+          const float imp_x = fabsf(pos) / width;
+          float imp;
+          if (dmin == dmax || si[2] <= MINVAL) imp = 0.5f * (dmin + dmax);
+          else if (imp_x <= 0.f) imp = dmin;
+          else if (imp_x >= 1.f) imp = dmax;
+          else if (power == 1.f) imp = dmin + imp_x * (dmax - dmin);
+          else if (imp_x <= mid) imp = fminf(fmaxf(dmin + (1.f / powf(mid, power - 1.f)) * powf(imp_x, power) * (dmax - dmin), dmin), dmax);
+          else imp = fminf(fmaxf(dmin + (1.f - (1.f / powf(1.f - mid, power - 1.f)) * powf(1.f - imp_x, power)) * (dmax - dmin), dmin), dmax);
+          const float invw = AT(float, dof_invweight0, w % dof_invweight0.shape[0], dofr);
+          const float vel = sg * AT(float, qvel, w, dofr);
+          AT(float, efc_D, w, r) = 1.f / fmaxf(invw * (1.f - imp) / imp, MINVAL);
+          AT(float, efc_aref, w, r) = -kk * imp * pos - bb * vel;
+          AT(float, efc_frictionloss, w, r) = fl;
+          col = AT(int, map_dof2idof, w, dofr) - idofadr;
+        }}
+        // the rows' J, a row at a time over the lanes (whole rows: island_world leaves them unzeroed)
+        for (unsigned mrow = __ballot_sync(FULL, in); mrow; mrow &= mrow - 1) {{
+          const int s = __ffs(mrow) - 1;
+          const int cs = __shfl_sync(FULL, col, s);
+          const float gs = __shfl_sync(FULL, sg, s);
+          if (lane < stride) Jw[(size_t)(c0 + s - rowadr) * stride + lane] = lane == cs ? gs : 0.f;
+        }}
+      }}
+    }}
+#endif
     for (int c0 = start; c0 < end; c0 += 32) {{
       // the chunk's rows: a contact's first row starts it (its rows are contiguous)
       const int r = c0 + lane;
@@ -2116,7 +2267,7 @@ def _jac_defines(elliptic: bool, nmaxcondim: int, rowsf: bool, leanr: bool, jqv:
     f"#define MINIMP {float(types.MJ_MINIMP)!r}f\n#define MAXIMP {float(types.MJ_MAXIMP)!r}f\n"
     f"#define DSBL_REFSAFE {int(types.DisableBit.REFSAFE)}\n#define T_FL {int(types.ConstraintType.CONTACT_FRICTIONLESS)}\n"
     f"#define T_PYR {int(types.ConstraintType.CONTACT_PYRAMIDAL)}\n"
-    f"#define ROW_CLASSES {island.ROW_CLASSES}\n#define ROW_CONTACT {island.ROW_CONTACT}\n"
+    f"#define ROW_CLASSES {island.ROW_CLASSES}\n#define ROW_CONTACT {island.ROW_CONTACT}\n#define ROW_OTHER {island.ROW_OTHER}\n"
   )
 
 

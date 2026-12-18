@@ -400,7 +400,8 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(niter[0], niter[1])
 
   def test_single_entry_rows(self):
-    """Limit and DOF friction rows as a column and a sign (island_cn SER): the dense rows' solve."""
+    """Limit and DOF friction rows as a column and a sign (island_cn SER), or computed in the solve (DLIM): the dense
+    rows' solve."""
     from mujoco_warp._src import smooth  # noqa: PLC0415
 
     def tree(k):
@@ -416,20 +417,23 @@ class IslandSolverTest(parameterized.TestCase):
     )
     mjd = mujoco.MjData(mjm)
     mjd.qpos[7:10] = mjd.qpos[17:20] = [0.3, -0.3, 0.3]  # (past the limits)
+    mjd.qvel[:] = np.random.default_rng(0).normal(scale=0.5, size=mjm.nv)
     out = []
-    for ser in (False, True):
+    for ser, dlim in ((False, False), (True, False), (False, True)):
       m = mjw.put_model(mjm)
       d = mjw.put_data(mjm, mjd, nworld=2, nconmax=64, njmax=128)
       with (
         mock.patch.object(smooth, "_LEAN", True),
         mock.patch.object(island_cn, "_SER", ser),
+        mock.patch.object(island_cn, "_DLIM", dlim),
         mock.patch.object(constraint, "_ISLAND_NV", "0"),
       ):
         mjw.forward(m, d)
       self.assertGreater(d.nl.numpy().min(), 0)
       self.assertGreater(d.nf.numpy().min(), 0)
       out.append(d.qacc.numpy().copy())
-    np.testing.assert_allclose(out[1], out[0], rtol=1e-4, atol=1e-4 * np.abs(out[0]).max())
+    for o in out[1:]:
+      np.testing.assert_allclose(o, out[0], rtol=1e-4, atol=1e-4 * np.abs(out[0]).max())
 
   def test_hessian(self):
     """Each island's H block is M + J'DJ over its quadratic rows, after incremental updates.

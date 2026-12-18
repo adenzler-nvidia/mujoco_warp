@@ -30,6 +30,8 @@ from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.island import ROW_CLASSES
 from mujoco_warp._src.island import ROW_CONTACT
 from mujoco_warp._src.island import ROW_OTHER
+from mujoco_warp._src.island import ROW_RECORD
+from mujoco_warp._src.island import ROW_SER
 from mujoco_warp._src.island import dense_set
 from mujoco_warp._src.island import dense_stride
 from mujoco_warp._src.island import dsu_union
@@ -2295,7 +2297,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
 
 
 @cache_kernel
-def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool = False):
+def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool = False, dlim: bool = False):
   # sparse Newton adds these rows to the Hessian diagonal directly, so they get no JTDAJ block
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -2387,6 +2389,14 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
     if efcid >= njmax_in:
       dof_frictionadr_out[worldid, dofid] = -1
       return
+
+    if wp.static(dlim):  # (island_cn computes its groups' DOF friction rows: their type and id only)
+      if island_cursor_out and srow >= 0:
+        if island_cursor_out[worldid, tree_island_in[worldid, dof_treeid[dofid]] * ROW_RECORD + ROW_SER] != 0:
+          efc_type_out[worldid, efcid] = ConstraintType.FRICTION_DOF
+          efc_id_out[worldid, efcid] = dofid
+          dof_frictionadr_out[worldid, dofid] = efcid
+          return
 
     # rows of dense row groups have no sparse entries; in island order, rows without storage stay
     # empty (their force acts on no DOF)
@@ -2686,6 +2696,7 @@ def _limit_slide_hinge(
   jmajor: bool = False,
   agg: bool = False,
   pf: bool = False,
+  dlim: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -2799,6 +2810,14 @@ def _limit_slide_hinge(
 
     # rows past njmax are dropped
     nrow = wp.min(nrow, njmax_in - efcadr)
+
+    if wp.static(dlim):  # (island_cn computes its groups' limit rows: their type and id only, island_cn.dlim_ok)
+      if island_cursor_out and srow >= 0:
+        if island_cursor_out[worldid, tree_island_in[worldid, dof_treeid[dofadr]] * ROW_RECORD + ROW_SER] != 0:
+          for k in range(nrow):
+            efc_type_out[worldid, efcadr + k] = ConstraintType.LIMIT_JOINT
+            efc_id_out[worldid, efcadr + k] = jntid
+          return
 
     # rows of dense row groups have no sparse entries; in island order, rows without storage stay
     # empty (their force acts on no DOF)
@@ -7614,7 +7633,7 @@ def _make_rows(
 
     if contacts is not True and not (m.opt.disableflags & types.DisableBit.FRICTIONLOSS):
       wp.launch(
-        _friction_dof(m.is_sparse, is_discrete, enable_sleep),
+        _friction_dof(m.is_sparse, is_discrete, enable_sleep, island_cursor is not None and island_cn.dlim_ok(m, d)),
         dim=(d.nworld, 0 if island_cursor is None and getattr(d, "_kin_rows_done", 0) else m.nv),
         inputs=[
           m.nv,
@@ -7756,7 +7775,16 @@ def _make_rows(
       # (lean island order: nothing reads the limit rows' pos, margin, vel either)
       lim_lean = island_cursor is not None and _LIM_LEAN and _island_lean_rows(m, d)
       wp.launch(
-        _limit_slide_hinge(m.is_sparse, newton, is_discrete, enable_sleep, _LIM_JMAJOR, _LIM_AGG, _LIM_PF),
+        _limit_slide_hinge(
+          m.is_sparse,
+          newton,
+          is_discrete,
+          enable_sleep,
+          _LIM_JMAJOR,
+          _LIM_AGG,
+          _LIM_PF,
+          island_cursor is not None and island_cn.dlim_ok(m, d),
+        ),
         dim=(nlim, d.nworld) if _LIM_JMAJOR else (d.nworld, nlim),
         inputs=[
           m.nv,
