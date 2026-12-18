@@ -2351,6 +2351,7 @@ def _island_world(ntree: int, chunk: int, lean: bool = False):
     ) % wp.static(DENSE_ALIGN)
     dadr = dadr0
     need = dadr + sparse
+    wlisted = int(0)  # (this world's groups the island solver lists: its row maps are read)
     for gc in range(NCH):
       g0 = gc * K
       wp.tile_assign(dsize, wp.tile_zeros(shape=K, dtype=int))
@@ -2377,6 +2378,7 @@ def _island_world(ntree: int, chunk: int, lean: bool = False):
         if listed_out and i < ngroup and not group_asleep_out[worldid, i]:
           if not (cn_cap > 0 and block[0] > 0 and block[2] <= cn_cap):
             listed_out[0] = 1
+            wlisted = 1
       dadr += wp.tile_sum(wp.tile_map(_granted, dsize, dgrow, wp.tile_full(K, cap, dtype=int)))[0]
       need += wp.tile_sum(dext)[0]
       tile_sync()
@@ -2441,9 +2443,14 @@ def _island_world(ntree: int, chunk: int, lean: bool = False):
     # group
     # acc is free again
     iefc = acc
+    # (lean: a world without listed groups has no reader of its row maps, island_cn.solve_direct takes them all)
+    rowmaps = True
+    if wp.static(lean):
+      if listed_out:
+        rowmaps = wp.tile_reduce(wp.add, wp.tile(wlisted))[0] > 0
     for lc in range(NCH):
       l0 = lc * K
-      if l0 < nisland:
+      if l0 < nisland and rowmaps:
         wp.tile_assign(iefc, wp.tile_load(island_iefcadr_out[worldid], shape=K, offset=l0))
         tile_sync()
         nk = wp.min(K, nisland - l0)
