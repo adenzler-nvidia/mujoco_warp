@@ -7295,6 +7295,8 @@ def _make_rows(
   newton = m.opt.solver == types.SolverType.NEWTON
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  # (experiment, vw.py: trees another path solves, their bodies marked asleep: no friction or limit rows)
+  skip_awake = getattr(d, "_row_skip_awake", None)
   # island order: the equality and friction rows' counts per island (MuJoCo's island_ne, island_nf)
   island_ne = d.island_ne if island_cursor is not None else None
   island_nf = d.island_nf if island_cursor is not None else None
@@ -7682,7 +7684,12 @@ def _make_rows(
 
     if contacts is not True and not (m.opt.disableflags & types.DisableBit.FRICTIONLOSS):
       wp.launch(
-        _friction_dof(m.is_sparse, is_discrete, enable_sleep, island_cursor is not None and island_cn.dlim_ok(m, d)),
+        _friction_dof(
+          m.is_sparse,
+          is_discrete,
+          enable_sleep or skip_awake is not None,
+          island_cursor is not None and island_cn.dlim_ok(m, d),
+        ),
         dim=(d.nworld, 0 if island_cursor is None and getattr(d, "_kin_rows_done", 0) else m.nv),
         inputs=[
           m.nv,
@@ -7695,7 +7702,7 @@ def _make_rows(
           m.dof_frictionloss,
           m.dof_invweight0,
           d.qvel,
-          d.body_awake,
+          d.body_awake if skip_awake is None else skip_awake,
           tree_island,
           d.njmax,
           d.njmax_nnz,
@@ -7773,7 +7780,7 @@ def _make_rows(
     # limit
     if contacts is not True and not (m.opt.disableflags & types.DisableBit.LIMIT):
       wp.launch(
-        _limit_ball(m.is_sparse, newton, is_discrete, enable_sleep),
+        _limit_ball(m.is_sparse, newton, is_discrete, enable_sleep or skip_awake is not None),
         dim=(d.nworld, m.jnt_limited_ball_adr.size),
         inputs=[
           m.nv,
@@ -7791,7 +7798,7 @@ def _make_rows(
           m.jnt_limited_ball_adr,
           d.qpos,
           d.qvel,
-          d.body_awake,
+          d.body_awake if skip_awake is None else skip_awake,
           tree_island,
           d.njmax,
           d.njmax_nnz,
@@ -7828,7 +7835,7 @@ def _make_rows(
           m.is_sparse,
           newton,
           is_discrete,
-          enable_sleep,
+          enable_sleep or skip_awake is not None,
           _LIM_JMAJOR,
           _LIM_AGG,
           _LIM_PF,
@@ -7851,7 +7858,7 @@ def _make_rows(
           m.jnt_limited_slide_hinge_adr,
           d.qpos,
           d.qvel,
-          d.body_awake,
+          d.body_awake if skip_awake is None else skip_awake,
           tree_island,
           d.njmax,
           d.njmax_nnz,

@@ -229,17 +229,22 @@ def data(vw: VW, d: types.Data) -> types.Data:
   nt = vw.ntree
   d_v = io.put_data(vw.mjm_v, mujoco.MjData(vw.mjm_v), nworld=d.nworld * nt, nconmax=1, njmax=d.njmax // nt)
   views = {}
-  for name in ("qpos", "qvel", "qacc", "qacc_warmstart", "qacc_smooth", "qfrc_smooth", "qfrc_constraint", "M", "cdof"):
+  outs = () if _LANE else ("qacc", "qfrc_constraint")  # (lanes: the solve's outputs merged per tree, merge())
+  for name in ("qpos", "qvel", "qacc_warmstart", "qacc_smooth", "qfrc_smooth", "M", "cdof") + outs:
     views[name] = _view(getattr(d, name), nt)
   # (contacts: d's, but their world and geoms in the virtual worlds' indexing)
   # (dist: a view of its own, the key of per-Data contact buffers, e.g. constraint.contact_hand's)
   c = d.contact
   dist = wp.array(ptr=c.dist.ptr, dtype=c.dist.dtype, shape=c.dist.shape, device=c.dist.device, copy=False)
-  views["contact"] = dataclasses.replace(c, dist=dist, worldid=wp.empty_like(c.worldid), geom=wp.empty_like(c.geom))
+  own = {"worldid": wp.empty_like(c.worldid), "geom": wp.empty_like(c.geom)}
+  if _LANE:  # (contacts of trees the island lane solves: not constraints here)
+    own["type"] = wp.empty_like(c.type)
+  views["contact"] = dataclasses.replace(c, dist=dist, **own)
   views["nacon"] = d.nacon
   views["naconmax"] = d.naconmax
   d_v = dataclasses.replace(d_v, **views)
-  d_v.efc = dataclasses.replace(d_v.efc, Ma=_view(d.efc.Ma, nt))
+  if not _LANE:
+    d_v.efc = dataclasses.replace(d_v.efc, Ma=_view(d.efc.Ma, nt))
   return d_v
 
 
@@ -282,6 +287,127 @@ def _gather_roots(
   subtree_com_out[u, b] = subtree_com_in[w, wp.where(b == 0, 0, 1 + t * nbt)]
 
 
+@wp.kernel
+def _classify(
+  nt: int,
+  geom_tree: wp.array[int],
+  nacon_in: wp.array[int],
+  dist_in: wp.array[float],
+  includemargin_in: wp.array[float],
+  type_in: wp.array[int],
+  geom_in: wp.array[wp.vec2i],
+  worldid_in: wp.array[int],
+  coupled_out: wp.array[int],
+  any_out: wp.array[int],
+):
+  c = wp.tid()
+  if c >= nacon_in[0]:
+    return
+  if (type_in[c] & int(types.ContactType.CONSTRAINT)) == 0 or dist_in[c] - includemargin_in[c] >= 0.0:
+    return
+  g = geom_in[c]
+  t0 = geom_tree[g[0]]
+  t1 = geom_tree[g[1]]
+  if t0 >= 0 and t1 >= 0 and t0 != t1:
+    w = worldid_in[c]
+    coupled_out[w * nt + t0] = 1
+    coupled_out[w * nt + t1] = 1
+    any_out[0] = 1
+
+
+@wp.kernel
+def _split(
+  nt: int,
+  geom_local: wp.array[int],
+  geom_tree: wp.array[int],
+  coupled_in: wp.array[int],
+  nacon_in: wp.array[int],
+  type_in: wp.array[int],
+  geom_in: wp.array[wp.vec2i],
+  worldid_in: wp.array[int],
+  geom_v_out: wp.array[wp.vec2i],
+  worldid_v_out: wp.array[int],
+  type_v_out: wp.array[int],
+  type_i_out: wp.array[int],
+):
+  c = wp.tid()
+  if c >= nacon_in[0]:
+    return
+  g = geom_in[c]
+  t0 = geom_tree[g[0]]
+  t1 = geom_tree[g[1]]
+  w = worldid_in[c]
+  coupled = (t0 >= 0 and coupled_in[w * nt + t0] != 0) or (t1 >= 0 and coupled_in[w * nt + t1] != 0)
+  ty = type_in[c]
+  off = ty & ~int(types.ContactType.CONSTRAINT)
+  type_v_out[c] = wp.where(coupled, off, ty)
+  type_i_out[c] = wp.where(coupled, ty, off)
+  geom_v_out[c] = wp.vec2i(geom_local[g[0]], geom_local[g[1]])
+  worldid_v_out[c] = w * nt + wp.max(wp.max(t0, t1), 0)
+
+
+@wp.kernel
+def _skip_awake(nt: int, nbt: int, coupled_in: wp.array[int], awake_out: wp.array2d[int]):
+  w, b = wp.tid()
+  if b == 0:
+    awake_out[w, b] = int(types.SleepState.STATIC)
+    return
+  t = (b - 1) // nbt
+  awake_out[w, b] = wp.where(coupled_in[w * nt + t] != 0, int(types.SleepState.AWAKE), int(types.SleepState.ASLEEP))
+
+
+@wp.kernel
+def _merge(
+  nt: int,
+  nvt: int,
+  coupled_in: wp.array[int],
+  qacc_v: wp.array2d[float],
+  ma_v: wp.array2d[float],
+  qfrc_v: wp.array2d[float],
+  qacc_out: wp.array2d[float],
+  ma_out: wp.array2d[float],
+  qfrc_out: wp.array2d[float],
+):
+  u, i = wp.tid()
+  if coupled_in[u] != 0:
+    return
+  w = u // nt
+  j = (u - w * nt) * nvt + i
+  qacc_out[w, j] = qacc_v[u, i]
+  ma_out[w, j] = ma_v[u, i]
+  qfrc_out[w, j] = qfrc_v[u, i]
+
+
+class Lanes:
+  """Per-tree lane buffers: coupled trees (a cross-tree contact), island-lane contact types, asleep marks."""
+
+  def __init__(self, d: types.Data, nt: int, nbody: int):
+    self.coupled = wp.zeros(d.nworld * nt, dtype=int)
+    self.any = wp.zeros(1, dtype=int)
+    self.type_i = wp.empty_like(d.contact.type)
+    self.awake = wp.empty((d.nworld, nbody), dtype=int)
+
+
+def prepare_lanes(vw: VW, d: types.Data, d_v: types.Data, ln: Lanes):
+  """Classifies the trees and splits the contacts between the lanes."""
+  ln.coupled.zero_()
+  ln.any.zero_()
+  c = d.contact
+  wp.launch(
+    _classify,
+    dim=d.naconmax,
+    inputs=[vw.ntree, vw.geom_tree, d.nacon, c.dist, c.includemargin, c.type, c.geom, c.worldid],
+    outputs=[ln.coupled, ln.any],
+  )
+  wp.launch(
+    _split,
+    dim=d.naconmax,
+    inputs=[vw.ntree, vw.geom_local, vw.geom_tree, ln.coupled, d.nacon, c.type, c.geom, c.worldid],
+    outputs=[d_v.contact.geom, d_v.contact.worldid, d_v.contact.type, ln.type_i],
+  )
+  wp.launch(_gather_roots, dim=(d_v.nworld, 2), inputs=[vw.ntree, vw.nbt, d.subtree_com], outputs=[d_v.subtree_com])
+
+
 def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
   """The virtual worlds' contact worlds, geoms, root coms; cross: a cross-tree contact."""
   wp.launch(
@@ -298,6 +424,7 @@ def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
 _VW = {}  # id(m) -> VW | None
 _KIN_ROWS = __import__("os").environ.get("MJW_VW_KROWS", "1") == "1"
 _FALLBACK = __import__("os").environ.get("MJW_VW_FALLBACK", "1") == "1"  # (cross-tree contacts: the island path)
+_LANE = __import__("os").environ.get("MJW_VW_LANE", "1") == "1"  # (per-tree lanes, else per-step fallback)
 _EPRE = __import__("os").environ.get("MJW_VW_EPRE", "0") == "1"  # (the solve does euler's damping solve: +0.6..1%)
 _DV = {}  # id(d.qacc) -> (d, d_v, cross)
 
@@ -313,7 +440,7 @@ def _get(m: types.Model, d: types.Data):
     return None
   ent = _DV.get(id(d.qacc))
   if ent is None or ent[0] is not d:
-    ent = _DV[id(d.qacc)] = (d, data(V, d), wp.zeros(1, dtype=int))
+    ent = _DV[id(d.qacc)] = (d, data(V, d), Lanes(d, V.ntree, m.nbody) if _LANE else wp.zeros(1, dtype=int))
     if _KIN_ROWS:
       d._vw = (V.m_v, ent[1])  # (the tree-mode kinematics writes the virtual worlds' limit and friction rows)
   return V, ent[1], ent[2]
@@ -379,6 +506,81 @@ def _epre_take(qe_in: wp.array2d[float], fallback_in: wp.array[int], qe_out: wp.
     skip_out[u, 0] = 1
 
 
+def _restoring(objs, fn):
+  """Runs fn, then restores the objects' private host-side flags and the fused solve's tail result."""
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  snap = [{n: v for n, v in vars(o).items() if n.startswith("_")} for o in objs]
+  tail = solver_fused._TAIL_RESULT
+  try:
+    fn()
+  finally:
+    for o, sn in zip(objs, snap):
+      for n in [n for n in vars(o) if n.startswith("_") and n not in sn]:
+        delattr(o, n)
+      for n, v in sn.items():
+        setattr(o, n, v)
+    solver_fused._TAIL_RESULT = tail
+
+
+def _solve_lanes(m, d, V, d_v, ln, in_fwd, mc0, solve0, a, k):
+  """The virtual-world lane for every tree, the island lane for the coupled ones, then the per-tree merge."""
+  from mujoco_warp._src import forward  # noqa: PLC0415
+  from mujoco_warp._src import solver_fused  # noqa: PLC0415
+
+  d_v._in_forward = in_fwd
+  mc0(V.m_v, d_v)
+  step = solver_fused._STEP
+  solver_fused._STEP = False  # (no fused integration tail on the views)
+  try:
+    solve0(V.m_v, d_v)
+  finally:
+    solver_fused._STEP = step
+
+  def island_lane():
+    pre = forward._EULER_PRE
+    forward._EULER_PRE = False  # (forward.euler's damping solve over the merged qacc)
+    typ = d.contact.type
+    d.contact.type = ln.type_i  # (the contacts of uncoupled trees are not constraints here)
+    d._row_skip_awake = ln.awake  # (nor their friction and limit rows)
+    try:
+      mc0(m, d)
+      solve0(m, d, *a, **k)
+    finally:
+      forward._EULER_PRE = pre
+      d.contact.type = typ
+      d._row_skip_awake = None
+
+  wp.launch(_skip_awake, dim=(d.nworld, m.nbody), inputs=[V.ntree, V.nbt, ln.coupled], outputs=[ln.awake])
+  if not _FALLBACK:
+    pass
+  elif not d.qacc.device.is_capturing:
+    _restoring((d,), lambda: wp.capture_if(ln.any, on_true=island_lane))
+  else:  # (no allocations in a conditional body: the lane's, made by an eager run, served from a cache)
+    cache = _ALLOC.setdefault(id(d.qacc), {})
+    from warp._src import context as wpc  # noqa: PLC0415
+
+    g = wpc.capture_pause()
+    try:
+      with _allocs(cache, record=True):
+        _restoring((d, d_v), island_lane)
+      wp.synchronize_device(d.qacc.device)
+    finally:
+      wpc.capture_resume(g)
+
+    def body():
+      with _allocs(cache, record=False):
+        island_lane()
+
+    _restoring((d,), lambda: wp.capture_if(ln.any, on_true=body))
+  wp.launch(
+    _merge,
+    dim=(d_v.nworld, V.m_v.nv),
+    inputs=[V.ntree, V.m_v.nv, ln.coupled, d_v.qacc, d_v.efc.Ma, d_v.qfrc_constraint],
+    outputs=[d.qacc, d.efc.Ma, d.qfrc_constraint],
+  )
+
+
 def install():
   """Route make_constraint / solve of models registered with register() through virtual worlds."""
   from mujoco_warp._src import constraint  # noqa: PLC0415
@@ -401,8 +603,11 @@ def install():
     d._split_side = None
     if side is not None:
       wp.get_stream(d.nefc.device).wait_stream(side)
-    cross.zero_()
-    prepare(V, d, d_v, cross)
+    if _LANE:
+      prepare_lanes(V, d, d_v, cross)
+    else:
+      cross.zero_()
+      prepare(V, d, d_v, cross)
     d_v._np_lean = getattr(d, "_np_lean", False)  # (the narrowphase left the contact parameters to the rows)
     d._vw_rows = True  # (the rows with the solve: the island path's or the virtual worlds', by cross)
 
@@ -412,6 +617,8 @@ def install():
     d._vw_rows = False
     V, d_v, cross = _get(m, d)
     in_fwd = getattr(d, "_in_forward", False)
+    if _LANE:
+      return _solve_lanes(m, d, V, d_v, cross, in_fwd, mc0, solve0, a, k)
 
     def island_path():
       from mujoco_warp._src import forward  # noqa: PLC0415

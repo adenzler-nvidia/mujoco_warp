@@ -43,8 +43,8 @@ _ARM = """
 """
 
 
-def _xml(gap: float) -> str:
-  arms = "".join(_ARM.format(x=i * gap) for i in range(3))
+def _xml(xs) -> str:
+  arms = "".join(_ARM.format(x=x) for x in (xs if isinstance(xs, tuple) else (0.0, xs, 2 * xs)))
   opt = '<option tolerance="1e-12"/>'  # (both paths to convergence: float32 stops early at different iterates)
   return f'<mujoco>{opt}<worldbody><geom type="plane" size="5 5 .1"/>{arms}</worldbody></mujoco>'
 
@@ -60,8 +60,9 @@ class VWTest(parameterized.TestCase):
     vw.uninstall()
     super().tearDown()
 
-  @parameterized.parameters((1.5, 0), (0.3, 1))  # apart: the virtual worlds; touching: the island path
-  def test_matches_island_path(self, gap, cross):
+  # apart: the virtual-world lane; touching: the island lane for the touching trees
+  @parameterized.parameters(((0.0, 1.5, 3.0), (0, 0, 0)), ((0.0, 0.3, 2.0), (1, 1, 0)), ((0.0, 0.3, 0.6), (1, 1, 1)))
+  def test_matches_island_path(self, gap, coupled):
     if not wp.get_device().is_cuda:
       self.skipTest("CUDA only")
     mjm = mujoco.MjModel.from_xml_string(_xml(gap))
@@ -74,13 +75,16 @@ class VWTest(parameterized.TestCase):
       mjw.step(m, d)
     mjw.forward(m, d)
     qacc = d.qacc.numpy().copy()
+    nefc = d.nefc.numpy().copy()
 
     vw.register(m, mjm)
     for _ in range(2):  # (the second forward: the kinematics writes the virtual worlds' rows)
       mjw.forward(m, d)
-    _, d_v, flag = vw._get(m, d)
-    self.assertEqual(flag.numpy()[0], cross)
-    if not cross:  # (limit and contact rows in every virtual world)
+    _, d_v, lanes = vw._get(m, d)
+    np.testing.assert_array_equal(lanes.coupled.numpy().reshape(4, 3)[0], coupled)
+    if any(coupled) and not all(coupled):  # (the island lane: the coupled trees' rows only)
+      self.assertTrue(np.all(d.nefc.numpy() < nefc))
+    if not any(coupled):  # (limit and contact rows in every virtual world)
       self.assertGreater(d_v.nl.numpy().sum(), 0)
       self.assertTrue(np.all(d_v.nefc.numpy() > d_v.nl.numpy()))
       if smooth.tm_classes(m, d) and kin_cn.frc_supported(m, d):
