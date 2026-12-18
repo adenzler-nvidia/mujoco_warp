@@ -285,7 +285,7 @@ def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
 _VW = {}  # id(m) -> VW | None
 _KIN_ROWS = __import__("os").environ.get("MJW_VW_KROWS", "1") == "1"
 _FALLBACK = __import__("os").environ.get("MJW_VW_FALLBACK", "1") == "1"
-_EPRE = __import__("os").environ.get("MJW_VW_EPRE", "1") == "1"  # (the solve does euler's damping solve)  # (cross-tree contacts: the island path)
+_EPRE = __import__("os").environ.get("MJW_VW_EPRE", "0") == "1"  # (the solve does euler's damping solve: +0.6..1%)  # (cross-tree contacts: the island path)
 _DV = {}  # id(d.qacc) -> (d, d_v, cross)
 
 

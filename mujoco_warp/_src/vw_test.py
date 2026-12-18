@@ -108,6 +108,7 @@ class VWTest(parameterized.TestCase):
 
     qvel = steps(3)
     vw.register(m, mjm)
+    self.enter_context(mock.patch.object(vw, "_EPRE", True))
     np.testing.assert_allclose(steps(3), qvel, rtol=1e-3, atol=1e-4 * np.abs(qvel).max())
 
   def test_not_eligible(self):
