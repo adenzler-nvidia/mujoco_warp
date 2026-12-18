@@ -1907,9 +1907,12 @@ def _kinematics_native(
   src = _kw2_src(_SRC) if kw2 else (_compact_src(_SRC) if compact else _SRC)
   nt = 1
   if tm:
-    assert not kw2 and not persist and not rows
+    # (rows in tree mode: a virtual world's, vw.py, its local dofs and joints)
+    assert not kw2 and not persist and (not rows or (len(tm) > 2 and tm[2]))
     nt = tm[0]
     src = _tm_src(src, nt, dict(tm[1]))
+    if rows:
+      src = _tm_vw_rows(src)
   if layout:
     src = _bake(src, layout)
   src = src.replace("NJNT_REAL", str(njnt)).replace("NV_REAL", str(nv))
@@ -2481,6 +2484,21 @@ def _tm_calls(src: str, macro: str):
       i += 1
     out.append((mt.start(), i, args))
   return out
+
+
+_VW_OUT = (
+  "efc_J_rownnz_out efc_J_rowadr_out efc_J_colind_out efc_J_out efc_type_out efc_id_out efc_D_out efc_aref_out "
+  "efc_vel_out efc_pos_out efc_margin_out efc_frictionloss_out dof_frictionadr_out ne_out nf_out nl_out nefc_out "
+  "jtdaj_nblock_out efc_nnz_out hcount_out"
+).split()
+
+
+def _tm_vw_rows(src: str) -> str:
+  """Tree mode with rows: the rows and counters in the virtual worlds' arrays (the tree's VW, not its world)."""
+  for n in _VW_OUT:
+    src = re.sub(r"(AT1?\((?:int|float), " + n + r", )w([,)])", r"\1VW\2", src)
+    src = src.replace(f"(size_t)w * {n}.strides[0]", f"(size_t)VW * {n}.strides[0]")
+  return src
 
 
 def _tm_src(src: str, nt: int, offs) -> str:

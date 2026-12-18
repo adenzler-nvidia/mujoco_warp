@@ -195,12 +195,14 @@ def data(vw: VW, d: types.Data) -> types.Data:
   from mujoco_warp._src import io  # noqa: PLC0415
 
   nt = vw.ntree
-  d_v = io.put_data(
-    vw.mjm_v, mujoco.MjData(vw.mjm_v), nworld=d.nworld * nt, nconmax=-(-d.naconmax // (d.nworld * nt)), njmax=d.njmax // nt
-  )
+  d_v = io.put_data(vw.mjm_v, mujoco.MjData(vw.mjm_v), nworld=d.nworld * nt, nconmax=1, njmax=d.njmax // nt)
   views = {}
   for name in ("qpos", "qvel", "qacc", "qacc_warmstart", "qacc_smooth", "qfrc_smooth", "qfrc_constraint", "M", "cdof"):
     views[name] = _view(getattr(d, name), nt)
+  # (contacts: d's, but their world and geoms in the virtual worlds' indexing)
+  views["contact"] = dataclasses.replace(d.contact, worldid=wp.empty_like(d.contact.worldid), geom=wp.empty_like(d.contact.geom))
+  views["nacon"] = d.nacon
+  views["naconmax"] = d.naconmax
   d_v = dataclasses.replace(d_v, **views)
   d_v.efc = dataclasses.replace(d_v.efc, Ma=_view(d.efc.Ma, nt))
   return d_v
@@ -210,41 +212,17 @@ def data(vw: VW, d: types.Data) -> types.Data:
 def _remap_contacts(
   # In:
   nt: int,
-  nbt: int,
   geom_local: wp.array[int],
   geom_tree: wp.array[int],
   nacon_in: wp.array[int],
-  dist_in: wp.array[float],
-  pos_in: wp.array[wp.vec3],
-  frame_in: wp.array[wp.mat33],
-  includemargin_in: wp.array[float],
-  friction_in: wp.array[types.vec5],
-  solref_in: wp.array[wp.vec2],
-  solreffriction_in: wp.array[wp.vec2],
-  solimp_in: wp.array[types.vec5],
-  dim_in: wp.array[int],
   geom_in: wp.array[wp.vec2i],
   worldid_in: wp.array[int],
-  type_in: wp.array[int],
   # Out:
-  nacon_out: wp.array[int],
-  dist_out: wp.array[float],
-  pos_out: wp.array[wp.vec3],
-  frame_out: wp.array[wp.mat33],
-  includemargin_out: wp.array[float],
-  friction_out: wp.array[types.vec5],
-  solref_out: wp.array[wp.vec2],
-  solreffriction_out: wp.array[wp.vec2],
-  solimp_out: wp.array[types.vec5],
-  dim_out: wp.array[int],
   geom_out: wp.array[wp.vec2i],
   worldid_out: wp.array[int],
-  type_out: wp.array[int],
   cross_out: wp.array[int],
 ):
   c = wp.tid()
-  if c == 0:
-    nacon_out[0] = nacon_in[0]
   if c >= nacon_in[0]:
     return
   g = geom_in[c]
@@ -252,94 +230,38 @@ def _remap_contacts(
   t1 = geom_tree[g[1]]
   if t0 >= 0 and t1 >= 0 and t0 != t1:
     cross_out[0] = 1
-  t = wp.max(t0, t1)
-  dist_out[c] = dist_in[c]
-  pos_out[c] = pos_in[c]
-  frame_out[c] = frame_in[c]
-  includemargin_out[c] = includemargin_in[c]
-  friction_out[c] = friction_in[c]
-  solref_out[c] = solref_in[c]
-  solreffriction_out[c] = solreffriction_in[c]
-  solimp_out[c] = solimp_in[c]
-  dim_out[c] = dim_in[c]
   geom_out[c] = wp.vec2i(geom_local[g[0]], geom_local[g[1]])
-  worldid_out[c] = worldid_in[c] * nt + wp.max(t, 0)
-  type_out[c] = type_in[c]
+  worldid_out[c] = worldid_in[c] * nt + wp.max(wp.max(t0, t1), 0)
 
 
 @wp.kernel
-def _gather_bodies(
+def _gather_roots(
   nt: int,
   nbt: int,
   subtree_com_in: wp.array2d[wp.vec3],
-  xpos_in: wp.array2d[wp.vec3],
-  xquat_in: wp.array2d[wp.quat],
   subtree_com_out: wp.array2d[wp.vec3],
-  xpos_out: wp.array2d[wp.vec3],
-  xquat_out: wp.array2d[wp.quat],
 ):
-  u, b = wp.tid()
+  u, b = wp.tid()  # (b: the world body and the tree's root, body 1)
   w = u // nt
   t = u - w * nt
-  bg = wp.where(b == 0, 0, 1 + t * nbt + (b - 1))
-  subtree_com_out[u, b] = subtree_com_in[w, bg]
-  xpos_out[u, b] = xpos_in[w, bg]
-  xquat_out[u, b] = xquat_in[w, bg]
+  subtree_com_out[u, b] = subtree_com_in[w, wp.where(b == 0, 0, 1 + t * nbt)]
 
 
 def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
-  """The virtual worlds' contacts and body frames from d's (world) ones; cross: any contact between two trees."""
-  c, cv = d.contact, d_v.contact
+  """The virtual worlds' contact worlds and geoms and root centers of mass from d's; cross: a contact between trees."""
   wp.launch(
     _remap_contacts,
     dim=d.naconmax,
-    inputs=[
-      vw.ntree,
-      vw.nbt,
-      vw.geom_local,
-      vw.geom_tree,
-      d.nacon,
-      c.dist,
-      c.pos,
-      c.frame,
-      c.includemargin,
-      c.friction,
-      c.solref,
-      c.solreffriction,
-      c.solimp,
-      c.dim,
-      c.geom,
-      c.worldid,
-      c.type,
-    ],
-    outputs=[
-      d_v.nacon,
-      cv.dist,
-      cv.pos,
-      cv.frame,
-      cv.includemargin,
-      cv.friction,
-      cv.solref,
-      cv.solreffriction,
-      cv.solimp,
-      cv.dim,
-      cv.geom,
-      cv.worldid,
-      cv.type,
-      cross,
-    ],
+    inputs=[vw.ntree, vw.geom_local, vw.geom_tree, d.nacon, d.contact.geom, d.contact.worldid],
+    outputs=[d_v.contact.geom, d_v.contact.worldid, cross],
   )
-  wp.launch(
-    _gather_bodies,
-    dim=(d_v.nworld, vw.m_v.nbody),
-    inputs=[vw.ntree, vw.nbt, d.subtree_com, d.xpos, d.xquat],
-    outputs=[d_v.subtree_com, d_v.xpos, d_v.xquat],
-  )
+  wp.launch(_gather_roots, dim=(d_v.nworld, 2), inputs=[vw.ntree, vw.nbt, d.subtree_com], outputs=[d_v.subtree_com])
 
 
 # --- step hook (experiment) ------------------------------------------------------------------------------------------
 
 _VW = {}  # id(m) -> VW | None
+_KIN_ROWS = __import__("os").environ.get("MJW_VW_KROWS", "1") == "1"
 _DV = {}  # id(d.qacc) -> (d, d_v, cross)
 
 
@@ -355,6 +277,8 @@ def _get(m: types.Model, d: types.Data):
   ent = _DV.get(id(d.qacc))
   if ent is None or ent[0] is not d:
     ent = _DV[id(d.qacc)] = (d, data(V, d), wp.zeros(1, dtype=int))
+    if _KIN_ROWS:
+      d._vw = (V.m_v, ent[1])  # (the tree-mode kinematics writes the virtual worlds' limit and friction rows)
   return V, ent[1], ent[2]
 
 

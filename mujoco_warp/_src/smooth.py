@@ -1391,6 +1391,7 @@ def _launch_kinematics_fused_one(m: Model, d: Data, with_com: bool, cls, first: 
   vel = False
   frc = False
   rows = 0
+  vwr = None
   cvelw = False
   tm = None
   if cls is not None:
@@ -1405,6 +1406,12 @@ def _launch_kinematics_fused_one(m: Model, d: Data, with_com: bool, cls, first: 
     )
     frc = vel and getattr(d, "_in_forward", False) and kin_cn.frc_supported(m, d)
     rows = kin_cn.rows_supported(m, d) if frc and cls is None else 0
+    vwr = getattr(d, "_vw", None) if (frc and cls is not None and cls.nt > 1) else None  # (experiment: vw.py)
+    if vwr is not None:
+      rows = kin_cn.rows_supported(vwr[0], vwr[1])
+      vwr = vwr if rows else None
+      if vwr is not None:
+        tm = tm + (True,)
     packl = (2 if cls.pack[3] is not None else 1) if (cls is not None and cls.pack and kin_cn._PACK) else 0
     kin_fac = (
       nb,
@@ -1494,35 +1501,36 @@ def _launch_kinematics_fused_one(m: Model, d: Data, with_com: bool, cls, first: 
   ]
   from mujoco_warp._src import constraint  # noqa: PLC0415
 
-  cb = constraint.counts_buffers(m, d, force=True) if rows else None
+  m_r, d_r = (m, d) if vwr is None else vwr[:2]  # (the rows' model and data: the virtual worlds', vw.py)
+  cb = constraint.counts_buffers(m_r, d_r, force=True) if rows else None
   extra += [
     m.opt.timestep,
     int(m.opt.disableflags),
-    d.njmax,
-    d.njmax_nnz,
+    d_r.njmax,
+    d_r.njmax_nnz,
     m.dof_frictionloss,
     m.dof_solref,
     m.dof_solimp,
     m.dof_invweight0,
-    m.jnt_limited_slide_hinge_adr,
+    m_r.jnt_limited_slide_hinge_adr,
     m.jnt_range,
     m.jnt_margin,
     m.jnt_solref,
     m.jnt_solimp,
     *(cb if cb else (None,) * 7),
-    d.dof_frictionadr,
-    d.efc.J_rownnz,
-    d.efc.J_rowadr,
-    d.efc.J_colind,
-    d.efc.J,
-    d.efc.type,
-    d.efc.id,
-    d.efc.pos,
-    d.efc.margin,
-    d.efc.D,
-    d.efc.vel,
-    d.efc.aref,
-    d.efc.frictionloss,
+    d_r.dof_frictionadr,
+    d_r.efc.J_rownnz,
+    d_r.efc.J_rowadr,
+    d_r.efc.J_colind,
+    d_r.efc.J,
+    d_r.efc.type,
+    d_r.efc.id,
+    d_r.efc.pos,
+    d_r.efc.margin,
+    d_r.efc.D,
+    d_r.efc.vel,
+    d_r.efc.aref,
+    d_r.efc.frictionloss,
     _fb_flag(m, d, frc),
     *_col_counters(m, d),
     getattr(d, "_kprof_g" if getattr(d, "_kin_geom_mode", 0) == 1 else "_kprof", None),  # (MJW_KIN_PROF)
@@ -1531,7 +1539,9 @@ def _launch_kinematics_fused_one(m: Model, d: Data, with_com: bool, cls, first: 
     else None,
     d.xfrc_applied if getattr(d, "_kin_ftf", False) else None,
   ]
-  d._kin_rows = rows
+  d._kin_rows = rows if vwr is None else 0
+  if vwr is not None:
+    d_r._kin_rows = rows
   if not native:  # (the Warp kernel takes none of extra: it zeroes no counters)
     extra = []
     d._col_zeroed = d._fb_zeroed = False
