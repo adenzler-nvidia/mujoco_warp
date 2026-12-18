@@ -262,6 +262,7 @@ def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
 
 _VW = {}  # id(m) -> VW | None
 _KIN_ROWS = __import__("os").environ.get("MJW_VW_KROWS", "1") == "1"
+_FALLBACK = __import__("os").environ.get("MJW_VW_FALLBACK", "1") == "1"  # (cross-tree contacts: the island path)
 _DV = {}  # id(d.qacc) -> (d, d_v, cross)
 
 
@@ -282,6 +283,54 @@ def _get(m: types.Model, d: types.Data):
   return V, ent[1], ent[2]
 
 
+_DEBUG = __import__("os").environ.get("MJW_VW_DEBUG") == "1"
+_ALLOC = {}  # id(d.qacc) -> {(file, line, n): array}
+_ALLOC_FN = ("empty", "zeros", "empty_like", "zeros_like", "clone", "full")
+
+
+class _allocs:
+  """Allocations through wp.<fn> by call site: recorded (made) or served from the record (refilled as asked)."""
+
+  def __init__(self, cache: dict, record: bool):
+    self.cache, self.record, self.n, self.orig = cache, record, {}, {}
+
+  def __enter__(self):
+    import sys  # noqa: PLC0415
+
+    for fn in _ALLOC_FN:
+      self.orig[fn] = f0 = getattr(wp, fn)
+
+      def wrap(*a, _fn=fn, _f0=f0, **k):
+        fr = sys._getframe(1)
+        site = (fr.f_code.co_filename, fr.f_lineno)
+        i = self.n.get(site, 0)
+        self.n[site] = i + 1
+        key = site + (i,)
+        if self.record:
+          arr = self.cache[key] = _f0(*a, **k)
+          return arr
+        arr = self.cache.get(key)
+        if arr is None:  # (not in the eager run, e.g. a conditional body it skipped: fine if it allocates nothing)
+          arr = _f0(*a, **k)
+          if arr.size and _DEBUG:
+            print("vw: unrecorded allocation", site, arr.shape, flush=True)
+          return arr
+        if _fn in ("zeros", "zeros_like"):
+          arr.zero_()
+        elif _fn == "full":
+          arr.fill_(k.get("value", a[1] if len(a) > 1 else 0))
+        elif _fn == "clone":
+          wp.copy(arr, a[0])
+        return arr
+
+      setattr(wp, fn, wrap)
+    return self
+
+  def __exit__(self, *exc):
+    for fn, f0 in self.orig.items():
+      setattr(wp, fn, f0)
+
+
 def install():
   """Route make_constraint / solve of models registered with register() through their virtual worlds."""
   from mujoco_warp._src import constraint  # noqa: PLC0415
@@ -298,24 +347,76 @@ def install():
     if g is None:
       return mc0(m, d, *a, **k)
     V, d_v, cross = g
+    side = getattr(d, "_split_side", None)  # (collision on a side stream: joined before the rows)
+    d._split_side = None
+    if side is not None:
+      wp.get_stream(d.nefc.device).wait_stream(side)
     cross.zero_()
     prepare(V, d, d_v, cross)
-    d_v._in_forward = getattr(d, "_in_forward", False)
-    for _ in range(int(__import__("os").environ.get("VW_REP", "1"))):
-      mc0(V.m_v, d_v)
-    d._vw_rows = True
+    d._vw_rows = True  # (the rows with the solve: the island path's or the virtual worlds', by cross)
 
   def solve(m, d, *a, **k):
     if not getattr(d, "_vw_rows", False):
       return solve0(m, d, *a, **k)
     d._vw_rows = False
-    _, d_v, _ = _get(m, d)
-    step = solver_fused._STEP
-    solver_fused._STEP = False  # (no fused Euler tail on the views)
-    try:
-      solve0(_VW[id(m)].m_v, d_v)
-    finally:
-      solver_fused._STEP = step
+    V, d_v, cross = _get(m, d)
+    in_fwd = getattr(d, "_in_forward", False)
+
+    def island_path():
+      from mujoco_warp._src import forward  # noqa: PLC0415
+
+      pre = forward._EULER_PRE
+      forward._EULER_PRE = False  # (forward.euler's damping solve, the same after either branch)
+      try:
+        mc0(m, d)
+        solve0(m, d, *a, **k)
+      finally:
+        forward._EULER_PRE = pre
+
+    def vw_path():
+      d_v._in_forward = in_fwd
+      mc0(V.m_v, d_v)
+      step = solver_fused._STEP
+      solver_fused._STEP = False  # (no fused integration tail on the views)
+      try:
+        solve0(V.m_v, d_v)
+      finally:
+        solver_fused._STEP = step
+
+    if not _FALLBACK:
+      vw_path()
+    elif not d.qacc.device.is_capturing:
+      wp.capture_if(cross, on_true=island_path, on_false=vw_path)
+    else:  # (no allocations in a conditional body: each branch's, made by an eager run, served from a cache)
+      caches = _ALLOC.setdefault(id(d.qacc), ({}, {}))
+      from warp._src import context as wpc  # noqa: PLC0415
+
+      g = wpc.capture_pause()
+      try:
+        objs = (d, d_v)
+        snap = [{n: v for n, v in vars(o).items() if n.startswith("_")} for o in objs]
+        tail = solver_fused._TAIL_RESULT
+        for fn, cache in zip((island_path, vw_path), caches):
+          with _allocs(cache, record=True):
+            fn()
+          for o, sn in zip(objs, snap):  # (the host-side flags the run consumed, for the captured branches)
+            for n in [n for n in vars(o) if n.startswith("_") and n not in sn]:
+              delattr(o, n)
+            for n, v in sn.items():
+              setattr(o, n, v)
+          solver_fused._TAIL_RESULT = tail
+        wp.synchronize_device(d.qacc.device)
+      finally:
+        wpc.capture_resume(g)
+
+      def served(fn, cache):
+        def body():
+          with _allocs(cache, record=False):
+            fn()
+
+        return body
+
+      wp.capture_if(cross, on_true=served(island_path, caches[0]), on_false=served(vw_path, caches[1]))
 
   constraint.make_constraint, solver.solve = make_constraint, solve
 

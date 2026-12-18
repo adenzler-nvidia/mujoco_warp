@@ -1502,6 +1502,8 @@ def _launch_kinematics_fused_one(m: Model, d: Data, with_com: bool, cls, first: 
   from mujoco_warp._src import constraint  # noqa: PLC0415
 
   m_r, d_r = (m, d) if vwr is None else vwr[:2]  # (the rows' model and data: the virtual worlds', vw.py)
+  if vwr is not None:
+    d_r._kin_rows = 0  # (a step on the island path left it unread)
   cb = constraint.counts_buffers(m_r, d_r, force=True) if rows else None
   extra += [
     m.opt.timestep,
