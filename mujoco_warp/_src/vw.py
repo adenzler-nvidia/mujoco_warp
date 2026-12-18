@@ -385,7 +385,9 @@ def install():
   from mujoco_warp._src import solver  # noqa: PLC0415
   from mujoco_warp._src import solver_fused  # noqa: PLC0415
 
-  global _mc0
+  global _mc0, _ORIG
+  if _ORIG is not None:
+    return
   mc0, solve0 = constraint.make_constraint, solver.solve
   _mc0 = mc0
   globals()["_solve0"] = solve0
@@ -488,7 +490,6 @@ def install():
 
       wp.capture_if(cross, on_true=served(island_path, caches[0]), on_false=served(vw_path, caches[1]))
 
-  global _ORIG
   _ORIG = (mc0, solve0)
   constraint.make_constraint, solver.solve = make_constraint, solve
 
@@ -497,8 +498,10 @@ def uninstall():
   from mujoco_warp._src import constraint  # noqa: PLC0415
   from mujoco_warp._src import solver  # noqa: PLC0415
 
+  global _ORIG
   if _ORIG is not None:
     constraint.make_constraint, solver.solve = _ORIG
+    _ORIG = None
   _VW.clear()
   _DV.clear()
   _ALLOC.clear()

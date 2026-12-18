@@ -2868,6 +2868,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
     collision_driver._sapw_tree_cull(m)  # (its tables now: building them reads the device)
   _pad_vec3_fields(m, "MJW_PADM")
+  if os.environ.get("MJW_VW") == "1" and m.ntree > 1:  # (experiment: identical uncoupled trees per tree, vw.py)
+    from mujoco_warp._src import vw  # noqa: PLC0415
+
+    if vw.eligible(mjm):
+      vw.install()
+      vw.register(m, mjm)
   warp_util.mark_batched(m)
   types._MODEL_EXT[id(m.body_tree)] = m.__dict__
   return m
