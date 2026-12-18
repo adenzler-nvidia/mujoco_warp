@@ -2808,8 +2808,10 @@ def _limit_slide_hinge(
       pos = wp.where(lower and k == 0, dist_min, dist_max) - jntmargin
 
       if wp.static(is_sparse):
-        efc_J_rownnz_out[worldid, efcid] = wp.where(empty, 0, 1)
-        efc_J_rowadr_out[worldid, efcid] = wp.where(empty, rowadr, rowadr + k)
+        # (a dense group's rows: island_world zeroed their sparse layout)
+        if not (empty and island_cursor_out):
+          efc_J_rownnz_out[worldid, efcid] = wp.where(empty, 0, 1)
+          efc_J_rowadr_out[worldid, efcid] = wp.where(empty, rowadr, rowadr + k)
         if not empty:
           efc_J_colind_out[worldid, 0, rowadr + k] = dofadr
           efc_J_out[worldid, 0, rowadr + k] = J
@@ -7726,6 +7728,8 @@ def _make_rows(
       )
 
       nlim = 0 if island_cursor is None and getattr(d, "_kin_rows_done", 0) else m.jnt_limited_slide_hinge_adr.size
+      # (lean island order: nothing reads the limit rows' pos, margin, vel either)
+      lim_lean = island_cursor is not None and _LIM_LEAN and _island_lean_rows(m, d)
       wp.launch(
         _limit_slide_hinge(m.is_sparse, newton, is_discrete, enable_sleep, _LIM_JMAJOR),
         dim=(nlim, d.nworld) if _LIM_JMAJOR else (d.nworld, nlim),
@@ -7763,10 +7767,10 @@ def _make_rows(
           d.efc.J_rowadr,
           d.efc.J_colind,
           d.efc.J,
-          d.efc.pos,
-          d.efc.margin,
+          None if lim_lean else d.efc.pos,
+          None if lim_lean else d.efc.margin,
           d.efc.D,
-          d.efc.vel,
+          None if lim_lean else d.efc.vel,
           d.efc.aref,
           d.efc.frictionloss,
           efc_nnz,
@@ -8848,6 +8852,7 @@ def _island_nv(m: types.Model, d: types.Data) -> int:
 
 
 _FUSED_ENV = __import__("os").environ.get("MJW_FUSED") == "1"
+_LIM_LEAN = __import__("os").environ.get("MJW_LIM_LEAN", "1") == "1"
 _LIM_JMAJOR = __import__("os").environ.get("MJW_LIM_JMAJOR", "0") == "1"  # experiment
 _ROWS_SIDE = __import__("os").environ.get("MJW_ROWS_SIDE", "1") == "1"  # (island order: contact rows beside the others)
 
