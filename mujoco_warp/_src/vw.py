@@ -223,7 +223,7 @@ def _view(a: wp.array, nt: int) -> wp.array:
 
 
 def data(vw: VW, d: types.Data) -> types.Data:
-  """The virtual worlds' Data: views of d's per-DOF, M and qpos arrays; its own rows and counters."""
+  """The virtual worlds' Data: views of d's per-DOF, M and qpos arrays, its own rows."""
   from mujoco_warp._src import io  # noqa: PLC0415
 
   nt = vw.ntree
@@ -283,7 +283,7 @@ def _gather_roots(
 
 
 def prepare(vw: VW, d: types.Data, d_v: types.Data, cross: wp.array):
-  """The virtual worlds' contact worlds, geoms and root coms from d's; cross: a cross-tree contact."""
+  """The virtual worlds' contact worlds, geoms, root coms; cross: a cross-tree contact."""
   wp.launch(
     _remap_contacts,
     dim=d.naconmax,
@@ -326,7 +326,7 @@ _ALLOC_FN = ("empty", "zeros", "empty_like", "zeros_like", "clone", "full")
 
 
 class _allocs:
-  """Allocations through wp.<fn> by call site: recorded (made) or served from the record (refilled)."""
+  """Allocations through wp.<fn> by call site: recorded (made) or served (refilled)."""
 
   def __init__(self, cache: dict, record: bool):
     self.cache, self.record, self.n, self.orig = cache, record, {}, {}
