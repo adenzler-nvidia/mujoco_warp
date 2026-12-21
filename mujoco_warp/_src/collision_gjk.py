@@ -1455,6 +1455,9 @@ def _is_invalid_face(face: int) -> bool:
   return bool(wp.uint32(face) & _FACE_INVALID_OR_DELETED_MASK)
 
 
+_EPA1 = __import__("os").environ.get("MJW_EPA1", "1") == "1"  # (one pass over the faces per EPA iteration)
+
+
 @wp.func
 def _epa(
   # In:
@@ -1483,16 +1486,27 @@ def _epa(
   # so iterations must be cap to limit the number of generated vertices
   # (one new vertex per iteration)
   epa_iterations = wp.min(epa_iterations, 1000)
+  # (EPA1: the closest valid face found by the previous iteration's horizon and attach passes, in the same
+  # index order as a scan of the faces)
+  next_idx = int(-1)
+  next_lower2 = float(FLOAT_MAX)
+  have_next = bool(False)
   for _ in range(epa_iterations):
     pidx = idx
     idx = int(-1)
     lower2 = float(FLOAT_MAX)
 
     # find the face closest to the origin (lower bound for penetration depth)
-    for i in range(pt.nface):
-      if not _is_invalid_face(pt.face[i]) and pt.face_norm2[i] < lower2:
-        idx = i
-        lower2 = pt.face_norm2[i]
+    if wp.static(_EPA1) and have_next:
+      idx = next_idx
+      lower2 = next_lower2
+    else:
+      for i in range(pt.nface):
+        if not _is_invalid_face(pt.face[i]) and pt.face_norm2[i] < lower2:
+          idx = i
+          lower2 = pt.face_norm2[i]
+    next_idx = int(-1)
+    next_lower2 = float(FLOAT_MAX)
 
     # face not valid, return previous face
     if lower2 > upper2 or idx < 0:
@@ -1554,7 +1568,13 @@ def _epa(
       if _is_face_deleted(pt.face[i]):
         continue
 
-      if wp.dot(pt.face_pr[i], w) - pt.face_norm2[i] > 1e-10:
+      if not (wp.dot(pt.face_pr[i], w) - pt.face_norm2[i] > 1e-10):
+        if wp.static(_EPA1):
+          if not _is_invalid_face(pt.face[i]) and pt.face_norm2[i] < next_lower2:
+            next_idx = i
+            next_lower2 = pt.face_norm2[i]
+        continue
+      if True:
         nvalid = wp.where(_is_invalid_face(pt.face[i]), nvalid, nvalid - 1)
         pt.face[i] = _delete_face(pt.face[i])
         face = _get_face_verts(pt.face[i])
@@ -1584,6 +1604,10 @@ def _epa(
 
       if dist2 >= lower2 and dist2 <= upper2:
         nvalid += 1
+        if wp.static(_EPA1):
+          if dist2 < next_lower2:
+            next_idx = pt.nface - 1
+            next_lower2 = dist2
       else:
         pt.face[pt.nface - 1] = _invalidate_face(pt.face[pt.nface - 1])
 
@@ -1593,6 +1617,7 @@ def _epa(
 
     # clear horizon
     pt.nhorizon = 0
+    have_next = True
 
   # return from valid face
   if idx > -1:
