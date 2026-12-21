@@ -1455,7 +1455,7 @@ def _is_invalid_face(face: int) -> bool:
   return bool(wp.uint32(face) & _FACE_INVALID_OR_DELETED_MASK)
 
 
-_EPA1 = __import__("os").environ.get("MJW_EPA1", "1") == "1"  # (one pass over the faces per EPA iteration)
+_EPA1 = __import__("os").environ.get("MJW_EPA1", "0") == "1"  # (one pass over the faces per EPA iteration: neutral)
 
 
 @wp.func
